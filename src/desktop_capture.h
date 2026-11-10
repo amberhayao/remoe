@@ -1,5 +1,7 @@
 #pragma once
 
+#include "input_desktop_thread.h"
+
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
@@ -26,6 +28,8 @@ public:
     // Recreate desktop duplication and video processing on another D3D11 device
     // belonging to the same output adapter (used by oneVPL's internal device).
     void use_device(ID3D11Device* device);
+    // Caller must destroy its encoder first and serialize display-geometry readers.
+    void reset_device();
 
     // Copy a cached desktop image into an encoder surface (BGRA or NV12).
     void copy_frame(ID3D11Texture2D* source, ID3D11Texture2D* destination);
@@ -34,7 +38,12 @@ public:
     bool acquire(ID3D11Texture2D* destination, std::uint32_t content_width,
                  std::uint32_t content_height, std::chrono::milliseconds timeout);
 
+    [[nodiscard]] bool take_recovered() noexcept { return std::exchange(recovered_, false); }
+
 private:
+    void initialize_device();
+    bool acquire_on_desktop(ID3D11Texture2D* destination, std::uint32_t content_width,
+                            std::uint32_t content_height, std::chrono::milliseconds timeout);
     void create_duplication();
     [[nodiscard]] HRESULT try_create_duplication();
     void scale_texture(ID3D11Texture2D* source, ID3D11Texture2D* destination,
@@ -62,6 +71,10 @@ private:
     std::uint32_t scaler_destination_height_ = 0;
     DXGI_FORMAT scaler_source_format_ = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT scaler_destination_format_ = DXGI_FORMAT_UNKNOWN;
+    unsigned long long desktop_generation_ = 0;
+    bool recovered_ = false;
+    // Destroy/join this worker before releasing D3D resources above.
+    InputDesktopThread desktop_thread_;
 };
 
 } // namespace remoe

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Windows.h>
+#include "input_desktop_thread.h"
 
 #include <chrono>
 #include <cstdint>
@@ -17,6 +18,7 @@ public:
     GdiCapture& operator=(const GdiCapture&) = delete;
 
     bool acquire(std::chrono::milliseconds timeout);
+    void reset_device();
     void set_cursor_compositing_enabled(bool enabled) noexcept {
         cursor_compositing_enabled_ = enabled;
     }
@@ -31,7 +33,10 @@ public:
     [[nodiscard]] std::int32_t top() const noexcept { return top_; }
     [[nodiscard]] const std::wstring& device_name() const noexcept { return device_name_; }
 
+    [[nodiscard]] bool take_recovered() noexcept { return std::exchange(recovered_, false); }
+
 private:
+    void create_resources();
     void release_resources() noexcept;
     void draw_cursor();
 
@@ -46,6 +51,10 @@ private:
     HGDIOBJ previous_bitmap_ = nullptr;
     void* pixels_ = nullptr;
     bool cursor_compositing_enabled_ = true;
+    unsigned long long desktop_generation_ = 0;
+    bool recovered_ = false;
+    bool warning_shown_ = false;
+    InputDesktopThread desktop_thread_;
 };
 
 } // namespace remoe

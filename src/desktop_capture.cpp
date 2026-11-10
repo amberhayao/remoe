@@ -21,17 +21,35 @@ void check_hr(HRESULT hr, const char* operation) {
 } // namespace
 
 DesktopCapture::DesktopCapture(std::uint32_t output_index) : output_index_(output_index) {
+    initialize_device();
+    create_duplication();
+}
+
+void DesktopCapture::initialize_device() {
+    duplication_.Reset();
+    video_processor_.Reset();
+    video_enumerator_.Reset();
+    video_context_.Reset();
+    video_device_.Reset();
+    context_.Reset();
+    device_.Reset();
+    output_.Reset();
+    adapter_.Reset();
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     check_hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
 
-    std::uint32_t remaining = output_index;
+    std::uint32_t remaining = output_index_;
     for (UINT adapter_index = 0;; ++adapter_index) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(adapter_index, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        const HRESULT adapter_result = factory->EnumAdapters1(adapter_index, &adapter);
+        if (adapter_result == DXGI_ERROR_NOT_FOUND) break;
+        check_hr(adapter_result, "IDXGIFactory1::EnumAdapters1 during capture initialization");
 
         for (UINT local_output = 0;; ++local_output) {
             Microsoft::WRL::ComPtr<IDXGIOutput> output;
-            if (adapter->EnumOutputs(local_output, &output) == DXGI_ERROR_NOT_FOUND) break;
+            const HRESULT output_result = adapter->EnumOutputs(local_output, &output);
+            if (output_result == DXGI_ERROR_NOT_FOUND) break;
+            check_hr(output_result, "IDXGIAdapter::EnumOutputs during capture initialization");
             if (remaining-- == 0) {
                 adapter_ = adapter;
                 check_hr(output.As(&output_), "Query IDXGIOutput1");
@@ -53,11 +71,22 @@ DesktopCapture::DesktopCapture(std::uint32_t output_index) : output_index_(outpu
 
     DXGI_OUTPUT_DESC output_desc{};
     check_hr(output_->GetDesc(&output_desc), "IDXGIOutput::GetDesc");
+    if (output_desc.DesktopCoordinates.right <= output_desc.DesktopCoordinates.left ||
+        output_desc.DesktopCoordinates.bottom <= output_desc.DesktopCoordinates.top) {
+        throw std::runtime_error("selected display temporarily has no desktop area");
+    }
     left_ = output_desc.DesktopCoordinates.left;
     top_ = output_desc.DesktopCoordinates.top;
     width_ = static_cast<std::uint32_t>(output_desc.DesktopCoordinates.right - output_desc.DesktopCoordinates.left);
     height_ = static_cast<std::uint32_t>(output_desc.DesktopCoordinates.bottom - output_desc.DesktopCoordinates.top);
-    create_duplication();
+}
+
+void DesktopCapture::reset_device() {
+    desktop_thread_.run([&](InputDesktopThread::State state) {
+        initialize_device();
+        desktop_generation_ = state.generation;
+        recovered_ = true;
+    });
 }
 
 void DesktopCapture::use_device(ID3D11Device* device) {
@@ -98,7 +127,15 @@ void DesktopCapture::use_device(ID3D11Device* device) {
 }
 
 void DesktopCapture::create_duplication() {
-    check_hr(try_create_duplication(), "IDXGIOutput1::DuplicateOutput");
+    desktop_thread_.run([&](InputDesktopThread::State state) {
+        desktop_generation_ = state.generation;
+        if (!state.available) { duplication_.Reset(); return; }
+        const HRESULT hr = try_create_duplication();
+        if (hr != E_ACCESSDENIED && hr != DXGI_ERROR_UNSUPPORTED &&
+            hr != DXGI_ERROR_SESSION_DISCONNECTED && hr != DXGI_ERROR_ACCESS_LOST) {
+            check_hr(hr, "IDXGIOutput1::DuplicateOutput");
+        }
+    });
 }
 
 void DesktopCapture::copy_frame(ID3D11Texture2D* source, ID3D11Texture2D* destination) {
@@ -115,16 +152,34 @@ void DesktopCapture::copy_frame(ID3D11Texture2D* source, ID3D11Texture2D* destin
 
 HRESULT DesktopCapture::try_create_duplication() {
     duplication_.Reset();
-    return output_->DuplicateOutput(device_.Get(), &duplication_);
+    const HRESULT hr = output_->DuplicateOutput(device_.Get(), &duplication_);
+    if (SUCCEEDED(hr)) recovered_ = true;
+    return hr;
 }
 
 bool DesktopCapture::acquire(ID3D11Texture2D* destination, std::uint32_t content_width,
                              std::uint32_t content_height,
                              std::chrono::milliseconds timeout) {
+    bool acquired = false;
+    desktop_thread_.run([&](InputDesktopThread::State state) {
+        check_hr(device_->GetDeviceRemovedReason(), "D3D11 device removed during desktop transition");
+        if (desktop_generation_ != state.generation || !state.available) {
+            duplication_.Reset();
+            video_processor_.Reset();
+            video_enumerator_.Reset();
+            desktop_generation_ = state.generation;
+        }
+        if (state.available) acquired = acquire_on_desktop(destination, content_width, content_height, timeout);
+    });
+    return acquired;
+}
+
+bool DesktopCapture::acquire_on_desktop(ID3D11Texture2D* destination, std::uint32_t content_width,
+                                       std::uint32_t content_height, std::chrono::milliseconds timeout) {
     if (!duplication_) {
         const HRESULT recreate = try_create_duplication();
         if (recreate == E_ACCESSDENIED || recreate == DXGI_ERROR_UNSUPPORTED ||
-            recreate == DXGI_ERROR_SESSION_DISCONNECTED) {
+            recreate == DXGI_ERROR_SESSION_DISCONNECTED || recreate == DXGI_ERROR_ACCESS_LOST) {
             return false;
         }
         check_hr(recreate, "IDXGIOutput1::DuplicateOutput after desktop switch");

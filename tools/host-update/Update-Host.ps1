@@ -1,0 +1,76 @@
+[CmdletBinding()]
+param(
+    [ValidateSet('Auto','AV1','X264')][string]$HostKind = 'Auto',
+    [string]$SignalUrl,
+    [switch]$PlanOnly
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+function Read-ServiceCommand([string]$Command) {
+    $match = [regex]::Match($Command, '^\s*(?:"(?<exe>[^"]+)"|(?<exe>\S+))\s+--service(?:\s+(?<args>.*))?\s*$')
+    if (-not $match.Success) { throw 'Unrecognized service command. Use the manual install command in the README; no changes made.' }
+    [pscustomobject]@{ Executable=$match.Groups['exe'].Value; Arguments=$match.Groups['args'].Value }
+}
+$av1 = Get-CimInstance Win32_Service -Filter "Name='remoe-host'"
+$x264 = Get-CimInstance Win32_Service -Filter "Name='remoe-host-x264'"
+if ($HostKind -eq 'Auto') {
+    if ($av1 -and $x264) { throw 'Both Host services exist. Specify -HostKind AV1 or X264.' }
+    $HostKind = if ($x264) { 'X264' } else { 'AV1' }
+}
+$serviceName = if ($HostKind -eq 'X264') { 'remoe-host-x264' } else { 'remoe-host' }
+$exeName = if ($HostKind -eq 'X264') { 'remoe_host_x264.exe' } else { 'remoe_host.exe' }
+$existing = if ($HostKind -eq 'X264') { $x264 } else { $av1 }
+$executable = Join-Path $PSScriptRoot $exeName
+if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) { throw "Missing package binary: $exeName" }
+$manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'SHA256.json') -Raw | ConvertFrom-Json
+$expected = $manifest.$exeName
+if ((Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash -ne $expected) { throw 'Binary checksum mismatch. Extract a fresh package.' }
+$old = $null
+if ($existing) {
+    if ($SignalUrl) { throw 'Omit -SignalUrl when updating an existing service; its complete configuration is preserved.' }
+    if ($existing.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM')) { throw 'Existing service is not LocalSystem. Inspect its configuration before updating.' }
+    $old = Read-ServiceCommand $existing.PathName
+    if ([IO.Path]::GetFileName($old.Executable) -ne $exeName) { throw 'Unexpected existing service executable name.' }
+    $workerArguments = $old.Arguments
+} else {
+    if (-not $SignalUrl -and -not $PlanOnly) { $SignalUrl = Read-Host 'WSS signal URL (for example wss://signal.example.com/signal)' }
+    $uri = $null
+    if (-not [uri]::TryCreate($SignalUrl, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'wss' -or $SignalUrl.Contains('"')) {
+        throw 'For a new service, specify -SignalUrl with a valid wss:// URL.'
+    }
+    $workerArguments = '--signal-url "' + $SignalUrl + '"'
+}
+Write-Host "Target: $serviceName ($HostKind), installs into Program Files/remoe."
+Write-Host 'Only the Host is updated. Client and signaling-server changes are not required.'
+Write-Warning 'Updating stops this Host service and disconnects remote clients. Keep local access or another remote-control tool available.'
+if ($PlanOnly) { Write-Host 'Plan only: no changes made.'; return }
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Run this script in an Administrator PowerShell window (or right-click Update-Host.cmd > Run as administrator).'
+}
+$backupDirectory = $null
+if ($existing) {
+    if (-not (Test-Path -LiteralPath $old.Executable -PathType Leaf)) { throw 'Previous executable is missing; cannot create rollback backup.' }
+    $backupDirectory = Join-Path $env:ProgramFiles ('remoe/backups/' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $backupDirectory -Force | Out-Null
+    Copy-Item -LiteralPath $old.Executable -Destination (Join-Path $backupDirectory $exeName)
+    $oldDll = Join-Path (Split-Path -Parent $old.Executable) 'datachannel.dll'
+    if (Test-Path -LiteralPath $oldDll) { Copy-Item -LiteralPath $oldDll -Destination $backupDirectory }
+    @{ ServiceName=$serviceName; ExecutableName=$exeName; WorkerArguments=$old.Arguments } |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $backupDirectory 'rollback.json') -Encoding UTF8
+    Write-Host "Backup: $backupDirectory"
+}
+# No shell evaluation: the preserved native command line goes straight to the exe.
+$process = Start-Process -FilePath $executable -ArgumentList ('--install-service ' + $workerArguments) -Wait -PassThru -NoNewWindow
+if ($process.ExitCode -ne 0) {
+    if ($backupDirectory) {
+        Write-Warning 'Install failed. Attempting to restore the previous Host.'
+        & (Join-Path $PSScriptRoot 'Rollback-Host.ps1') -BackupDirectory $backupDirectory
+    }
+    throw "Host installer failed with exit code $($process.ExitCode)."
+}
+$service = Get-Service -Name $serviceName
+$service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(20))
+Write-Host 'Service is running. This does not yet prove that pairing/video/PIN login is working.'
+Write-Host 'Use Get-HostStatus.ps1 to read the worker log/pairing code, then complete the acceptance checklist.'
+if ($backupDirectory) { Write-Host "Rollback: ./Rollback-Host.ps1 -BackupDirectory '$backupDirectory'" }

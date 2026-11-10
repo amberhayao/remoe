@@ -1,5 +1,6 @@
 /build/
 /build-local/
+/artifacts/
 /build-recorder/
 /recorder-build.log
 /remoe-recorder-error.log

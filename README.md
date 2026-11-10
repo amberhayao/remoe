@@ -28,7 +28,7 @@ Web、Android 和 Windows 原生客户端共享同一连接协议。账号以 pa
 完成绑定。一个账号可以管理多台 Host 和多台客户端设备。
 
 > [!IMPORTANT]
-> 当前版本为 `0.1.0`，仍处于积极开发阶段。协议、部署方式和兼容性边界可能在正式稳定版之前调整。
+> 当前版本为 `0.1.3`，仍处于积极开发阶段。协议、部署方式和兼容性边界可能在正式稳定版之前调整。
 > 当前未实现音频与文件传输，并且只支持 STUN 直连，不提供 TURN 中继。
 
 ## 核心能力
@@ -182,8 +182,8 @@ git push origin v0.1.0
 `remoe_host.exe` 默认以当前用户权限运行；首次配置防火墙时会为规则安装弹出一次 UAC。若希望 host
 本身也以管理员权限运行，可添加 `--admin`，程序会使用 Windows `runas` 重新启动自身；如果用户拒绝
 授权，host 不会运行。管理员权限可以减少
-普通高完整性窗口的交互限制，但 Windows UAC 安全桌面仍属于隔离桌面，当前版本不能采集或远程操作
-安全桌面本身。
+普通高完整性窗口的交互限制，但不能访问 Windows 登录/UAC 安全桌面；这类场景必须使用下述
+LocalSystem 服务模式，而不是仅添加 `--admin`。
 
 首次正常启动时，host 会检查是否存在精确绑定当前 `remoe_host.exe` 路径的入站 UDP 防火墙规则。
 规则缺失、禁用或指向旧路径时会弹出一次 UAC 请求，随后创建适用于 Domain、Private 和 Public
@@ -211,9 +211,9 @@ git push origin v0.1.0
 | `--install-service` | 关闭 | 注册并启动自动启动的 LocalSystem Host 服务；其余参数保存到服务配置 |
 | `--uninstall-service` | 关闭 | 停止并删除 LocalSystem Host 服务 |
 
-### LocalSystem 服务与 UAC 安全桌面
+### LocalSystem 服务与锁屏/安全桌面
 
-若需要远程查看并点击 UAC 提示，可把 Host 安装为 Windows 服务。服务本体在 Session 0 中以
+若需要远程查看登录 PIN 界面、锁屏后继续控制或操作 UAC 提示，必须把 Host 安装为 Windows 服务。服务本体在 Session 0 中以
 LocalSystem 常驻，并在当前活动的交互会话中启动同样为 LocalSystem 的 Host worker；不能直接在
 Session 0 中运行桌面捕获。
 
@@ -224,7 +224,7 @@ Session 0 中运行桌面捕获。
   --signal-url "wss://remoe.oza-oza.top/signal"
 ```
 
-安装器会先把 `remoe_host.exe` 和 `datachannel.dll` 复制到继承管理员写权限的
+安装器会先把 Host 可执行文件复制到继承管理员写权限的
 `%ProgramFiles%\remoe`；不要让 LocalSystem 服务直接运行普通用户可写的 `build-local` 文件。服务名为
 `remoe-host`，启动类型为“自动（延迟启动）”。首次 worker 启动时可能出现新的配对码：
 LocalSystem 使用 `%SystemRoot%\System32\config\systemprofile` 下独立的 DPAPI 身份，不会读取当前
@@ -237,10 +237,15 @@ LocalSystem 使用 `%SystemRoot%\System32\config\systemprofile` 下独立的 DPA
 .\build-local\Release\remoe_host.exe --uninstall-service
 ```
 
-服务 worker 会在 DXGI 报告桌面访问丢失后持续重建 Desktop Duplication，因此 UAC 从
-`Winsta0\Default` 切换到 `Winsta0\Winlogon` 时不会让 Host 直接退出。普通启动和 `--admin` 启动
-仍不能访问安全桌面；只有 LocalSystem 服务模式具备该权限。`Ctrl+Alt+Del` 属于安全注意序列，仍
-不能通过普通 `SendInput` 合成。
+采集与输入分别运行在不创建窗口/钩子的专用线程上，通过 OpenInputDesktop / SetThreadDesktop
+跟踪当前桌面。DXGI 访问丢失后重建 Desktop Duplication；GDI 路径重建 DC/位图；恢复后请求关键帧。
+输入代理在切换/断线时释放旧按键；桌面不可访问时丢弃输入，不延后重放。登录/安全桌面不做剪贴板同步。
+服务 worker 日志追加写入安装目录的同名 service.log，broker.log 保留 WTS 事件和 worker 退出原因；仅 SYSTEM 和管理员可读。
+其中包括首次配对码，但不记录 PIN、密码或输入内容。用管理员 PowerShell 查看日志完成配对。
+普通启动和 `--admin` 仍不能访问安全桌面。Ctrl+Alt+Del 属于安全注意序列，本版没有实现其远程发送；
+强制要求该序列的策略仍需本地处理。本版未执行真实锁屏/PIN、UAC 和重启前登录的端到端验收，
+请按 [Host 更新和验收说明](docs/host-secure-desktop-update.md) 在目标 Host 上测试。
+
 
 对 `remoe_host_x264.exe`，`--output` 是 GDI `EnumDisplayMonitors` 的顺序；`--check-encoder` 测试
 GDI 抓屏和 x264 H.264 软件编码。它接受同一套连接参数，但码率上限为 50 Mbps。GDI 路径会把鼠标

@@ -5,7 +5,7 @@ if(POLICY CMP0144)
     set(CMAKE_POLICY_DEFAULT_CMP0144 NEW)
 endif()
 
-project(remoe_host VERSION 0.1.0 LANGUAGES C CXX RC)
+project(remoe_host VERSION 0.1.3 LANGUAGES C CXX RC)
 
 include(CTest)
 
@@ -386,6 +386,39 @@ elseif(REMOE_BUILD_CLIENT)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(remoe_stdio_log_test tests/stdio_log_test.cpp)
+    target_include_directories(remoe_stdio_log_test PRIVATE src)
+    target_compile_definitions(remoe_stdio_log_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(remoe_stdio_log_test PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+    add_test(NAME stdio_log COMMAND remoe_stdio_log_test)
+    set_tests_properties(stdio_log PROPERTIES TIMEOUT 25)
+
+    add_executable(remoe_desktop_capture_recovery_smoke
+        tests/desktop_capture_recovery_smoke.cpp src/desktop_capture.cpp)
+    target_include_directories(remoe_desktop_capture_recovery_smoke PRIVATE src)
+    target_compile_definitions(remoe_desktop_capture_recovery_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(remoe_desktop_capture_recovery_smoke PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+    target_link_libraries(remoe_desktop_capture_recovery_smoke PRIVATE d3d11 dxgi user32)
+    add_test(NAME desktop_capture_recovery COMMAND remoe_desktop_capture_recovery_smoke)
+    set_tests_properties(desktop_capture_recovery PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 LABELS hardware)
+
+    add_executable(remoe_host_recovery_test tests/host_recovery_test.cpp)
+    target_include_directories(remoe_host_recovery_test PRIVATE src)
+    target_compile_options(remoe_host_recovery_test PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+    add_test(NAME host_recovery COMMAND remoe_host_recovery_test)
+
+    add_executable(remoe_input_desktop_thread_test tests/input_desktop_thread_test.cpp)
+    target_include_directories(remoe_input_desktop_thread_test PRIVATE src)
+    target_compile_definitions(remoe_input_desktop_thread_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(remoe_input_desktop_thread_test PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+    target_link_libraries(remoe_input_desktop_thread_test PRIVATE user32)
+    add_test(NAME input_desktop_thread COMMAND remoe_input_desktop_thread_test)
+    set_tests_properties(input_desktop_thread PROPERTIES TIMEOUT 20)
+
     add_executable(remoe_text_input_test tests/text_input_test.cpp src/text_input.cpp)
     target_include_directories(remoe_text_input_test PRIVATE src)
     target_compile_definitions(remoe_text_input_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)

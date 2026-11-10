@@ -1,9 +1,15 @@
 #include "windows_service.h"
+#include "host_recovery.h"
+#include "stdio_log.h"
 
 #include <Windows.h>
 #include <ShlObj.h>
 #include <UserEnv.h>
 #include <WtsApi32.h>
+#include <sddl.h>
+#include <io.h>
+#include <fcntl.h>
+#include <cstdio>
 
 #include <algorithm>
 #include <chrono>
@@ -126,7 +132,6 @@ std::filesystem::path service_install_directory() {
 
 std::filesystem::path stage_service_files() {
     const std::filesystem::path source_executable = current_executable_path();
-    const std::filesystem::path source_directory = source_executable.parent_path();
     const std::filesystem::path install_directory = service_install_directory();
     std::filesystem::create_directories(install_directory);
 
@@ -140,21 +145,7 @@ std::filesystem::path stage_service_files() {
         std::filesystem::copy_file(source_executable, installed_executable,
                                    std::filesystem::copy_options::overwrite_existing);
     }
-
-    const std::filesystem::path source_datachannel = source_directory / L"datachannel.dll";
-    if (!std::filesystem::exists(source_datachannel)) {
-        throw std::runtime_error("datachannel.dll is missing beside the Host executable");
-    }
-    const std::filesystem::path installed_datachannel = install_directory / L"datachannel.dll";
-    equivalent_error.clear();
-    const bool datachannel_is_installed = std::filesystem::exists(installed_datachannel) &&
-        std::filesystem::equivalent(source_datachannel, installed_datachannel,
-                                    equivalent_error) &&
-        !equivalent_error;
-    if (!datachannel_is_installed) {
-        std::filesystem::copy_file(source_datachannel, installed_datachannel,
-                                   std::filesystem::copy_options::overwrite_existing);
-    }
+    // WebRTC is statically linked; no datachannel.dll is required.
     return installed_executable;
 }
 
@@ -270,12 +261,15 @@ std::optional<DWORD> active_interactive_session() {
     std::optional<DWORD> fallback;
     for (DWORD index = 0; index < count; ++index) {
         const auto& session = sessions[index];
-        if (session.SessionId == 0 || session.State != WTSActive) continue;
-        if (session.SessionId == console_session) {
+        if (session.SessionId == 0) continue;
+        // A console waiting for initial login can be Connected, not Active.
+        if (session.SessionId == console_session &&
+            (session.State == WTSActive || session.State == WTSConnected)) {
+            const DWORD selected = session.SessionId; // copy before WTSFreeMemory
             WTSFreeMemory(sessions);
-            return session.SessionId;
+            return selected;
         }
-        if (!fallback) fallback = session.SessionId;
+        if (session.State == WTSActive && !fallback) fallback = session.SessionId;
     }
     WTSFreeMemory(sessions);
     return fallback;
@@ -340,13 +334,14 @@ WorkerProcess launch_worker(DWORD session_id,
     const std::wstring working_directory = std::filesystem::path(executable).parent_path().wstring();
     const BOOL created = CreateProcessAsUserW(
         worker_token.get(), executable.c_str(), mutable_command.data(), nullptr, nullptr, FALSE,
-        CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT, environment,
+        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment,
         working_directory.c_str(), &startup, &process);
     const DWORD create_error = created ? ERROR_SUCCESS : GetLastError();
     DestroyEnvironmentBlock(environment);
     if (!created) throw Win32Error("CreateProcessAsUserW", create_error);
 
     CloseHandle(process.hThread);
+    std::fprintf(stderr, "Worker launched: pid=%lu session=%lu tick=%llu\n", process.dwProcessId, session_id, GetTickCount64());
     return {UniqueHandle(process.hProcess), std::move(stop_event), session_id};
 }
 
@@ -354,6 +349,8 @@ void stop_worker(WorkerProcess& worker) {
     if (!worker.process) return;
     SetEvent(worker.stop_event.get());
     if (WaitForSingleObject(worker.process.get(), 5000) == WAIT_TIMEOUT) {
+        std::fprintf(stderr, "Worker stop timed out; forcing termination pid=%lu session=%lu tick=%llu\n",
+                     GetProcessId(worker.process.get()), worker.session_id, GetTickCount64());
         TerminateProcess(worker.process.get(), ERROR_PROCESS_ABORTED);
         WaitForSingleObject(worker.process.get(), 2000);
     }
@@ -389,13 +386,16 @@ void report_service_status(DWORD state, DWORD error = ERROR_SUCCESS,
     }
 }
 
-DWORD WINAPI service_control_handler(DWORD control, DWORD, void*, void*) {
+DWORD WINAPI service_control_handler(DWORD control, DWORD event_type, void* event_data, void*) {
     if (control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN) {
         report_service_status(SERVICE_STOP_PENDING, ERROR_SUCCESS, 7000);
         if (g_service_stop_event) SetEvent(g_service_stop_event.get());
         return NO_ERROR;
     }
     if (control == SERVICE_CONTROL_SESSIONCHANGE) {
+        const auto* notification = static_cast<WTSSESSION_NOTIFICATION*>(event_data);
+        std::fprintf(stderr, "WTS event=%lu session=%lu tick=%llu\n", event_type,
+                     notification ? notification->dwSessionId : 0, GetTickCount64());
         if (g_service_session_event) SetEvent(g_service_session_event.get());
         return NO_ERROR;
     }
@@ -412,7 +412,9 @@ DWORD WINAPI service_control_handler(DWORD control, DWORD, void*, void*) {
 void WINAPI service_main(DWORD, wchar_t**) {
     DWORD exit_error = ERROR_SUCCESS;
     WorkerProcess worker;
+    SessionSwitchGuard session_guard;
     try {
+        initialize_service_broker_log();
         g_service_status_handle = RegisterServiceCtrlHandlerExW(
             kServiceName, service_control_handler, nullptr);
         if (!g_service_status_handle) throw_last_error("RegisterServiceCtrlHandlerExW");
@@ -432,21 +434,34 @@ void WINAPI service_main(DWORD, wchar_t**) {
             HANDLE waits[3] = {g_service_stop_event.get(), g_service_session_event.get(),
                                worker.process.get()};
             const DWORD count = worker.process ? 3u : 2u;
-            const DWORD result = WaitForMultipleObjects(count, waits, FALSE, INFINITE);
+            const DWORD result = WaitForMultipleObjects(count, waits, FALSE, 1000);
             if (result == WAIT_OBJECT_0) break;
 
-            if (result == WAIT_OBJECT_0 + 1) {
-                const auto session = active_interactive_session();
-                if (worker.process && (!session || *session != worker.session_id)) {
-                    stop_worker(worker);
+            if (result == WAIT_OBJECT_0 + 1 || result == WAIT_TIMEOUT) {
+                std::optional<DWORD> session;
+                try { session = active_interactive_session(); }
+                catch (const std::exception& error) {
+                    std::fprintf(stderr, "WTS query failed; keeping current worker: %s\n", error.what());
+                    continue;
                 }
-                if (!worker.process && session) {
-                    worker = launch_worker(*session, g_service_worker_arguments);
+                const std::optional<std::uint32_t> current = worker.process
+                    ? std::optional<std::uint32_t>(worker.session_id) : std::nullopt;
+                if (session_guard.should_change(current, session, std::chrono::steady_clock::now())) {
+                    if (worker.process) {
+                        std::fprintf(stderr, "Stable WTS target changed; stopping worker pid=%lu session=%lu tick=%llu\n",
+                                     GetProcessId(worker.process.get()), worker.session_id, GetTickCount64());
+                        stop_worker(worker);
+                    }
+                    if (session) worker = launch_worker(*session, g_service_worker_arguments);
                 }
                 continue;
             }
 
             if (worker.process && result == WAIT_OBJECT_0 + 2) {
+                DWORD exit_code = 0;
+                GetExitCodeProcess(worker.process.get(), &exit_code);
+                std::fprintf(stderr, "Worker exited: pid=%lu session=%lu code=0x%08lX tick=%llu\n",
+                             GetProcessId(worker.process.get()), worker.session_id, exit_code, GetTickCount64());
                 worker.process.reset();
                 worker.stop_event.reset();
                 worker.session_id = 0;
@@ -461,7 +476,11 @@ void WINAPI service_main(DWORD, wchar_t**) {
         report_service_status(SERVICE_STOP_PENDING, ERROR_SUCCESS, 7000);
         stop_worker(worker);
     } catch (const Win32Error& error) {
+        std::fprintf(stderr, "Service failure: %s\n", error.what());
         exit_error = error.code();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "Service failure: %s\n", error.what());
+        exit_error = ERROR_EXCEPTION_IN_SERVICE;
     } catch (...) {
         exit_error = ERROR_EXCEPTION_IN_SERVICE;
     }
@@ -486,6 +505,46 @@ bool is_running_as_local_system() {
     }
     return is_member != FALSE;
 }
+
+static void initialize_service_log(bool broker) {
+    if (!is_running_as_local_system()) throw std::runtime_error("Worker logging requires LocalSystem");
+    auto path = std::filesystem::path(current_executable_path());
+    path.replace_extension(broker ? L"broker.log" : L"service.log");
+    // Keep the previous log when rotating at startup. A reader holding the file
+    // without delete-sharing must not prevent the service from starting.
+    std::error_code size_error;
+    const auto size = std::filesystem::file_size(path, size_error);
+    if (!size_error && size > 8u * 1024u * 1024u) {
+        auto previous = path;
+        previous += L".previous";
+        MoveFileExW(path.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr)) {
+        throw_last_error("Create log security descriptor");
+    }
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+    UniqueHandle file(CreateFileW(path.c_str(), FILE_APPEND_DATA | WRITE_DAC,
+        FILE_SHARE_READ, &attributes, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    const DWORD open_error = GetLastError();
+    const BOOL secured = file && SetKernelObjectSecurity(file.get(),
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor);
+    const DWORD acl_error = GetLastError();
+    LocalFree(descriptor);
+    if (!file) throw Win32Error("Open worker log", open_error);
+    if (!secured) throw Win32Error("Secure worker log", acl_error);
+    if (!redirect_standard_streams_to_log(file.release())) {
+        throw std::runtime_error("Redirect service log failed");
+    }
+    SYSTEMTIME time{};
+    GetSystemTime(&time);
+    std::fprintf(stderr, "\n=== %s start pid=%lu UTC=%04u-%02u-%02uT%02u:%02u:%02u tick=%llu ===\n",
+                 broker ? "broker" : "worker", GetCurrentProcessId(), time.wYear, time.wMonth,
+                 time.wDay, time.wHour, time.wMinute, time.wSecond, GetTickCount64());
+}
+void initialize_service_worker_log() { initialize_service_log(false); }
+void initialize_service_broker_log() { initialize_service_log(true); }
 
 int install_host_service(const std::vector<std::wstring>& worker_arguments) {
     UniqueServiceHandle manager(OpenSCManagerW(
@@ -520,7 +579,7 @@ int install_host_service(const std::vector<std::wstring>& worker_arguments) {
     } else {
         if (!ChangeServiceConfigW(
                 service.get(), SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
-                SERVICE_ERROR_NORMAL, binary_path.c_str(), nullptr, nullptr, nullptr, nullptr,
+                SERVICE_ERROR_NORMAL, binary_path.c_str(), nullptr, nullptr, nullptr, L"LocalSystem",
                 nullptr, kServiceDisplayName)) {
             throw_last_error("ChangeServiceConfigW");
         }

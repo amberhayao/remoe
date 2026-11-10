@@ -13,6 +13,8 @@
 #include "text_input.h"
 #include "webrtc_websocket_signaling.h"
 #include "windows_service.h"
+#include "input_desktop_thread.h"
+#include "host_recovery.h"
 
 #include <Windows.h>
 #include <netfw.h>
@@ -666,6 +668,25 @@ DWORD mouse_button_flag(remoe::protocol::InputType type, bool release) {
     }
 }
 
+void report_input_result(const char* kind, UINT sent, UINT requested, DWORD error,
+                         bool& warning_shown) {
+    if (sent == requested) {
+        if (warning_shown) std::fprintf(stderr, "Remote input injection accepted again.\n");
+        warning_shown = false;
+        return;
+    }
+    if (warning_shown) return;
+    wchar_t desktop[256]{};
+    DWORD needed = 0;
+    GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME,
+                              desktop, sizeof(desktop), &needed);
+    std::fprintf(stderr,
+        "Warning: remote %s injection rejected; sent=%u/%u; Win32=%lu; desktop=%ls; thread=%lu. "
+        "Win32=0 does not rule out desktop-access/UIPI blocking.\n",
+        kind, sent, requested, error, desktop, GetCurrentThreadId());
+    warning_shown = true;
+}
+
 bool inject_input_event(const remoe::protocol::InputEvent& event,
                         std::int32_t output_left, std::int32_t output_top,
                         std::uint32_t output_width, std::uint32_t output_height,
@@ -732,11 +753,10 @@ bool inject_input_event(const remoe::protocol::InputEvent& event,
     }
     input.mi.dwExtraInfo = static_cast<ULONG_PTR>(
         remoe::protocol::kInjectedInputMarker);
-    if (SendInput(1, &input, sizeof(input)) != 1 && !injection_warning_shown) {
-        std::cerr << "Warning: Windows rejected remote input injection; run the host with "
-                     "--admin when controlling elevated applications\n";
-        injection_warning_shown = true;
-    }
+    SetLastError(ERROR_SUCCESS);
+    const UINT sent = SendInput(1, &input, sizeof(input));
+    const DWORD error = GetLastError();
+    report_input_result("key/mouse", sent, 1, error, injection_warning_shown);
     return true;
 }
 
@@ -886,6 +906,12 @@ int run(const Options& options) {
         std::unordered_set<std::uint32_t> pressed_keys;
         std::unordered_set<remoe::protocol::InputType> pressed_buttons;
         bool injection_warning_shown = false;
+        // Owns all SendInput calls and pressed state. Also releases keys on
+        // desktop changes, disconnects and early handshake/exception exits.
+        remoe::InputDesktopThread input_thread([&] {
+            release_remote_inputs(pressed_keys, pressed_buttons);
+            injection_warning_shown = false;
+        }, {}, remoe::InputDesktopThread::kInputAccess, "input");
         std::atomic<remoe::WebRtcTransport*> active_transport{nullptr};
         std::mutex adaptive_controller_mutex;
         std::shared_ptr<remoe::AdaptiveStreamController> adaptive_controller;
@@ -983,14 +1009,16 @@ int run(const Options& options) {
                         handshake.changed.notify_all();
                         return;
                     }
-                    if (!inputs->empty() &&
-                        SendInput(static_cast<UINT>(inputs->size()),
-                                  inputs->data(), sizeof(INPUT)) != inputs->size() &&
-                        !injection_warning_shown) {
-                        std::cerr << "Warning: Windows rejected remote text injection; run the host "
-                                     "with --admin when controlling elevated applications\n";
-                        injection_warning_shown = true;
-                    }
+                    input_thread.run([&](remoe::InputDesktopThread::State desktop) {
+                        if (!desktop.available) return; // drop, never replay PIN text
+                        if (!inputs->empty()) {
+                            SetLastError(ERROR_SUCCESS);
+                            const UINT requested = static_cast<UINT>(inputs->size());
+                            const UINT sent = SendInput(requested, inputs->data(), sizeof(INPUT));
+                            const DWORD error = GetLastError();
+                            report_input_result("text", sent, requested, error, injection_warning_shown);
+                        }
+                    });
                     return;
                 }
             }
@@ -1012,11 +1040,15 @@ int run(const Options& options) {
                     const std::string_view text(
                         reinterpret_cast<const char*>(message.data() + sizeof(header)),
                         header.payload_size);
-                    if (remoe::write_clipboard_text(text)) {
-                        clipboard_sequence = GetClipboardSequenceNumber();
-                    } else {
-                        std::cerr << "Could not update the Windows clipboard\n";
-                    }
+                    input_thread.run([&](remoe::InputDesktopThread::State desktop) {
+                        // Do not bridge the user's clipboard into the login desktop.
+                        if (!desktop.available || !desktop.default_desktop) return;
+                        if (remoe::write_clipboard_text(text)) {
+                            clipboard_sequence = GetClipboardSequenceNumber();
+                        } else {
+                            std::cerr << "Could not update the Windows clipboard\n";
+                        }
+                    });
                     return;
                 }
             }
@@ -1084,17 +1116,21 @@ int run(const Options& options) {
                 }
                 return;
             }
-            if (!valid_header ||
-                !inject_input_event(event, capture.left(), capture.top(), capture.width(),
-                                    capture.height(), pressed_keys, pressed_buttons,
-                                    injection_warning_shown)) {
+            bool valid_input = valid_header;
+            if (valid_header) input_thread.run([&](remoe::InputDesktopThread::State desktop) {
+                if (!desktop.available) return;
+                valid_input = inject_input_event(event, capture.left(), capture.top(), capture.width(),
+                                                capture.height(), pressed_keys, pressed_buttons,
+                                                injection_warning_shown);
+            });
+            if (!valid_input) {
                 std::cerr << "Invalid remote input event over WebRTC\n";
                 session_running = false;
                 handshake.changed.notify_all();
             }
         };
         control_callbacks.on_closed = [&] {
-            session_running = false;
+            if (session_running.exchange(false)) std::fprintf(stderr, "Control DataChannel closed by transport.\n");
             handshake.changed.notify_all();
         };
         control_callbacks.on_error = [&](std::string error) {
@@ -1301,7 +1337,49 @@ int run(const Options& options) {
             std::chrono::microseconds(1'000'000 / settings.fps);
         auto next_frame = Clock::now();
         auto next_adaptive_update = Clock::now() + std::chrono::milliseconds(250);
+        remoe::MediaRecovery media_recovery;
+        bool media_rebuild_pending = false;
+        const auto media_failed = [&](const char* stage, const std::exception& error) {
+#if !defined(REMOE_X264_HOST)
+            if (encoder) encoder->discard_input();
+#endif
+            media_rebuild_pending = true;
+            const bool retry = media_recovery.failed(Clock::now());
+            std::fprintf(stderr, "Media %s failure (%u/%u): %s; %s\n", stage,
+                         media_recovery.failures(), remoe::MediaRecovery::kMaxFailures, error.what(),
+                         retry ? "rebuilding media in existing WebRTC session" : "retry budget exhausted; closing client session only");
+            if (!retry) session_running = false;
+        };
         while (g_running && session_running && control_channel->is_open()) {
+            if (media_rebuild_pending) {
+                if (!media_recovery.ready(Clock::now())) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    continue;
+                }
+                try {
+                    // Input callbacks read capture geometry under input_mutex.
+                    // Release the old encoder before replacing its D3D device.
+                    std::lock_guard lock(input_mutex);
+                    encoder.reset();
+                    capture.reset_device();
+#if defined(REMOE_X264_HOST)
+                    encoder = remoe::create_x264_h264_encoder(
+                        encoded_width, encoded_height, settings.fps, working_bitrate_bps);
+#else
+                    encoder = remoe::create_preferred_av1_encoder(
+                        capture.device(), encoded_width, encoded_height, settings.fps,
+                        working_bitrate_bps, settings.rate_control, settings.quality);
+                    capture.use_device(encoder->device());
+#endif
+                    first_input = true;
+                    key_frame_requested = true;
+                    media_rebuild_pending = false;
+                    std::fprintf(stderr, "Media rebuilt; keeping transport, timestamps and frame sequence; requesting key frame.\n");
+                } catch (const std::exception& error) {
+                    media_failed("rebuild", error);
+                    continue;
+                }
+            }
             // Desktop Duplication may block until the screen changes.  Do not
             // retain a deadline that became stale while acquire() was waiting:
             // otherwise the next burst of desktop updates is sent without any
@@ -1323,7 +1401,17 @@ int run(const Options& options) {
                         controller->observe_network(rtt);
                     }
                     if (auto decision = controller->take_decision()) {
-                        if (!encoder->reconfigure_bitrate(decision->media_bitrate_bps)) {
+                        bool reconfigured = false;
+                        try { reconfigured = encoder->reconfigure_bitrate(decision->media_bitrate_bps); }
+                        catch (const std::exception& error) {
+                            {
+                                std::lock_guard lock(adaptive_controller_mutex);
+                                adaptive_controller.reset();
+                            }
+                            media_failed("bitrate reconfiguration", error);
+                            continue;
+                        }
+                        if (!reconfigured) {
                             std::cerr << "Adaptive bitrate disabled: encoder rejected runtime "
                                          "reconfiguration\n";
                             std::lock_guard lock(adaptive_controller_mutex);
@@ -1363,8 +1451,11 @@ int run(const Options& options) {
             if (clipboard_enabled && (first_clipboard_poll ||
                 current_clipboard_sequence != previous_clipboard_sequence)) {
                 first_clipboard_poll = false;
-                if (auto text = remoe::read_clipboard_text(); text &&
-                    !send_clipboard_text(*control_channel, *text,
+                std::optional<std::string> text;
+                input_thread.run([&](remoe::InputDesktopThread::State desktop) {
+                    if (desktop.available && desktop.default_desktop) text = remoe::read_clipboard_text();
+                });
+                if (text && !send_clipboard_text(*control_channel, *text,
                                          outbound_clipboard_sequence++)) {
                     session_running = false;
                     break;
@@ -1374,8 +1465,11 @@ int run(const Options& options) {
             if (cursor_state_enabled) {
                 const bool refresh_requested =
                     cursor_state_refresh_requested.exchange(false);
-                auto cursor_state = query_cursor_state(
-                    capture.left(), capture.top(), capture.width(), capture.height());
+                std::optional<remoe::protocol::CursorState> cursor_state;
+                input_thread.run([&](remoe::InputDesktopThread::State desktop) {
+                    if (desktop.available) cursor_state = query_cursor_state(
+                        capture.left(), capture.top(), capture.width(), capture.height());
+                });
                 const bool changed = cursor_state &&
                     (refresh_requested || !last_cursor_state ||
                      cursor_state->flags != last_cursor_state->flags ||
@@ -1404,6 +1498,9 @@ int run(const Options& options) {
                  control_channel->video_buffered_amount() > low_latency_buffer_limit)) {
                 continue;
             }
+            std::vector<remoe::EncodedVideoFrame> packets;
+            std::int64_t timestamp = 0;
+            try {
 #if defined(REMOE_X264_HOST)
             if (!capture.acquire(std::chrono::milliseconds(100))) continue;
 #else
@@ -1414,24 +1511,31 @@ int run(const Options& options) {
                 continue;
             }
 #endif
+            if (capture.take_recovered()) key_frame_requested = true;
             // Timestamp the completed capture, before encoding and RTP pacing,
             // so WebRTC's captureTime-based telemetry covers the entire media
             // pipeline instead of starting after the encoder has finished.
-            const auto timestamp = std::chrono::duration_cast<std::chrono::microseconds>(
+            timestamp = std::chrono::duration_cast<std::chrono::microseconds>(
                 Clock::now() - epoch).count();
 
             const bool force_key_frame =
                 first_input || key_frame_requested.exchange(false);
             first_input = false;
 #if defined(REMOE_X264_HOST)
-            auto packets = encoder->encode(
+            packets = encoder->encode(
                 std::span<const std::uint8_t>(
                     capture.pixels(),
                     static_cast<std::size_t>(capture.stride()) * capture.height()),
                 capture.width(), capture.height(), capture.stride(), force_key_frame);
 #else
-            auto packets = encoder->encode(force_key_frame);
+            packets = encoder->encode(force_key_frame);
 #endif
+            } catch (const std::exception& error) {
+                media_failed("capture/encode", error);
+                continue;
+            }
+            if (media_recovery.failures()) std::fprintf(stderr, "Media frame recovered in existing WebRTC session.\n");
+            media_recovery.succeeded();
             bool failed = false;
             for (const auto& packet : packets) {
                 const auto result = low_latency_video
@@ -1447,6 +1551,7 @@ int run(const Options& options) {
                 }
             }
             if (failed) {
+                std::fprintf(stderr, "Video send failed; ending client session (not restarting worker).\n");
                 session_running = false;
                 break;
             }
@@ -1459,15 +1564,21 @@ int run(const Options& options) {
         }
         {
             std::lock_guard lock(input_mutex);
-            release_remote_inputs(pressed_keys, pressed_buttons);
+            input_thread.run([&](remoe::InputDesktopThread::State) {
+                release_remote_inputs(pressed_keys, pressed_buttons);
+            });
         }
-        encoder->drain();
+        try { if (encoder) encoder->drain(); }
+        catch (const std::exception& error) {
+            std::fprintf(stderr, "Discarding failed encoder drain after disconnect: %s\n", error.what());
+        }
         std::cout << "Client disconnected\n";
     }
     return 0;
 }
 
 int run_service_worker(const Options& options, const std::wstring& stop_event_name) {
+    remoe::initialize_service_worker_log();
     HANDLE stop_event = OpenEventW(SYNCHRONIZE, FALSE, stop_event_name.c_str());
     if (!stop_event) {
         throw std::runtime_error("OpenEventW(service stop) failed, Win32 error " +
@@ -1489,6 +1600,8 @@ int run_service_worker(const Options& options, const std::wstring& stop_event_na
     std::thread stop_watcher([stop_event, finished_event] {
         HANDLE events[] = {stop_event, finished_event};
         if (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0) {
+            std::fprintf(stderr, "Worker received stop request from service broker; pid=%lu tick=%llu\n",
+                         GetCurrentProcessId(), GetTickCount64());
             g_running = false;
         }
     });

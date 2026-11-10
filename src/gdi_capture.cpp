@@ -51,6 +51,9 @@ GdiCapture::GdiCapture(std::uint32_t output_index) {
         throw std::runtime_error("selected GDI display has invalid dimensions");
     }
 
+}
+
+void GdiCapture::create_resources() {
     try {
         screen_dc_ = GetDC(nullptr);
         if (!screen_dc_) throw win32_error("GetDC(NULL)");
@@ -78,7 +81,7 @@ GdiCapture::GdiCapture(std::uint32_t output_index) {
 }
 
 GdiCapture::~GdiCapture() {
-    release_resources();
+    desktop_thread_.run([&](InputDesktopThread::State) { release_resources(); });
 }
 
 void GdiCapture::release_resources() noexcept {
@@ -95,14 +98,38 @@ void GdiCapture::release_resources() noexcept {
     pixels_ = nullptr;
 }
 
+void GdiCapture::reset_device() {
+    desktop_thread_.run([&](InputDesktopThread::State) {
+        release_resources();
+        recovered_ = true;
+    });
+}
+
 bool GdiCapture::acquire(std::chrono::milliseconds) {
-    if (!BitBlt(memory_dc_, 0, 0, static_cast<int>(width_), static_cast<int>(height_),
-                screen_dc_, left_, top_, SRCCOPY | CAPTUREBLT)) {
-        throw win32_error("BitBlt(desktop capture)");
-    }
-    if (cursor_compositing_enabled_) draw_cursor();
-    GdiFlush();
-    return true;
+    bool acquired = false;
+    desktop_thread_.run([&](InputDesktopThread::State state) {
+        if (desktop_generation_ != state.generation || !state.available) {
+            release_resources();
+            desktop_generation_ = state.generation;
+        }
+        if (!state.available) return;
+        try {
+            if (!screen_dc_) { create_resources(); recovered_ = true; }
+            if (!BitBlt(memory_dc_, 0, 0, static_cast<int>(width_), static_cast<int>(height_),
+                        screen_dc_, left_, top_, SRCCOPY | CAPTUREBLT)) {
+                throw win32_error("BitBlt(desktop capture)");
+            }
+            if (cursor_compositing_enabled_) draw_cursor();
+            GdiFlush();
+            acquired = true;
+            warning_shown_ = false;
+        } catch (const std::exception& error) {
+            release_resources();
+            if (!warning_shown_) std::cerr << "GDI capture waiting for desktop: " << error.what() << '\n';
+            warning_shown_ = true;
+        }
+    });
+    return acquired;
 }
 
 void GdiCapture::draw_cursor() {
