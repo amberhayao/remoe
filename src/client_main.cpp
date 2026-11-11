@@ -1,11 +1,14 @@
 #include "clipboard.h"
+#include "file_clipboard.h"
 #include "frame_age.h"
 #include "launcher_window.h"
 #include "protocol.h"
 #include "video_chunk_assembler.h"
+#include "video_recovery_watchdog.h"
 #include "video_window.h"
 #include "vpl_decoder.h"
 #include "webrtc_websocket_signaling.h"
+#include "direct_connection.h"
 
 #include <Windows.h>
 
@@ -124,6 +127,9 @@ struct Options {
     bool fixed_quality = false;
     std::uint32_t quality = 28;
     std::string signaling_url;
+    std::string direct_host;
+    std::uint16_t direct_port = 5000;
+    std::string direct_key;
 };
 
 std::uint32_t parse_u32(std::string_view text, std::string_view name,
@@ -150,7 +156,10 @@ void print_help() {
         "  --quality <1-51>  Use fixed quality; smaller is higher quality (default: 28)\n"
         "  --scale <10-100>  Requested encoding resolution percent (default: 100)\n"
         "  --signal-url <invite-url> Compatibility mode: connect directly with an invite URL\n"
-        "Without --signal-url, the passkey login and Host selection window is shown.\n"
+        "  --host <IP/name>  Direct mode; optional DNS resolution, no server/account/SNI\n"
+        "  --port <1-65535>  Direct TLS port (default: 5000)\n"
+        "  --direct-key-file <path> 64-hex shared key file (required with --host)\n"
+        "Without --host/--signal-url, the account/IP connection window is shown.\n"
         "  --help            Show this help\n";
     MessageBoxA(nullptr, help, "remoe client", MB_OK | MB_ICONINFORMATION);
 }
@@ -175,7 +184,17 @@ Options parse_options(int argc, char** argv) {
         } else if (argument == "--scale") {
             options.scale_percent = parse_u32(value, argument, 10, 100);
         } else if (argument == "--signal-url") options.signaling_url = value;
+        else if (argument == "--host") options.direct_host = value;
+        else if (argument == "--port") options.direct_port = static_cast<std::uint16_t>(parse_u32(value, argument, 1, 65535));
+        else if (argument == "--direct-key-file") options.direct_key = remoe::load_direct_key_file(std::string(value));
         else throw std::runtime_error("unknown option: " + std::string(argument));
+    }
+    if (!options.direct_host.empty()) {
+        if (!options.signaling_url.empty()) throw std::runtime_error("--host cannot be combined with --signal-url");
+        if (!remoe::valid_direct_address(options.direct_host)) throw std::runtime_error("--host must be an IP address or DNS name (without scheme/port)");
+        if (!remoe::valid_direct_key(options.direct_key)) throw std::runtime_error("--host requires --direct-key-file");
+    } else if (!options.direct_key.empty() || options.direct_port != 5000) {
+        throw std::runtime_error("--port/--direct-key-file require --host");
     }
     return options;
 }
@@ -353,6 +372,11 @@ public:
         return PushResult::Queued;
     }
 
+    bool waiting_for_key_frame() {
+        std::lock_guard lock(mutex_);
+        return waiting_for_key_frame_;
+    }
+
     bool pop(EncodedFrame& frame, const std::atomic_bool& running) {
         std::unique_lock lock(mutex_);
         condition_.wait(lock, [&] { return stopped_ || !frames_.empty() || !running; });
@@ -476,7 +500,7 @@ int run(const Options& options) {
         : remoe::protocol::VideoRateControl::Cbr;
     request.quality = options.fixed_quality ? options.quality : 0;
     request.scale_percent = options.scale_percent;
-    request.flags = remoe::protocol::kClientClipboardText |
+    request.flags = remoe::protocol::kClientClipboardFile | remoe::protocol::kClientClipboardText |
                     remoe::protocol::kClientLowLatencyVideo;
 
     struct ClientSessionState {
@@ -493,12 +517,17 @@ int run(const Options& options) {
             std::chrono::steady_clock::now();
         std::uint64_t video_bytes = 0;
         std::uint64_t network_bytes = 0;
+        std::mutex clipboard_mutex;
+        remoe::FileClipboardTransfer file_clipboard;
+        DWORD file_receive_sequence = 0;
         std::atomic<DWORD> clipboard_sequence{GetClipboardSequenceNumber()};
         std::atomic_uint32_t outbound_clipboard_sequence{0};
         FrameAgeTracker frame_age;
         std::atomic_uint32_t clock_sequence{0};
         remoe::VideoChunkAssembler video_assembler;
         remoe::LowLatencyVideoGate video_gate;
+        remoe::VideoRecoveryWatchdog video_recovery;
+        bool low_latency_active = false;
     };
     auto state = std::make_shared<ClientSessionState>();
 
@@ -516,13 +545,15 @@ int run(const Options& options) {
         {
             std::lock_guard lock(state->mutex);
             transport = state->transport;
+            if (!transport || state->closed || !state->video_recovery.reserve_request()) return false;
         }
-        if (!transport) return;
         remoe::protocol::InputEvent event;
         event.type = remoe::protocol::InputType::RequestKeyFrame;
         if (!send_control_event(*transport, event)) {
             fail("failed to request a low-latency AV1 key frame");
+            return false;
         }
+        return true;
     };
 
     remoe::WebRtcTransport::Callbacks control_callbacks;
@@ -564,6 +595,19 @@ int run(const Options& options) {
                 return;
             }
         }
+        if (message.size() >= sizeof(remoe::FileClipboardHeader)) {
+            remoe::FileClipboardHeader h;
+            std::memcpy(&h, message.data(), sizeof(h));
+            if (h.magic == remoe::kFileClipboardMagic) {
+                std::lock_guard lock(state->clipboard_mutex);
+                if (h.kind == 1) state->file_receive_sequence = GetClipboardSequenceNumber();
+                if (auto path = state->file_clipboard.receive(message)) {
+                    if (state->file_receive_sequence == GetClipboardSequenceNumber() && remoe::write_clipboard_file(*path))
+                        state->clipboard_sequence = GetClipboardSequenceNumber();
+                }
+                return;
+            }
+        }
         if (message.size() >= sizeof(remoe::protocol::ClipboardHeader)) {
             remoe::protocol::ClipboardHeader clipboard;
             std::memcpy(&clipboard, message.data(), sizeof(clipboard));
@@ -572,6 +616,8 @@ int run(const Options& options) {
                     fail("host sent an invalid clipboard message");
                     return;
                 }
+                std::lock_guard lock(state->clipboard_mutex);
+                state->file_clipboard.cancel_receive();
                 if (remoe::write_clipboard_text(remoe::clipboard_message_text(message))) {
                     state->clipboard_sequence = GetClipboardSequenceNumber();
                 } else {
@@ -608,6 +654,8 @@ int run(const Options& options) {
             std::unique_lock lock(state->mutex);
             if (!state->queue || !state->window || !state->transport) return;
             state->network_bytes += message.size();
+            state->low_latency_active = true;
+            state->video_recovery.packet_received();
             auto assembled = state->video_assembler.consume(
                 std::span<const std::uint8_t>(message));
             auto decision = state->video_gate.evaluate(
@@ -630,9 +678,9 @@ int run(const Options& options) {
                         std::to_string(frame.timestamp_us));
                 }
                 state->video_bytes += frame.payload.size();
-                const bool queue_recovery = state->queue->push(std::move(frame)) ==
-                    EncodedFrameQueue::PushResult::RequestKeyFrame;
-                request_recovery |= queue_recovery;
+                const auto queued = state->queue->push(std::move(frame));
+                if (queued == EncodedFrameQueue::PushResult::Queued) state->video_recovery.frame_queued();
+                request_recovery |= queued == EncodedFrameQueue::PushResult::RequestKeyFrame;
             }
 
             const auto now = std::chrono::steady_clock::now();
@@ -647,9 +695,8 @@ int run(const Options& options) {
                 state->network_bytes = 0;
             }
             lock.unlock();
-            if (request_recovery) {
+            if (request_recovery && request_key_frame()) {
                 diagnostic_log().write("Low-latency video requested a new key frame");
-                request_key_frame();
             }
         } catch (const std::exception& error) {
             fail(error.what());
@@ -687,12 +734,13 @@ int run(const Options& options) {
                 state->video_bytes = 0;
                 state->network_bytes = 0;
             }
-            const bool queue_requested_key_frame = state->queue->push(std::move(frame)) ==
-                EncodedFrameQueue::PushResult::RequestKeyFrame;
+            state->video_recovery.packet_received();
+            const auto queued = state->queue->push(std::move(frame));
+            if (queued == EncodedFrameQueue::PushResult::Queued) state->video_recovery.frame_queued();
+            const bool queue_requested_key_frame = queued == EncodedFrameQueue::PushResult::RequestKeyFrame;
             lock.unlock();
-            if (queue_requested_key_frame) {
+            if (queue_requested_key_frame && request_key_frame()) {
                 diagnostic_log().write("Decoder queue requested a new key frame");
-                request_key_frame();
             }
         } catch (const std::exception& error) {
             fail(error.what());
@@ -715,10 +763,16 @@ int run(const Options& options) {
         diagnostic_log().write("Transport: " + message);
     };
 
-    std::cout << "Connecting through WebRTC invite URL...\n";
-    auto control_channel = remoe::establish_webrtc_over_websocket(
-        remoe::WebRtcTransport::Role::Offerer, options.signaling_url,
-        std::move(control_callbacks));
+    std::unique_ptr<remoe::WebRtcTransport> control_channel;
+    if (!options.direct_host.empty()) {
+        diagnostic_log().write("Connecting using authenticated direct address (optional DNS, no TLS SNI)");
+        control_channel = remoe::connect_direct(options.direct_host, options.direct_port, options.direct_key,
+                                               std::move(control_callbacks));
+    } else {
+        control_channel = remoe::establish_webrtc_over_websocket(
+            remoe::WebRtcTransport::Role::Offerer, options.signaling_url,
+            std::move(control_callbacks));
+    }
     {
         std::lock_guard lock(state->mutex);
         state->transport = control_channel.get();
@@ -782,6 +836,7 @@ int run(const Options& options) {
         state->window = &window;
         state->queue = &queue;
         state->statistics_epoch = std::chrono::steady_clock::now();
+        state->video_recovery = remoe::VideoRecoveryWatchdog(state->statistics_epoch);
     }
     remoe::protocol::StreamReady ready;
     if (!control_channel->send_binary(std::span<const std::uint8_t>(
@@ -795,6 +850,27 @@ int run(const Options& options) {
         int ticks = 0;
         while (clock_running && control_channel->is_open()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!clock_running) break;
+            bool recover_video = false, gate_waiting = false, queue_waiting = false;
+            std::int64_t packet_silence = 0, frame_silence = 0;
+            {
+                std::lock_guard lock(state->mutex);
+                if (state->queue && state->window && state->window->running() && !state->closed) {
+                    gate_waiting = state->low_latency_active && state->video_gate.waiting_for_key_frame();
+                    queue_waiting = state->queue->waiting_for_key_frame();
+                    recover_video = state->video_recovery.needs_recovery(gate_waiting || queue_waiting);
+                    packet_silence = state->video_recovery.packet_silence_ms();
+                    frame_silence = state->video_recovery.frame_silence_ms();
+                }
+            }
+            // Timer recovery must not depend on another packet or user input.
+            // Do not clear the assembler and destroy an in-flight recovery key.
+            if (recover_video && request_key_frame()) {
+                diagnostic_log().write("Video recovery watchdog requested key frame: gate_waiting=" +
+                    std::to_string(gate_waiting) + ", queue_waiting=" + std::to_string(queue_waiting) +
+                    ", packet_silence_ms=" + std::to_string(packet_silence) +
+                    ", queued_frame_silence_ms=" + std::to_string(frame_silence));
+            }
             if (++ticks >= 100) {
                 ticks = 0;
                 if (!send_clock_sync(*control_channel, state->clock_sequence++)) break;
@@ -804,28 +880,45 @@ int run(const Options& options) {
     std::atomic_bool clipboard_running{true};
     std::thread clipboard_monitor([&] {
         while (clipboard_running && control_channel->is_open()) {
-            const DWORD current = GetClipboardSequenceNumber();
-            const DWORD previous = state->clipboard_sequence.exchange(current);
-            if (current != previous) {
-                if (auto text = remoe::read_clipboard_text(); text &&
-                    !send_clipboard_text(*control_channel, *text,
-                                         state->outbound_clipboard_sequence++)) {
-                    fail("failed to send clipboard text to the host");
-                    break;
+            bool sending = false;
+            {
+                std::lock_guard lock(state->clipboard_mutex);
+                const DWORD current = GetClipboardSequenceNumber();
+                const DWORD previous = state->clipboard_sequence.exchange(current);
+                if (current != previous) {
+                    state->file_clipboard.cancel_send();
+                    if (remoe::clipboard_has_files()) {
+                        if (auto path = remoe::read_clipboard_file()) state->file_clipboard.offer(*path);
+                    } else if (auto text = remoe::read_clipboard_text(); text &&
+                        !send_clipboard_text(*control_channel, *text, state->outbound_clipboard_sequence++)) break;
                 }
+                if (!state->file_clipboard.pump_batch([&](auto bytes) { return control_channel->send_binary(bytes); },
+                                                       [&] { return control_channel->buffered_amount(); })) clipboard_running = false;
+                sending = state->file_clipboard.sending();
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(sending ? remoe::kClipboardFileActivePoll : remoe::kClipboardFileIdlePoll);
         }
     });
+    const auto playback_loop_start = std::chrono::steady_clock::now();
+    diagnostic_log().write("Playback message loop entered");
     const int result = window.message_loop();
+    const auto playback_loop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - playback_loop_start).count();
+    diagnostic_log().write(std::string("Playback message loop exited: reason=") + window.loop_exit_reason() +
+                           ", result=" + std::to_string(result) + ", elapsed_ms=" + std::to_string(playback_loop_ms));
     window.stop();
     queue.stop();
     clipboard_running = false;
     clock_running = false;
+    diagnostic_log().write("Session cleanup: transport close begin");
+    control_channel->close(); // Signal direct TCP/TLS disconnect before waiting on worker cleanup.
+    diagnostic_log().write("Session cleanup: transport closed; joining clipboard monitor");
     clipboard_monitor.join();
+    diagnostic_log().write("Session cleanup: clipboard joined; joining clock monitor");
     clock_monitor.join();
-    control_channel->close();
+    diagnostic_log().write("Session cleanup: clock joined; joining decoder");
     decoder.join();
+    diagnostic_log().write("Session cleanup: decoder joined");
     {
         std::lock_guard lock(state->mutex);
         state->window = nullptr;
@@ -836,6 +929,7 @@ int run(const Options& options) {
         std::lock_guard lock(state->mutex);
         if (!state->error.empty()) throw std::runtime_error(state->error);
     }
+    diagnostic_log().write("Session cleanup complete; returning to launcher");
     pipeline.rethrow_if_failed();
     return result;
 }
@@ -844,13 +938,16 @@ int run(const Options& options) {
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     try {
-        diagnostic_log().write("remoe_client process started; protocol=" +
+        diagnostic_log().write("remoe_client process started; build=videorecovery-20261111; protocol=" +
                                std::to_string(remoe::protocol::kVersion));
         Options options = parse_options(__argc, __argv);
-        if (options.signaling_url.empty()) {
+        if (options.signaling_url.empty() && options.direct_host.empty()) {
             remoe::show_client_launcher([](const remoe::ClientLaunchSelection& selected) {
                 Options session_options;
                 session_options.signaling_url = selected.invite_url;
+                session_options.direct_host = selected.direct_host;
+                session_options.direct_port = selected.direct_port;
+                session_options.direct_key = selected.direct_key;
                 session_options.fps = selected.fps;
                 session_options.bitrate_mbps = selected.bitrate_mbps;
                 session_options.scale_percent = selected.scale_percent;

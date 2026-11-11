@@ -270,16 +270,30 @@ bool VideoWindow::present(ID3D11Texture2D* texture, std::uint32_t width, std::ui
 
 int VideoWindow::message_loop() {
     MSG message{};
-    while (running_ && GetMessageW(&message, nullptr, 0, 0) > 0) {
+    int exit_code = 0;
+    loop_exit_reason_ = "window closed/stopped";
+    while (running_) {
+        const int result = GetMessageW(&message, nullptr, 0, 0);
+        if (result == 0) {
+            loop_exit_reason_ = "thread WM_QUIT";
+            exit_code = static_cast<int>(message.wParam);
+            break;
+        }
+        if (result < 0) {
+            loop_exit_reason_ = "GetMessageW failed";
+            exit_code = 1;
+            break;
+        }
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
     running_ = false;
-    return static_cast<int>(message.wParam);
+    return exit_code;
 }
 
 void VideoWindow::request_close() noexcept {
-    running_ = false;
+    // Let the owner thread consume WM_CLOSE and destroy this window before the
+    // session loop ends. Pre-clearing running_ skips pumping that close message.
     if (window_) PostMessageW(window_, WM_CLOSE, 0, 0);
 }
 
@@ -398,7 +412,13 @@ LRESULT CALLBACK VideoWindow::window_proc(HWND window, UINT message, WPARAM wpar
     }
     if (message == WM_DESTROY) {
         if (self) self->running_ = false;
-        PostQuitMessage(0);
+        // This is one playback session, not the owner thread/process lifetime.
+        // MSVC std::async can reuse this thread: a queued WM_QUIT would instantly
+        // terminate the next session after it successfully received its header.
+        // A synchronous WM_CLOSE may run *inside* GetMessage without producing
+        // a queued MSG. Wake that GetMessage so it can observe running_=false.
+        // Unlike WM_QUIT, a leftover WM_NULL is harmless to a reused thread.
+        PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
         return 0;
     }
     if (message == WM_ERASEBKGND) return 1;

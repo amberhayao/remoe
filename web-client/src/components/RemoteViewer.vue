@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, ref, type CSSProperties } from 'vue';
+import FileClipboardPanel from './FileClipboardPanel.vue';
 
 interface PerformanceStats {
   fps: number;
@@ -23,6 +24,10 @@ interface PerformanceStats {
 }
 
 const props = defineProps<{
+  fileBusy: boolean;
+  fileStatus: string;
+  fileName: string;
+  fileUrl: string;
   frameVisible: boolean;
   controlActive: boolean;
   status: string;
@@ -39,6 +44,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  sendFile: [file: File];
   capture: [];
   stop: [];
   touchMode: [mode: 'trackpad' | 'direct'];
@@ -164,6 +170,7 @@ defineExpose({
         aria-label="展开远程控制工具栏"
         @click="mobileToolbarHidden = false"
       >控制</button>
+      <FileClipboardPanel v-show="!mobileToolbarHidden" :busy="fileBusy" :status="fileStatus" :name="fileName" :url="fileUrl" @send="emit('sendFile', $event)" />
       <div v-show="!mobileToolbarHidden" class="remote-toolbar-main">
         <span id="remote-status" :class="{ error: statusError }">{{ status }}</span>
         <button

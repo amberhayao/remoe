@@ -29,6 +29,7 @@ public:
     void stop() noexcept { running_ = false; }
     void request_close() noexcept;
     int message_loop();
+    [[nodiscard]] const char* loop_exit_reason() const noexcept { return loop_exit_reason_; }
     void update_transfer_statistics(double video_mbps, double network_mb_per_second) noexcept;
     void update_frame_age(double age_ms) noexcept;
     void set_input_callback(std::function<bool(const protocol::InputEvent&)> callback);
@@ -38,6 +39,9 @@ public:
     bool present(ID3D11Texture2D* texture, std::uint32_t width, std::uint32_t height);
 
 private:
+    // GPU-free access for the real Win32 window/message lifecycle regression.
+    friend struct VideoWindowLifecycleTest;
+    VideoWindow() = default;
     static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
     void create_device_and_swapchain(std::uint32_t width, std::uint32_t height);
     void resize_swapchain(std::uint32_t width, std::uint32_t height);
@@ -52,6 +56,7 @@ private:
 
     HWND window_ = nullptr;
     std::atomic_bool running_{true};
+    const char* loop_exit_reason_ = "not started";
     std::atomic<double> frame_age_ms_{0.0};
     std::atomic<double> video_mbps_{0.0};
     std::atomic<double> network_mb_per_second_{0.0};

@@ -132,7 +132,7 @@ export function encodeClientConfig({
   view.setUint32(16, bitrate, true);
   view.setUint32(20, scalePercent, true);
   // Supports clipboard, Host telemetry, low-latency video, and cursor feedback.
-  view.setUint32(24, 15, true);
+  view.setUint32(24, 47, true); // includes single-file clipboard capability
   view.setUint32(28, fixedQuality ? RATE_CONTROL.fixedQuality : RATE_CONTROL.cbr, true);
   view.setUint32(32, fixedQuality ? quality : 0, true);
   return bytes;

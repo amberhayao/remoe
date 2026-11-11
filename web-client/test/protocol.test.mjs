@@ -82,7 +82,7 @@ test('encodes protocol v11 CBR client settings as little-endian packed bytes', (
   assert.equal(view.getUint32(8, true), 90);
   assert.equal(view.getUint32(16, true), 25_000_000);
   assert.equal(view.getUint32(20, true), 75);
-  assert.equal(view.getUint32(24, true), 15);
+  assert.equal(view.getUint32(24, true), 47);
   assert.equal(view.getUint32(28, true), 0);
   assert.equal(view.getUint32(32, true), 0);
 });

@@ -265,6 +265,96 @@ test('assigns an authenticated managed Host without exposing an invite to the us
   host.close();
 });
 
+for (const native of [false, true]) {
+  test(`${native ? 'native' : 'web'} connection replaces active and pending sessions safely`, { timeout: 10_000 }, async (t) => {
+    const hostId = randomBytes(18).toString('base64url');
+    const refreshToken = randomBytes(32).toString('base64url');
+    const outsiderCookie = randomBytes(32).toString('base64url');
+    const outsiderId = randomBytes(18).toString('base64url');
+    const database = openDatabase(databasePath);
+    const store = createStore(database);
+    store.createHost(hostId, testUserId, 'Takeover test', tokenHash(testHostToken));
+    store.createNativeSession(tokenHash(refreshToken), testUserId, 'Takeover client', Date.now() + 60_000);
+    database.prepare('INSERT INTO users(id, created_at) VALUES(?, ?)').run(outsiderId, Date.now());
+    store.createSession(tokenHash(outsiderCookie), outsiderId, Date.now() + 60_000);
+    database.close();
+    const refreshed = await fetch(`http://127.0.0.1:${port}/api/client/token/refresh`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ refreshToken }),
+    });
+    assert.equal(refreshed.status, 200);
+    const { accessToken } = await refreshed.json();
+    const sockets = [];
+    t.after(() => sockets.forEach((socket) => socket.terminate()));
+    const openHost = async () => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/host`,
+        `remoe-host.${hostId}.${testHostToken}`);
+      sockets.push(socket);
+      const registered = once(socket, 'message');
+      assert.equal((await registered)[0].toString(), 'registered');
+      return socket;
+    };
+    const headers = {
+      origin: `http://localhost:${port}`, 'content-type': 'application/json',
+      ...(native ? { authorization: `Bearer ${accessToken}` } : { cookie: `remoe_session=${testWebSession}` }),
+    };
+    const requestInvite = async () => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/${native ? 'client/' : ''}hosts/${hostId}/connect`,
+        { method: 'POST', headers, body: '{}' });
+      assert.equal(response.status, 200);
+      return new URL((await response.json()).invite).hash.slice(1);
+    };
+    const oldHost = await openHost();
+    const first = await requestInvite();
+    const oldClient = await connectRegistered('client', first);
+    sockets.push(oldClient);
+    // Neither unauthenticated requests nor another account may evict the owner.
+    for (const cookie of ['', `remoe_session=${outsiderCookie}`]) {
+      const denied = await fetch(`http://127.0.0.1:${port}/api/hosts/${hostId}/connect`, {
+        method: 'POST', headers: { origin: headers.origin, cookie },
+      });
+      assert.equal(denied.status, cookie ? 404 : 401);
+    }
+    const oldMessage = once(oldHost, 'message');
+    oldClient.send(Buffer.from('still authorized'));
+    assert.equal((await oldMessage)[0].toString(), 'still authorized');
+    const hostClosed = once(oldHost, 'close');
+    const clientClosed = once(oldClient, 'close');
+    const second = await requestInvite();
+    assert.notEqual(first, second);
+    assert.equal((await clientClosed)[0], 4001);
+    assert.equal((await hostClosed)[0], 4001);
+    await expectRejected('client', first, 'invite-not-found');
+    // A second takeover while the host is rebuilding invalidates pending invites too.
+    const pendingClient = await connectRegistered('client', second);
+    sockets.push(pendingClient);
+    pendingClient.send(Buffer.from('obsolete queued offer'));
+    const pendingClosed = once(pendingClient, 'close');
+    const third = await requestInvite();
+    await pendingClosed;
+    await expectRejected('client', second, 'invite-not-found');
+    // The invite is a client capability, never permission to impersonate its managed host.
+    await expectRejected('host', third, 'host-in-use');
+    const newClient = await connectRegistered('client', third);
+    sockets.push(newClient);
+    newClient.send(Buffer.from('fresh queued offer'));
+    // Listen before registration to capture queued signaling flushed immediately after it.
+    const newHost = new WebSocket(`ws://127.0.0.1:${port}/host`,
+      `remoe-host.${hostId}.${testHostToken}`);
+    sockets.push(newHost);
+    const received = [];
+    newHost.on('message', (data) => received.push(data.toString()));
+    await once(newHost, 'message');
+    const reply = once(newClient, 'message');
+    newHost.send(Buffer.from('fresh answer'));
+    assert.equal((await reply)[0].toString(), 'fresh answer');
+    assert.deepEqual(received, ['registered', 'fresh queued offer']);
+    const fresh = once(newHost, 'message');
+    newClient.send(Buffer.from('fresh control'));
+    assert.equal((await fresh)[0].toString(), 'fresh control');
+  });
+}
+
 test('pairs a new Host to an authenticated account', async () => {
   const pairingSocket = new WebSocket(`ws://127.0.0.1:${port}/host`, 'remoe-pair.new');
   const pairingMessage = once(pairingSocket, 'message');

@@ -27,9 +27,20 @@ Web、Android 和 Windows 原生客户端共享同一连接协议。账号以 pa
 短期配对码加入账号，Android 设备则通过二维码批准流程和 Android Keystore 中不可导出的设备密钥
 完成绑定。一个账号可以管理多台 Host 和多台客户端设备。
 
+同一 Host 采用“后连接者接管”：账号内已授权的新连接会自动断开旧客户端（包括正在连接的会话），
+无需等待空闲超时或手动退出；Host 会重建 WebRTC 连接。此行为需要同时更新信令服务与 Windows Host。
+
 > [!IMPORTANT]
 > 当前版本为 `0.1.3`，仍处于积极开发阶段。协议、部署方式和兼容性边界可能在正式稳定版之前调整。
-> 当前未实现音频与文件传输，并且只支持 STUN 直连，不提供 TURN 中继。
+> 当前未实现音频；文件互传测试版支持 Windows/网页单文件 ≤ 64 MiB（Android 暂不支持）。只支持 STUN 直连，不提供 TURN 中继。
+
+## Windows 原生 IP 直连
+
+现已恢复无需域名/账号服务器的 Windows 原生客户端直连：Host 使用 `--direct --port 5000 --direct-key-file <文件>`，
+客户端窗口下方填写 IP/域名、端口、密钥，或使用 `--host <IP或域名> --port 5000 --direct-key-file <文件>`。
+域名仅用于系统 DNS 解析，后续连接解析出的 IP，TLS 仍不发送域名 SNI；注意 DNS 查询本身可能暴露域名。
+采用无域名 SNI 的 TLS ECDHE-PSK 加密协商；视频仍需 WebRTC UDP，适用于局域网/VPN/可路由公网地址，
+不提供仅靠一个 TCP 端口的 NAT 中继。安装、权限及限制详见 [IP 直连说明](docs/direct-ip.md)。
 
 ## 核心能力
 
@@ -39,7 +50,8 @@ Web、Android 和 Windows 原生客户端共享同一连接协议。账号以 pa
   使用 oneVPL 和 D3D11 视频内存解码、缩放及呈现，避免逐帧回读 CPU。
 - **跨平台客户端**：提供 Chromium 浏览器客户端、原生 Android 客户端和 Windows 原生客户端。
 - **远程输入与剪贴板**：支持键鼠控制、移动端触控板指针、点击/拖拽、双指滚动、缩放和平移，
-  以及双向纯文本剪贴板。
+  以及双向纯文本剪贴板和单文件复制粘贴；网页端接收使用显式保存入口。
+  详见 [单文件双向剪贴板说明](docs/file-clipboard.md)。
 - **账号与设备管理**：支持 passkey、Host 配对、Android 设备密钥、设备列表和一次性连接邀请。
 - **自托管服务**：提供 Node.js/SQLite 信令与账号服务，以及 Caddy、systemd 和 STUN-only coturn
   部署配置。

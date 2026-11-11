@@ -33,6 +33,7 @@ enum ClientFlags : std::uint32_t {
     kClientLowLatencyVideo = 1u << 2,
     kClientCursorState = 1u << 3,
     kClientTextInput = 1u << 4,
+    kClientClipboardFile = 1u << 5,
 };
 
 enum CursorFlags : std::uint32_t {

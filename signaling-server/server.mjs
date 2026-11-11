@@ -28,15 +28,6 @@ const secureCookies = expectedOrigin.startsWith('https://');
 const maxPendingBytes = 2 * 1024 * 1024;
 const maxTotalPendingBytes = 32 * 1024 * 1024;
 const maxSessions = 1024;
-/**
- * "上一场会话看着还在、其实客户端已经走了"要等多久才允许收回。
- *
- * ★ 存在的唯一理由是保护**刚拿到邀请、正在连**的那一次：客户端拿到 invite 到 WS 连上来之间
- *   有一小段窗口，那时候 `session.client` 还是 null。宽限期要大于那一段（正常 <1 秒），
- *   所以 20 秒非常宽松。
- */
-const staleConnectGraceMs =
-  Number.parseInt(process.env.REMOE_STALE_CONNECT_GRACE_MS ?? '20000', 10);
 const sessionIdleTimeoutMs = 2 * 60 * 1000;
 const webSessionLifetimeMs = 30 * 24 * 60 * 60 * 1000;
 const ceremonyLifetimeMs = 5 * 60 * 1000;
@@ -565,20 +556,9 @@ async function handleApi(request, response, url) {
   if (request.method === 'POST' && nativeConnectPath) {
     const nativeSession = requireNativeSession(request);
     const host = store.hostForUser(nativeConnectPath[1], nativeSession.userId);
-    const socket = host ? managedHosts.get(host.id) : null;
     if (!host) throw Object.assign(new Error('Host not found'), { status: 404 });
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
-      throw Object.assign(new Error('Host is offline'), { status: 409 });
-    }
-    if (socket.managedSession && managedSessionInUse(socket.managedSession)) {
-      throw Object.assign(new Error('Host is already in use'), { status: 409 });
-    }
-    if (socket.managedSession) reclaimManagedSession(socket.managedSession);
-    const sessionId = randomToken(16);
-    const signalingSession = createSession(sessionId, socket);
-    if (!signalingSession) throw Object.assign(new Error('Service is busy'), { status: 503 });
-    signalingSession.managedHostId = host.id;
-    socket.managedSession = signalingSession;
+    const signalingSession = connectManagedHost(host.id);
+    const sessionId = signalingSession.id;
     return json(response, 200, {
       invite: `${expectedOrigin.replace(/^http/, 'ws')}/signal#${sessionId}`,
     });
@@ -853,20 +833,9 @@ async function handleApi(request, response, url) {
   if (connectPath && request.method === 'POST') {
     const userId = requireUser(request);
     const host = store.hostForUser(connectPath[1], userId);
-    const socket = host ? managedHosts.get(host.id) : null;
     if (!host) throw Object.assign(new Error('Host not found'), { status: 404 });
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
-      throw Object.assign(new Error('Host is offline'), { status: 409 });
-    }
-    if (socket.managedSession && managedSessionInUse(socket.managedSession)) {
-      throw Object.assign(new Error('Host is already in use'), { status: 409 });
-    }
-    if (socket.managedSession) reclaimManagedSession(socket.managedSession);
-    const sessionId = randomToken(16);
-    const session = createSession(sessionId, socket);
-    if (!session) throw Object.assign(new Error('Service is busy'), { status: 503 });
-    session.managedHostId = host.id;
-    socket.managedSession = session;
+    const session = connectManagedHost(host.id);
+    const sessionId = session.id;
     return json(response, 200, { invite: `${expectedOrigin.replace(/^http/, 'ws')}/signal#${sessionId}` });
   }
 
@@ -964,36 +933,36 @@ function removeSession(session) {
   }
 }
 
-/**
- * 这场"已占用"的会话，到底还有没有客户端在用？
- *
- * ★ 判据刻意**不是**"`socket.managedSession` 在不在"。
- *
- * 客户端一旦**不干净地消失**（App 被冻结/被杀，WebSocket 来不及发出 close 帧），服务端只能靠
- * 心跳（30 秒一轮）或空闲清扫（`sessionIdleTimeoutMs` = 2 分钟，每 30 秒扫一次）才发现 ——
- * 最长 **~2.5 分钟**里 host 会一直被 409 `Host is already in use` 拒掉。
- * 用户看到的现象就是"**连不回来，只有把 App 杀掉重开才能连**"：
- * 进程一死，操作系统立刻关掉 socket，服务端这才释放。
- *
- * ⇒ 正确的判据是"**有没有活着的客户端**"：
- *   - 客户端 socket 仍是 OPEN ⇒ 真的在用，照旧拒绝；
- *   - 客户端 socket 已经不是 OPEN（半死），或压根没有客户端、且已过了宽限期 ⇒ 残局，收回；
- *   - 没有客户端但还在宽限期内 ⇒ 可能有人刚拿到邀请正准备连，照旧拒绝。
- */
-function managedSessionInUse(session) {
-  const client = session.client;
-  if (client && client.readyState === WebSocket.OPEN) return true;
-  return Date.now() - session.lastActivity <= staleConnectGraceMs;
-}
-
-/** 收回残局：把上面那份会话撤掉（`removeSession` 会顺手清掉 `host.managedSession`）。 */
-function reclaimManagedSession(session) {
-  const idleSeconds = Math.round((Date.now() - session.lastActivity) / 1000);
-  console.log(
-    `reclaiming stale signaling session ${session.id} (idle ${idleSeconds}s) for host ${session.managedHostId ?? 'unknown'}`,
-  );
-  session.client?.close(4001, 'Reclaimed by a newer connection');
-  removeSession(session);
+// Called only after the route has authenticated the host owner. Newest wins,
+// including an invitation whose client has not opened its WebSocket yet.
+function connectManagedHost(hostId) {
+  const socket = managedHosts.get(hostId);
+  const previous = [...sessions.values()].find((session) => session.managedHostId === hostId);
+  if (socket?.readyState !== WebSocket.OPEN && !(previous && !previous.host)) {
+    throw Object.assign(new Error('Host is offline'), { status: 409 });
+  }
+  if (!previous && sessions.size >= maxSessions) {
+    throw Object.assign(new Error('Service is busy'), { status: 503 });
+  }
+  if (previous) {
+    const client = previous.client;
+    const oldHost = previous.host;
+    removeSession(previous);
+    // Detach synchronously: late messages/close events must not affect the successor.
+    previous.client = null;
+    previous.host = null;
+    client?.close(4001, 'Replaced by a newer connection');
+    if (oldHost) {
+      if (managedHosts.get(hostId) === oldHost) managedHosts.delete(hostId);
+      oldHost.close(4001, 'Replaced by a newer connection');
+    }
+  }
+  // A used host must rebuild its PeerConnection. Keep the successor invitation
+  // and queue its signaling until the host re-registers with the same identity.
+  const session = createSession(randomToken(16), previous ? null : socket);
+  session.managedHostId = hostId;
+  if (session.host) session.host.managedSession = session;
+  return session;
 }
 
 function offeredProtocol(request) {
@@ -1045,12 +1014,14 @@ server.on('upgrade', (request, socket, head) => {
   }
   let session = sessions.get(id);
   let rejection = null;
-  if (role === 'client' && (!session || session.host?.readyState !== WebSocket.OPEN)) {
+  if (role === 'client' && (!session || (!session.managedHostId && session.host?.readyState !== WebSocket.OPEN))) {
     rejection = 'invite-not-found';
   }
   if (!session && role === 'host') session = createSession(id);
   if (!session && !rejection) rejection = 'service-unavailable';
-  if (session?.[role]) rejection = role === 'client' ? 'invite-in-use' : 'host-in-use';
+  if (session?.[role] || (role === 'host' && session?.managedHostId)) {
+    rejection = role === 'client' ? 'invite-in-use' : 'host-in-use';
+  }
   websocketServer.handleUpgrade(request, socket, head, (websocket) => {
     websocketServer.emit('connection', websocket, request, { type: 'signal', id, role, session, rejection });
   });
@@ -1088,11 +1059,19 @@ function handleManagedHost(socket, context) {
   managedHosts.set(context.hostId, socket);
   store.touchHost(context.hostId);
   socket.send('registered');
+  const pending = [...sessions.values()].find((session) =>
+    session.managedHostId === context.hostId && !session.host);
+  if (pending) {
+    pending.host = socket;
+    socket.managedSession = pending;
+    flushPending(pending, 'host', socket);
+  }
   socket.on('pong', () => {
     socket.isAlive = true;
     store.touchHost(context.hostId);
   });
   socket.on('message', (message, isBinary) => {
+    if (managedHosts.get(context.hostId) !== socket) return;
     const session = socket.managedSession;
     if (!session) {
       socket.close(1008, 'No authorized client session');
@@ -1111,6 +1090,7 @@ function handleManagedHost(socket, context) {
 }
 
 function relayMessage(socket, session, role, message, isBinary) {
+  if (sessions.get(session.id) !== session || session[role] !== socket) return;
   session.lastActivity = Date.now();
   if (!isBinary) {
     socket.close(1003, 'Binary signaling messages required');
@@ -1144,6 +1124,7 @@ function handleSignalSocket(socket, context) {
   socket.on('message', (message, isBinary) => relayMessage(socket, session, role, message, isBinary));
   socket.on('error', (error) => console.error(`WebSocket error for ${role} session ${id}:`, error.message));
   socket.on('close', () => {
+    if (sessions.get(id) !== session || session[role] !== socket) return;
     if (session[role] === socket) {
       session[role] = null;
       discardPendingFor(session, peerRole(role));
@@ -1196,7 +1177,8 @@ const heartbeat = setInterval(() => {
   for (const session of sessions.values()) {
     if (session.lastActivity >= now - sessionIdleTimeoutMs) continue;
     session.client?.terminate();
-    if (!session.managedHostId) session.host?.terminate();
+    // Cleanup is explicit: late client close events intentionally ignore removed sessions.
+    session.host?.terminate();
     removeSession(session);
   }
   store.deleteExpiredSessions();

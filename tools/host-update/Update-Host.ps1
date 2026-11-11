@@ -2,6 +2,10 @@
 param(
     [ValidateSet('Auto','AV1','X264')][string]$HostKind = 'Auto',
     [string]$SignalUrl,
+    [switch]$Direct,
+    [string]$BindAddress = '0.0.0.0',
+    [ValidateRange(1,65535)][int]$Port = 5000,
+    [string]$DirectKeyFile,
     [switch]$PlanOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -32,7 +36,7 @@ if ($existing) {
     $old = Read-ServiceCommand $existing.PathName
     if ([IO.Path]::GetFileName($old.Executable) -ne $exeName) { throw 'Unexpected existing service executable name.' }
     $workerArguments = $old.Arguments
-} else {
+} elseif (-not $Direct) {
     if (-not $SignalUrl -and -not $PlanOnly) { $SignalUrl = Read-Host 'WSS signal URL (for example wss://signal.example.com/signal)' }
     $uri = $null
     if (-not [uri]::TryCreate($SignalUrl, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'wss' -or $SignalUrl.Contains('"')) {
@@ -40,8 +44,22 @@ if ($existing) {
     }
     $workerArguments = '--signal-url "' + $SignalUrl + '"'
 }
+if ($Direct) {
+    if ($SignalUrl) { throw 'Do not combine -Direct with -SignalUrl.' }
+    $ip = $null
+    if (-not [Net.IPAddress]::TryParse($BindAddress, [ref]$ip) -or $BindAddress.Contains('"')) { throw 'BindAddress must be a numeric IP.' }
+    if (-not $DirectKeyFile) { throw '-Direct requires -DirectKeyFile. Generate one with New-DirectKey.ps1 first.' }
+    $keyPath = (Resolve-Path -LiteralPath $DirectKeyFile).Path
+    if ($keyPath.Contains('"')) { throw 'Unsupported quote in key file path.' }
+    $keyText = [IO.File]::ReadAllText($keyPath).TrimEnd()
+    if ($keyText -cnotmatch '^[A-Fa-f0-9]{64}$') { throw 'Key file must contain 64 hexadecimal characters.' }
+    $keyText = $null
+    $workerArguments = '--direct --bind "' + $BindAddress + '" --port ' + $Port + ' --direct-key-file "' + $keyPath + '"'
+} elseif ($DirectKeyFile -or $BindAddress -ne '0.0.0.0' -or $Port -ne 5000) {
+    throw '-DirectKeyFile/-BindAddress/-Port require -Direct.'
+}
 Write-Host "Target: $serviceName ($HostKind), installs into Program Files/remoe."
-Write-Host 'Only the Host is updated. Client and signaling-server changes are not required.'
+Write-Host 'This script updates only the Host. New features may also require updating the client or Web static assets; see the package README.'
 Write-Warning 'Updating stops this Host service and disconnects remote clients. Keep local access or another remote-control tool available.'
 if ($PlanOnly) { Write-Host 'Plan only: no changes made.'; return }
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())

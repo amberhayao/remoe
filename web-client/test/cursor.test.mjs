@@ -12,6 +12,7 @@ test('removes the hidden inline style when capturing again', async () => {
     render: () => h(RemoteViewer, {
       ...state, cursorStyle, videoStyle: {}, frameVisible: true,
       status: '', statusError: false, performanceStats: {},
+      fileBusy: false, fileStatus: '', fileName: '', fileUrl: '',
       touchMode: 'trackpad', activeModifiers: [], orientationLocked: false,
       wakeLockEnabled: false, viewportZoom: 1,
     }),

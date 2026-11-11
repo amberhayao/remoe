@@ -89,6 +89,10 @@ add_subdirectory("${LIBDATACHANNEL_ROOT}" third_party/libdatachannel EXCLUDE_FRO
 set_target_properties(datachannel PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 set(REMOE_WEBRTC_TRANSPORT_SOURCES
+    src/direct_connection.cpp
+    src/direct_connection.h
+    src/tcp_server.cpp
+    src/tcp_server.h
     src/webrtc_tcp_bootstrap.cpp
     src/webrtc_tcp_bootstrap.h
     src/webrtc_transport.cpp
@@ -108,7 +112,8 @@ function(add_remoe_webrtc_transport target enable_native_receiver)
     target_compile_options(${target} PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
     target_link_libraries(${target}
-        PUBLIC LibDataChannel::LibDataChannelStatic bcrypt crypt32 winmm)
+        PUBLIC LibDataChannel::LibDataChannelStatic bcrypt crypt32 winmm ws2_32
+        PRIVATE mbedtls)
 endfunction()
 
 # The shipping Host only answers browser/Android offers and sends encoded video.
@@ -179,6 +184,7 @@ add_executable(remoe_host
     src/text_input.h
     src/remoe.rc
     src/remoe_host.manifest
+    src/file_clipboard.cpp
     src/clipboard.cpp
     src/clipboard.h
     src/host_identity.cpp
@@ -294,6 +300,7 @@ if(REMOE_BUILD_X264_HOST)
         src/text_input.h
         src/remoe.rc
         src/remoe_host.manifest
+        src/file_clipboard.cpp
         src/clipboard.cpp
         src/clipboard.h
         src/encoded_video_frame.h
@@ -345,6 +352,7 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         src/remoe.rc
         src/account_client.cpp
         src/account_client.h
+        src/file_clipboard.cpp
         src/clipboard.cpp
         src/clipboard.h
         src/client_identity.cpp
@@ -355,6 +363,10 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         src/http_client.h
         src/launcher_window.cpp
         src/launcher_window.h
+        src/video_preferences.cpp
+        src/video_preferences.h
+        src/video_preferences_controls.cpp
+        src/video_preferences_controls.h
         src/protocol.h
         src/remoe_client.manifest
         src/video_chunk_assembler.h
@@ -378,7 +390,10 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         d3d11
         dxgi
         imm32
+        advapi32
+        wtsapi32
         shell32
+        ole32
         winhttp)
     install(TARGETS remoe_client RUNTIME DESTINATION bin)
 elseif(REMOE_BUILD_CLIENT)
@@ -386,6 +401,21 @@ elseif(REMOE_BUILD_CLIENT)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(remoe_file_clipboard_transport_test tests/file_clipboard_transport_test.cpp src/file_clipboard.cpp)
+    target_include_directories(remoe_file_clipboard_transport_test PRIVATE src)
+    target_compile_definitions(remoe_file_clipboard_transport_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(remoe_file_clipboard_transport_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /EHsc /utf-8>)
+    target_link_libraries(remoe_file_clipboard_transport_test PRIVATE remoe_webrtc_transport shell32 user32 advapi32 wtsapi32)
+    add_test(NAME file_clipboard_transport COMMAND remoe_file_clipboard_transport_test)
+    set_tests_properties(file_clipboard_transport PROPERTIES TIMEOUT 100 LABELS performance)
+    add_executable(remoe_file_clipboard_test tests/file_clipboard_test.cpp src/file_clipboard.cpp)
+    target_include_directories(remoe_file_clipboard_test PRIVATE src)
+    target_compile_definitions(remoe_file_clipboard_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(remoe_file_clipboard_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /EHsc /utf-8>)
+    target_link_libraries(remoe_file_clipboard_test PRIVATE shell32 user32 advapi32 wtsapi32)
+    add_test(NAME file_clipboard_win32 COMMAND remoe_file_clipboard_test --clipboard)
+    set_tests_properties(file_clipboard_win32 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 20)
+    add_test(NAME file_clipboard COMMAND remoe_file_clipboard_test)
     add_executable(remoe_stdio_log_test tests/stdio_log_test.cpp)
     target_include_directories(remoe_stdio_log_test PRIVATE src)
     target_compile_definitions(remoe_stdio_log_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -465,6 +495,45 @@ if(BUILD_TESTING)
         add_test(NAME x264_encoder_smoke COMMAND remoe_x264_encoder_smoke)
         set_tests_properties(x264_encoder_smoke PROPERTIES TIMEOUT 30)
     endif()
+
+    add_executable(remoe_video_recovery_transport_test tests/video_recovery_transport_test.cpp)
+    target_include_directories(remoe_video_recovery_transport_test PRIVATE src)
+    target_compile_definitions(remoe_video_recovery_transport_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(remoe_video_recovery_transport_test PRIVATE remoe_webrtc_transport_with_receiver)
+    add_test(NAME video_recovery_transport COMMAND remoe_video_recovery_transport_test)
+    set_tests_properties(video_recovery_transport PROPERTIES TIMEOUT 25)
+
+    add_executable(remoe_video_recovery_watchdog_test tests/video_recovery_watchdog_test.cpp)
+    target_include_directories(remoe_video_recovery_watchdog_test PRIVATE src)
+    add_test(NAME video_recovery_watchdog COMMAND remoe_video_recovery_watchdog_test)
+
+    add_executable(remoe_video_preferences_test tests/video_preferences_test.cpp src/video_preferences.cpp src/video_preferences_controls.cpp)
+    target_include_directories(remoe_video_preferences_test PRIVATE src)
+    target_compile_definitions(remoe_video_preferences_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _WIN32_WINNT=0x0A00)
+    target_compile_options(remoe_video_preferences_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    target_link_libraries(remoe_video_preferences_test PRIVATE shell32 ole32)
+    add_test(NAME video_preferences COMMAND remoe_video_preferences_test)
+    set_tests_properties(video_preferences PROPERTIES TIMEOUT 15)
+
+    add_executable(remoe_isolated_worker_test tests/isolated_worker_test.cpp src/isolated_worker.cpp)
+    target_include_directories(remoe_isolated_worker_test PRIVATE src)
+    target_compile_definitions(remoe_isolated_worker_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    add_test(NAME isolated_worker COMMAND remoe_isolated_worker_test)
+    set_tests_properties(isolated_worker PROPERTIES TIMEOUT 30)
+
+    add_executable(remoe_video_window_lifecycle_test tests/video_window_lifecycle_test.cpp src/video_window.cpp)
+    target_include_directories(remoe_video_window_lifecycle_test PRIVATE src)
+    target_compile_definitions(remoe_video_window_lifecycle_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _WIN32_WINNT=0x0A00)
+    target_compile_options(remoe_video_window_lifecycle_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    target_link_libraries(remoe_video_window_lifecycle_test PRIVATE d3d11 dxgi imm32)
+    add_test(NAME video_window_lifecycle COMMAND remoe_video_window_lifecycle_test)
+    set_tests_properties(video_window_lifecycle PROPERTIES TIMEOUT 15)
+
+    add_executable(remoe_direct_connection_smoke tests/direct_connection_smoke.cpp)
+    target_compile_definitions(remoe_direct_connection_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(remoe_direct_connection_smoke PRIVATE remoe_webrtc_transport_with_receiver)
+    add_test(NAME direct_connection_smoke COMMAND remoe_direct_connection_smoke)
+    set_tests_properties(direct_connection_smoke PROPERTIES TIMEOUT 45)
 
     add_executable(remoe_webrtc_transport_smoke
         tests/webrtc_transport_smoke.cpp)

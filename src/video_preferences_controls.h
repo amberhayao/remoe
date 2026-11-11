@@ -1,0 +1,14 @@
+#pragma once
+#include "video_preferences.h"
+#include <windows.h>
+namespace remoe {
+struct VideoPreferenceControls {
+    HWND fps;
+    HWND bitrate;
+    HWND scale;
+    HWND fixed_quality;
+    HWND quality;
+};
+void apply_video_preferences(const VideoPreferenceControls& controls, const VideoPreferences& settings);
+VideoPreferences read_video_preferences(const VideoPreferenceControls& controls);
+} // namespace remoe

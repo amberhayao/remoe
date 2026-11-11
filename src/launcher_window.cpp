@@ -2,7 +2,9 @@
 
 #include "account_client.h"
 #include "client_identity.h"
+#include "direct_connection.h"
 #include "resource.h"
+#include "video_preferences_controls.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -32,6 +34,12 @@ constexpr int kScaleEdit = 108;
 constexpr int kStatusText = 109;
 constexpr int kFixedQualityCheck = 110;
 constexpr int kQualityEdit = 111;
+constexpr int kDirectHost = 112;
+constexpr int kDirectPort = 113;
+constexpr int kDirectKey = 114;
+constexpr int kDirectConnect = 115;
+constexpr int kRememberDirect = 116;
+constexpr int kForgetDirect = 117;
 
 std::wstring widen(std::string_view value) {
     if (value.empty()) return {};
@@ -107,7 +115,7 @@ public:
             throw std::runtime_error("could not register the client launcher window");
         }
         constexpr DWORD window_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        RECT rectangle{0, 0, scale(620), scale(490)};
+        RECT rectangle{0, 0, scale(620), scale(650)};
         AdjustWindowRectExForDpi(&rectangle, window_style, FALSE, 0, dpi_);
         window_ = CreateWindowExW(0, window_class.lpszClassName, L"remoe client", window_style,
                                   CW_USEDEFAULT, CW_USEDEFAULT,
@@ -192,11 +200,43 @@ private:
         logout_ = add_control(L"BUTTON", L"退出登录", BS_PUSHBUTTON, 220, 395, 90, 28, kLogoutButton);
         status_ = add_control(L"STATIC", L"请输入服务器地址并使用 passkey 登录。", SS_LEFT,
                               20, 440, 575, 40, kStatusText);
+        add_control(L"STATIC", L"IP 直连（无需登录；双方使用相同的 64 位十六进制密钥）", 0, 20, 490, 575, 22);
+        add_control(L"STATIC", L"IP/域名", 0, 20, 523, 65, 22);
+        direct_host_ = add_control(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 90, 520, 275, 25, kDirectHost);
+        add_control(L"STATIC", L"端口", 0, 385, 523, 40, 22);
+        direct_port_ = add_control(L"EDIT", L"5000", WS_BORDER | ES_NUMBER, 435, 520, 75, 25, kDirectPort);
+        add_control(L"STATIC", L"密钥", 0, 20, 563, 60, 22);
+        direct_key_ = add_control(L"EDIT", L"", WS_BORDER | ES_PASSWORD | ES_AUTOHSCROLL, 90, 560, 355, 25, kDirectKey);
+        SendMessageW(direct_key_, EM_SETLIMITTEXT, 64, 0);
+        direct_connect_ = add_control(L"BUTTON", L"IP 直连", BS_PUSHBUTTON, 465, 558, 130, 28, kDirectConnect);
+        remember_direct_ = add_control(L"BUTTON", L"记住地址和密钥（本机加密）", BS_AUTOCHECKBOX, 90, 603, 340, 25, kRememberDirect);
+        SendMessageW(remember_direct_, BM_SETCHECK, BST_CHECKED, 0);
+        forget_direct_ = add_control(L"BUTTON", L"忘记密钥", BS_PUSHBUTTON, 465, 600, 130, 28, kForgetDirect);
+        apply_video_preferences(video_controls(), load_video_preferences());
         update_controls();
         if (const auto identity = load_client_identity()) {
             identity_ = identity;
             SetWindowTextW(server_, widen(identity->server_origin).c_str());
-            begin_restore();
+            set_status("已加载账号配置；点刷新恢复登录，或直接使用下方 IP 直连。\nIP 直连不会自动访问账号服务器。");
+            update_controls();
+        }
+        if (auto direct = load_direct_client_profile()) {
+            SetWindowTextW(direct_host_, widen(direct->host).c_str());
+            SetWindowTextW(direct_port_, std::to_wstring(direct->port).c_str());
+            SetWindowTextW(direct_key_, widen(direct->key).c_str());
+            SecureZeroMemory(direct->key.data(), direct->key.size());
+            saved_direct_key_loaded_ = true;
+            set_status("已安全填入上次直连地址和密钥，点击 IP 直连即可。密钥仅保存在本机当前 Windows 用户下。");
+        }
+    }
+
+    VideoPreferenceControls video_controls() const noexcept {
+        return {fps_, bitrate_, scale_, fixed_quality_, quality_};
+    }
+
+    void remember_video_settings(const VideoPreferences& settings) noexcept {
+        if (!save_video_preferences(settings)) {
+            OutputDebugStringW(L"remoe: video settings could not be saved; current connection is unaffected.\n");
         }
     }
 
@@ -214,6 +254,12 @@ private:
         EnableWindow(connect_, idle && identity_.has_value() && host_online);
         const bool fixed_quality =
             SendMessageW(fixed_quality_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        EnableWindow(direct_host_, idle);
+        EnableWindow(direct_port_, idle);
+        EnableWindow(direct_key_, idle);
+        EnableWindow(direct_connect_, idle);
+        EnableWindow(remember_direct_, idle);
+        EnableWindow(forget_direct_, idle);
         EnableWindow(bitrate_, idle);
         EnableWindow(quality_, idle && fixed_quality);
     }
@@ -289,16 +335,14 @@ private:
         const int selected = static_cast<int>(SendMessageW(hosts_list_, LB_GETCURSEL, 0, 0));
         if (selected < 0 || static_cast<std::size_t>(selected) >= hosts_.size()) return;
         try {
-            pending_selection_.fps = control_u32(fps_, 1, 240, "FPS");
-            pending_selection_.bitrate_mbps = control_u32(bitrate_, 1, 1000, "bitrate");
-            pending_selection_.scale_percent = control_u32(scale_, 10, 100, "scale");
-            pending_selection_.fixed_quality =
-                SendMessageW(fixed_quality_, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            pending_selection_.quality = control_u32(quality_, 1, 51, "quality");
+            static_cast<VideoPreferences&>(pending_selection_) = read_video_preferences(video_controls());
+            remember_video_settings(pending_selection_);
         } catch (const std::exception& error) {
             set_status(error.what());
             return;
         }
+        pending_selection_.direct_host.clear();
+        pending_selection_.direct_key.clear();
         const ClientIdentity identity = *identity_;
         const std::string host_id = hosts_[static_cast<std::size_t>(selected)].id;
         set_status("正在创建安全连接…");
@@ -309,6 +353,48 @@ private:
             result.invite = account.connect_host(host_id, result.tokens->access_token);
             return result;
         });
+    }
+
+    void begin_direct_connect() {
+        if (task_kind_ != TaskKind::None || session_running_) return;
+        try {
+            ClientLaunchSelection selection;
+            selection.direct_host = narrow(control_text(direct_host_));
+            selection.direct_port = static_cast<std::uint16_t>(control_u32(direct_port_, 1, 65535, "port"));
+            selection.direct_key = narrow(control_text(direct_key_));
+            if (!valid_direct_address(selection.direct_host)) throw std::runtime_error("请输入 IP 或域名；不要填写 https://、端口或方括号（端口单独填写）");
+            if (!valid_direct_key(selection.direct_key)) throw std::runtime_error("密钥必须为双方相同的 64 位十六进制随机密钥");
+            static_cast<VideoPreferences&>(selection) = read_video_preferences(video_controls());
+            remember_video_settings(selection);
+            if (SendMessageW(remember_direct_, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                save_direct_client_profile({selection.direct_host, selection.direct_port, selection.direct_key});
+                saved_direct_key_loaded_ = true;
+            } else {
+                delete_direct_client_profile();
+            }
+            pending_selection_ = std::move(selection);
+            start_remote_session({});
+        } catch (const std::exception& error) { set_status(error.what()); }
+    }
+
+    void forget_direct_key(bool clear_input) {
+        if (session_running_ || task_kind_ != TaskKind::None) return;
+        try {
+            delete_direct_client_profile();
+            SendMessageW(remember_direct_, BM_SETCHECK, BST_UNCHECKED, 0);
+            saved_direct_key_loaded_ = false;
+            if (clear_input) {
+                SetWindowTextW(direct_key_, L"");
+                if (!pending_selection_.direct_key.empty()) {
+                    SecureZeroMemory(pending_selection_.direct_key.data(), pending_selection_.direct_key.size());
+                    pending_selection_.direct_key.clear();
+                }
+            }
+            set_status("已删除本机保存的直连地址和密钥。不会更改 Host 的密钥。");
+        } catch (const std::exception& error) {
+            SendMessageW(remember_direct_, BM_SETCHECK, BST_CHECKED, 0);
+            set_status(error.what());
+        }
     }
 
     void begin_logout() {
@@ -467,12 +553,27 @@ private:
             }
             return 0;
         case WM_COMMAND:
+            if (HIWORD(wparam) == EN_CHANGE) {
+                const auto control = LOWORD(wparam);
+                if ((control == kDirectHost || control == kDirectPort) && saved_direct_key_loaded_) {
+                    saved_direct_key_loaded_ = false;
+                    SetWindowTextW(direct_key_, L""); // Never send an auto-filled PSK to an edited endpoint.
+                    set_status("地址或端口已改变，请重新输入对应 Host 的密钥。");
+                } else if (control == kDirectKey) {
+                    saved_direct_key_loaded_ = false;
+                }
+            }
             if (HIWORD(wparam) == LBN_SELCHANGE && LOWORD(wparam) == kHostList) update_controls();
             else if (HIWORD(wparam) == BN_CLICKED) {
                 switch (LOWORD(wparam)) {
                 case kLoginButton: begin_login(); break;
                 case kRefreshButton: begin_refresh(); break;
                 case kConnectButton: begin_connect(); break;
+                case kDirectConnect: begin_direct_connect(); break;
+                case kForgetDirect: forget_direct_key(true); break;
+                case kRememberDirect:
+                    if (SendMessageW(remember_direct_, BM_GETCHECK, 0, 0) != BST_CHECKED) forget_direct_key(false);
+                    break;
                 case kLogoutButton: begin_logout(); break;
                 case kFixedQualityCheck: update_controls(); break;
                 }
@@ -483,6 +584,7 @@ private:
                 set_status("请先关闭远程播放窗口，再退出 remoe client。");
                 return 0;
             }
+            try { remember_video_settings(read_video_preferences(video_controls())); } catch (...) {}
             DestroyWindow(window_);
             return 0;
         case WM_DESTROY:
@@ -510,6 +612,9 @@ private:
     HWND fixed_quality_ = nullptr;
     HWND quality_ = nullptr;
     HWND status_ = nullptr;
+    HWND direct_host_ = nullptr, direct_port_ = nullptr, direct_key_ = nullptr, direct_connect_ = nullptr;
+    HWND remember_direct_ = nullptr, forget_direct_ = nullptr;
+    bool saved_direct_key_loaded_ = false;
     HFONT font_ = nullptr;
     bool font_owned_ = false;
     UINT dpi_ = 96;

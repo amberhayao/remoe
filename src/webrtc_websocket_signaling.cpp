@@ -175,7 +175,8 @@ public:
 
     void connect(const std::string& url, std::chrono::milliseconds timeout,
                  std::function<bool()> stop_requested, bool client_role,
-                 std::vector<std::string> protocols = {}) {
+                 std::vector<std::string> protocols = {},
+                 std::function<void()> on_disconnected = {}) {
         rtc::WebSocket::Configuration configuration;
         configuration.connectionTimeout = timeout;
         configuration.maxMessageSize = 1024 * 1024 + 1024;
@@ -196,13 +197,16 @@ public:
                 self->changed_.notify_all();
             }
         });
-        websocket_->onClosed([weak_self] {
+        websocket_->onClosed([weak_self, on_disconnected = std::move(on_disconnected)] {
             if (const auto self = weak_self.lock()) {
                 {
                     std::lock_guard lock(self->mutex_);
                     self->closed_ = true;
                 }
                 self->changed_.notify_all();
+                // Managed sessions keep signaling alive after bootstrap. A server
+                // takeover must also stop the active P2P stream, not just its WS.
+                try { if (on_disconnected) on_disconnected(); } catch (...) {}
             }
         });
         websocket_->onError([weak_self](std::string error) {
@@ -496,7 +500,7 @@ std::unique_ptr<WebRtcTransport> establish_managed_host_webrtc(
     constexpr auto connection_timeout = std::chrono::seconds(15);
     stream->connect(endpoint, timeout == (std::chrono::milliseconds::max)()
                                   ? connection_timeout : timeout,
-                    std::move(stop_requested), false, {protocol});
+                    std::move(stop_requested), false, {protocol}, callbacks.on_closed);
     if (on_signaling_open) on_signaling_open();
 
     WebRtcTcpBootstrapIo io;

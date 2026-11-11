@@ -7,11 +7,13 @@
 #endif
 #include "adaptive_stream_controller.h"
 #include "clipboard.h"
+#include "file_clipboard.h"
 #include "encoded_video_frame.h"
 #include "host_identity.h"
 #include "protocol.h"
 #include "text_input.h"
 #include "webrtc_websocket_signaling.h"
+#include "direct_connection.h"
 #include "windows_service.h"
 #include "input_desktop_thread.h"
 #include "host_recovery.h"
@@ -120,6 +122,10 @@ struct Options {
     std::uint32_t max_fps = 0;
     std::uint32_t max_bitrate_mbps = 0;
     std::string signaling_url;
+    bool direct = false;
+    std::string bind_address = "0.0.0.0";
+    std::uint16_t port = 5000;
+    std::string direct_key_file;
     bool repair = false;
     bool legacy_invite = false;
     bool check_encoder = false;
@@ -502,7 +508,11 @@ void print_help() {
         "  --output <index>   Desktop output index (default: 0)\n"
         "  --max-fps <1-240>  Optional maximum client frame rate (default: unlimited)\n"
         "  --max-bitrate <Mbps> Optional maximum client bitrate (default: unlimited)\n"
-        "  --signal-url <ws(s)://...> WebSocket signaling URL (required)\n"
+        "  --signal-url <ws(s)://...> WebSocket signaling URL (account mode)\n"
+        "  --direct           Direct IP mode; no account, DNS, SNI or public STUN\n"
+        "  --bind <IP>        Direct listen address (default: 0.0.0.0, also IPv6)\n"
+        "  --port <1-65535>   Direct TLS signaling port (default: 5000)\n"
+        "  --direct-key-file <path> Required 64-hex PSK file in direct mode\n"
         "  --repair           Rebind this Host to an account and rotate its credential\n"
         "  --legacy-invite    Print an anonymous invite for the native client\n"
         "  --check-encoder    Encode one test frame and exit (no signaling required)\n"
@@ -530,6 +540,7 @@ Options parse_options(int argc, char** argv) {
             if (++i >= argc) throw std::runtime_error("missing value after " + std::string(arg));
             continue;
         }
+        if (arg == "--direct") { options.direct = true; continue; }
         if (arg == "--repair") {
             options.repair = true;
             continue;
@@ -550,9 +561,21 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--max-bitrate" || arg == "--bitrate") {
             options.max_bitrate_mbps = parse_u32(value, arg, 1, 1000);
         } else if (arg == "--signal-url") options.signaling_url = value;
+        else if (arg == "--bind") options.bind_address = value;
+        else if (arg == "--port") options.port = static_cast<std::uint16_t>(parse_u32(value, arg, 1, 65535));
+        else if (arg == "--direct-key-file") options.direct_key_file = value;
         else throw std::runtime_error("unknown option: " + std::string(arg));
     }
-    if (options.signaling_url.empty() && !options.check_encoder) {
+    if (options.direct) {
+        if (!options.signaling_url.empty() || options.repair || options.legacy_invite || options.check_encoder) {
+            throw std::runtime_error("--direct cannot be combined with signaling/account/encoder options");
+        }
+        if (options.direct_key_file.empty()) throw std::runtime_error("--direct requires --direct-key-file");
+        if (!remoe::valid_direct_ip(options.bind_address)) throw std::runtime_error("--bind must be a numeric IP");
+    } else if (!options.direct_key_file.empty() || options.bind_address != "0.0.0.0" || options.port != 5000) {
+        throw std::runtime_error("--bind/--port/--direct-key-file require --direct");
+    }
+    if (options.signaling_url.empty() && !options.check_encoder && !options.direct) {
         throw std::runtime_error("--signal-url is required");
     }
     if (options.repair && options.legacy_invite) {
@@ -623,7 +646,8 @@ bool validate_client_settings(const remoe::protocol::ClientConfig& request,
                            remoe::protocol::kClientStreamStatus |
                            remoe::protocol::kClientLowLatencyVideo |
                            remoe::protocol::kClientCursorState |
-                           remoe::protocol::kClientTextInput)) != 0 ||
+                           remoe::protocol::kClientTextInput |
+                           remoe::protocol::kClientClipboardFile)) != 0 ||
         request.fps_num == 0 || request.fps_num > 240 ||
         request.scale_percent < 10 || request.scale_percent > 100 ||
         (options.max_fps != 0 && request.fps_num > options.max_fps) ||
@@ -852,7 +876,14 @@ int run(const Options& options) {
     ensure_firewall_rule();
     std::optional<remoe::ManagedHostIdentity> host_identity;
     std::string signaling_invite;
-    if (options.legacy_invite) {
+    std::string direct_key;
+    std::unique_ptr<remoe::DirectHostListener> direct_listener;
+    if (options.direct) {
+        direct_key = remoe::load_direct_key_file(options.direct_key_file);
+        direct_listener = std::make_unique<remoe::DirectHostListener>(options.bind_address, options.port);
+        std::cout << "Direct TLS-PSK listen: " << options.bind_address << ":" << options.port
+                  << " (no DNS/SNI; configure TCP firewall/NAT explicitly)\n" << std::flush;
+    } else if (options.legacy_invite) {
         signaling_invite = remoe::create_webrtc_signaling_invite(options.signaling_url);
     } else {
         std::optional<remoe::ManagedHostIdentity> saved_identity;
@@ -889,7 +920,7 @@ int run(const Options& options) {
     if (options.max_bitrate_mbps) std::cout << options.max_bitrate_mbps << " Mbps";
     else std::cout << "unlimited";
     std::cout << '\n';
-    std::cout << "\nRegistering with signaling server...\n" << std::flush;
+    if (!options.direct) std::cout << "\nRegistering with signaling server...\n" << std::flush;
 
     const auto epoch = Clock::now();
     bool first_registration = true;
@@ -899,6 +930,9 @@ int run(const Options& options) {
         std::atomic_bool key_frame_requested{false};
         std::atomic_bool cursor_state_refresh_requested{false};
         std::atomic_bool clipboard_enabled{false};
+        std::atomic_bool file_clipboard_enabled{false};
+        remoe::FileClipboardTransfer file_clipboard; // serialized by input_thread
+        DWORD file_receive_sequence = 0;
         std::atomic_bool text_input_enabled{false};
         std::atomic<DWORD> clipboard_sequence{GetClipboardSequenceNumber()};
         std::atomic_uint32_t outbound_clipboard_sequence{0};
@@ -911,7 +945,7 @@ int run(const Options& options) {
         remoe::InputDesktopThread input_thread([&] {
             release_remote_inputs(pressed_keys, pressed_buttons);
             injection_warning_shown = false;
-        }, {}, remoe::InputDesktopThread::kInputAccess, "input");
+        }, {}, remoe::InputDesktopThread::kInputAccess | DESKTOP_CREATEWINDOW, "input");
         std::atomic<remoe::WebRtcTransport*> active_transport{nullptr};
         std::mutex adaptive_controller_mutex;
         std::shared_ptr<remoe::AdaptiveStreamController> adaptive_controller;
@@ -1022,6 +1056,28 @@ int run(const Options& options) {
                     return;
                 }
             }
+            if (message.size() >= sizeof(remoe::FileClipboardHeader)) {
+                remoe::FileClipboardHeader h;
+                std::memcpy(&h, message.data(), sizeof(h));
+                if (h.magic == remoe::kFileClipboardMagic) {
+                    if (!file_clipboard_enabled) return;
+                    input_thread.run([&](remoe::InputDesktopThread::State desktop) {
+                        if (!desktop.available || !desktop.default_desktop) { file_clipboard.cancel_receive(); return; }
+                        if (h.kind == 1) file_receive_sequence = GetClipboardSequenceNumber();
+                        bool accepted = false;
+                        if (auto path = file_clipboard.receive(message)) {
+                            accepted = file_receive_sequence == GetClipboardSequenceNumber() && remoe::write_clipboard_file(*path);
+                            if (accepted) clipboard_sequence = GetClipboardSequenceNumber();
+                        }
+                        if (h.kind == 3) {
+                            h.kind = accepted ? 5 : 6; h.payload_size = 0;
+                            if (auto* transport = active_transport.load())
+                                (void)transport->send_binary(remoe::make_file_clipboard_message(h));
+                        }
+                    });
+                    return;
+                }
+            }
             if (message.size() >= sizeof(remoe::protocol::ClipboardHeader)) {
                 remoe::protocol::ClipboardHeader header;
                 std::memcpy(&header, message.data(), sizeof(header));
@@ -1043,6 +1099,7 @@ int run(const Options& options) {
                     input_thread.run([&](remoe::InputDesktopThread::State desktop) {
                         // Do not bridge the user's clipboard into the login desktop.
                         if (!desktop.available || !desktop.default_desktop) return;
+                        file_clipboard.cancel_receive();
                         if (remoe::write_clipboard_text(text)) {
                             clipboard_sequence = GetClipboardSequenceNumber();
                         } else {
@@ -1157,7 +1214,16 @@ int run(const Options& options) {
                 }
                 std::cout << "Waiting for client (Ctrl+C to stop)\n" << std::flush;
             };
-            if (options.legacy_invite) {
+            if (options.direct) {
+                std::cout << "Waiting for authenticated direct client...\n" << std::flush;
+                control_channel = direct_listener->accept(direct_key, std::move(control_callbacks),
+                    [] { return !g_running.load(); },
+#if defined(REMOE_X264_HOST)
+                    remoe::WebRtcTransport::VideoCodec::H264);
+#else
+                    remoe::WebRtcTransport::VideoCodec::AV1);
+#endif
+            } else if (options.legacy_invite) {
                 control_channel = remoe::establish_webrtc_over_websocket(
                     remoe::WebRtcTransport::Role::Answerer, signaling_invite,
                     std::move(control_callbacks), (std::chrono::milliseconds::max)(),
@@ -1220,6 +1286,7 @@ int run(const Options& options) {
             }
         }
         clipboard_enabled = (request.flags & remoe::protocol::kClientClipboardText) != 0;
+        file_clipboard_enabled = (request.flags & remoe::protocol::kClientClipboardFile) != 0;
         text_input_enabled = (request.flags & remoe::protocol::kClientTextInput) != 0;
         const bool stream_status_enabled =
             (request.flags & remoe::protocol::kClientStreamStatus) != 0;
@@ -1326,7 +1393,46 @@ int run(const Options& options) {
         }
 
         bool first_input = true;
-        bool first_clipboard_poll = true;
+        // File transport must not wait for a video frame, capture timeout, or
+        // encoder recovery. Clipboard access still runs on the serialized input
+        // desktop thread, preserving desktop guards and sequence suppression.
+        std::jthread clipboard_monitor([&](std::stop_token stop) {
+            bool first_clipboard_poll = true;
+            try {
+                while (!stop.stop_requested() && g_running && session_running && control_channel->is_open()) {
+                    bool sending = false;
+                    if (clipboard_enabled || file_clipboard_enabled) {
+                        input_thread.run([&](remoe::InputDesktopThread::State desktop) {
+                            if (!desktop.available || !desktop.default_desktop) {
+                                file_clipboard.cancel_send(); file_clipboard.cancel_receive(); return;
+                            }
+                            // Observe and update the sequence on the same serialized thread
+                            // as receive/publication, so a remote file cannot echo back.
+                            const DWORD current = GetClipboardSequenceNumber();
+                            const DWORD previous = clipboard_sequence.exchange(current);
+                            if (first_clipboard_poll || current != previous) {
+                                first_clipboard_poll = false;
+                                file_clipboard.cancel_send();
+                                if (file_clipboard_enabled && remoe::clipboard_has_files()) {
+                                    if (auto path = remoe::read_clipboard_file()) file_clipboard.offer(*path);
+                                } else if (clipboard_enabled) {
+                                    if (auto text = remoe::read_clipboard_text(); text &&
+                                        !send_clipboard_text(*control_channel, *text, outbound_clipboard_sequence++)) session_running = false;
+                                }
+                            }
+                            if (file_clipboard_enabled &&
+                                !file_clipboard.pump_batch([&](auto bytes) { return control_channel->send_binary(bytes); },
+                                                          [&] { return control_channel->buffered_amount(); })) session_running = false;
+                            sending = file_clipboard.sending();
+                        });
+                    }
+                    std::this_thread::sleep_for(sending ? remoe::kClipboardFileActivePoll : remoe::kClipboardFileIdlePoll);
+                }
+            } catch (const std::exception& error) {
+                std::cerr << "Clipboard worker failed: " << error.what() << '\n';
+                session_running = false;
+            }
+        });
         std::optional<remoe::protocol::CursorState> last_cursor_state;
         std::uint32_t outbound_cursor_sequence = 0;
         std::uint64_t frame_number = 0;
@@ -1445,22 +1551,6 @@ int run(const Options& options) {
             std::this_thread::sleep_until(next_frame);
             next_frame += frame_interval;
 
-            const DWORD current_clipboard_sequence = GetClipboardSequenceNumber();
-            const DWORD previous_clipboard_sequence =
-                clipboard_sequence.exchange(current_clipboard_sequence);
-            if (clipboard_enabled && (first_clipboard_poll ||
-                current_clipboard_sequence != previous_clipboard_sequence)) {
-                first_clipboard_poll = false;
-                std::optional<std::string> text;
-                input_thread.run([&](remoe::InputDesktopThread::State desktop) {
-                    if (desktop.available && desktop.default_desktop) text = remoe::read_clipboard_text();
-                });
-                if (text && !send_clipboard_text(*control_channel, *text,
-                                         outbound_clipboard_sequence++)) {
-                    session_running = false;
-                    break;
-                }
-            }
 
             if (cursor_state_enabled) {
                 const bool refresh_requested =
@@ -1557,6 +1647,8 @@ int run(const Options& options) {
             }
         }
         session_running = false;
+        clipboard_monitor.request_stop();
+        clipboard_monitor.join();
         control_channel->close();
         {
             std::lock_guard lock(adaptive_controller_mutex);

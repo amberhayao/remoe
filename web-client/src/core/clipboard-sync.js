@@ -40,11 +40,16 @@ export class ClipboardSynchronizer {
   stop() {
     if (!this.#started) return;
     this.#started = false;
+    this.#generation += 1;
     this.#window.removeEventListener('focus', this.#handleOpportunity);
     this.#document.removeEventListener('pointerdown', this.#handleInteraction, true);
     this.#clipboard?.removeEventListener?.('clipboardchange', this.#handleClipboardChange);
     if (this.#timer !== null) this.#window.clearInterval(this.#timer);
     this.#timer = null;
+  }
+
+  async rememberLocalText() {
+    try { this.#lastText = await this.#clipboard?.readText(); } catch { /* permission denied */ }
   }
 
   async syncLocal() {

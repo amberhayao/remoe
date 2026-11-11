@@ -21,6 +21,8 @@ import {
   encodeStreamReady,
 } from './protocol.js';
 
+import { FILE_MAGIC, FileClipboardReceiver, decodeFileMessage, sendClipboardFile } from './file-clipboard.js';
+
 const registrationErrors = Object.freeze({
   'error:invite-not-found': '邀请不存在、已经过期，或 Host 不在线',
   'error:invite-in-use': '这个邀请已经有 Client 在使用',
@@ -115,6 +117,12 @@ export class RemoeBrowserClient {
   #inputSequence = 0;
   #inputReady = false;
   #clipboardSequence = 0;
+  #fileReceiver = new FileClipboardReceiver();
+  #fileSending = false;
+  #fileSequence = 0;
+  #fileAck = null;
+  #fileReceiveStarted = 0;
+  #fileProgressAt = 0;
   #lastKeyFrameRequest = Number.NEGATIVE_INFINITY;
 
   /**
@@ -146,6 +154,8 @@ export class RemoeBrowserClient {
   stop() {
     if (this.#stopped) return;
     this.#stopped = true;
+    this.#fileReceiver.reset();
+    this.#fileAck?.reject(new Error('文件传输已断开'));
     if (this.#clockTimer) clearInterval(this.#clockTimer);
     try { this.#decoder?.close(); } catch { /* already closed */ }
     try { this.#control?.close(); } catch { /* already closed */ }
@@ -165,6 +175,26 @@ export class RemoeBrowserClient {
     if (!this.#inputReady || this.#control?.readyState !== 'open') return false;
     this.#control.send(encodeClipboardText(text, this.#clipboardSequence++));
     return true;
+  }
+
+  async sendFile(file, onProgress = (_percent) => {}) {
+    if (this.#fileSending) throw new Error('已有文件正在发送');
+    if (!this.#inputReady || this.#control?.readyState !== 'open') throw new Error('请先连接远端');
+    this.#fileSending = true;
+    const id = ++this.#fileSequence;
+    let timer;
+    const ack = new Promise((resolve, reject) => {
+      this.#fileAck = { id, resolve, reject };
+      timer = setTimeout(() => reject(new Error('Host 文件接收确认超时')), 120_000);
+    });
+    // Observe rejection while chunks are still being sent.
+    ack.catch(() => {});
+    try {
+      await sendClipboardFile(this.#control, file, id, onProgress, () => !this.#stopped);
+      await ack;
+    } finally {
+      clearTimeout(timer); this.#fileAck = null; this.#fileSending = false;
+    }
   }
 
   async #connectWebSocket() {
@@ -193,6 +223,10 @@ export class RemoeBrowserClient {
       };
       socket.onerror = () => fail(new Error('无法连接 WSS 信令服务器'));
       socket.onclose = (event) => {
+        if (!this.#stopped && event.code === 4001 && event.reason === 'Replaced by a newer connection') {
+          fail(new Error('此 Host 已被其他客户端接管，当前连接已断开'));
+          return;
+        }
         if (!this.#stopped && !this.#bootstrapComplete) {
           fail(new Error(event.reason || 'WebSocket 在 WebRTC 握手完成前关闭'));
         }
@@ -322,6 +356,32 @@ export class RemoeBrowserClient {
     const magic = bytes.byteLength >= 4
       ? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true)
       : 0;
+    if (magic === FILE_MAGIC) {
+      try {
+        const h = decodeFileMessage(bytes);
+        if (h.kind === 5 || h.kind === 6) {
+          if (this.#fileAck?.id === h.id) {
+            if (h.kind === 5) this.#fileAck.resolve();
+            else this.#fileAck.reject(new Error('Host 未接受文件：剪贴板已更改、桌面不可用或缓存限额已满'));
+          }
+        } else {
+          const result = this.#fileReceiver.receive(bytes);
+          const now = performance.now();
+          if (h.kind === 1) { this.#fileReceiveStarted = now; this.#fileProgressAt = 0; }
+          const elapsed = Math.max(1, now - this.#fileReceiveStarted);
+          const received = h.offset + (h.kind === 2 ? h.payload.length : 0);
+          const speed = received / 1048576 / (elapsed / 1000);
+          if (h.kind !== 2 || now - this.#fileProgressAt >= 100) {
+            this.#fileProgressAt = now;
+            this.#events.onFileProgress?.(h.kind === 4 ? '远端已取消文件传输' :
+              h.kind === 3 ? '文件接收完成' :
+              '正在接收 ' + (h.size ? Math.round(received / h.size * 100) : 0) + '% · ' + speed.toFixed(2) + ' MiB/s');
+          }
+          if (result) this.#events.onFile?.({ ...result, speedMiBs: speed });
+        }
+      } catch (error) { this.#events.onFileProgress?.(error.message); }
+      return;
+    }
     if (magic === MAGIC.clipboard) {
       const clipboard = decodeClipboardText(bytes);
       this.#events.onClipboard?.(clipboard.text);

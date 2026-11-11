@@ -1,18 +1,17 @@
 #pragma once
 
+#include "video_preferences.h"
 #include <cstdint>
 #include <functional>
 #include <string>
 
 namespace remoe {
 
-struct ClientLaunchSelection {
+struct ClientLaunchSelection : VideoPreferences {
     std::string invite_url;
-    std::uint32_t fps = 60;
-    std::uint32_t bitrate_mbps = 20;
-    std::uint32_t scale_percent = 100;
-    bool fixed_quality = false;
-    std::uint32_t quality = 28;
+    std::string direct_host;
+    std::uint16_t direct_port = 5000;
+    std::string direct_key;
 };
 
 void show_client_launcher(std::function<void(const ClientLaunchSelection&)> start_session);

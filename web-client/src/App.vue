@@ -105,6 +105,10 @@ const bitrate = ref(20);
 const rateControl = ref<'cbr' | 'fixed-quality'>('cbr');
 const quality = ref(28);
 const scale = ref(100);
+const fileBusy = ref(false);
+const fileStatus = ref('');
+const fileName = ref('');
+const fileUrl = ref('');
 const running = ref(false);
 const supported = ref(true);
 const status = ref('');
@@ -154,6 +158,33 @@ let hostCursorState: HostCursorState = {
   x: 32768, y: 32768, visible: false, embeddedInVideo: false, insideOutput: false,
 };
 let accountRefreshTimer: number | null = null;
+
+async function sendFile(file: File) {
+  const session = client.value;
+  if (!session || fileBusy.value) return;
+  fileBusy.value = true;
+  const sync = clipboardSynchronizer;
+  sync?.stop();
+  try {
+    fileStatus.value = '正在发送 ' + file.name;
+    const started = performance.now();
+    await session.sendFile(file, (percent: number) => {
+      const seconds = Math.max(0.001, (performance.now() - started) / 1000);
+      const speed = file.size * percent / 100 / 1048576 / seconds;
+      fileStatus.value = '正在发送 ' + percent + '% · ' + speed.toFixed(2) + ' MiB/s';
+    });
+    const seconds = Math.max(0.001, (performance.now() - started) / 1000);
+    if (client.value === session) fileStatus.value = '发送完成 · ' + (file.size / 1048576 / seconds).toFixed(2) + ' MiB/s，请在远端文件夹 Ctrl+V 粘贴';
+  } catch (error) {
+    if (client.value === session) fileStatus.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    fileBusy.value = false;
+    if (clipboardSynchronizer === sync && client.value === session) {
+      await sync?.rememberLocalText();
+      sync?.start();
+    }
+  }
+}
 
 function video(): HTMLCanvasElement {
   if (!viewer.value) throw new Error('远程画面尚未挂载');
@@ -348,6 +379,8 @@ function fitRemoteVideo() {
 }
 
 function leaveRemoteMode() {
+  if (fileUrl.value) URL.revokeObjectURL(fileUrl.value);
+  fileUrl.value = ''; fileName.value = ''; fileStatus.value = '';
   clipboardSynchronizer?.stop();
   clipboardSynchronizer = null;
   frameRenderer?.dispose();
@@ -617,6 +650,12 @@ async function connect(inviteOverride?: string) {
       onFrameTiming: (timing: Pick<PerformanceStats,
         'endToEndMs' | 'captureToReceiveMs' | 'receiveToPresentMs'>) =>
         Object.assign(performanceStats, timing),
+      onFile: (file: { name: string; blob: Blob; speedMiBs: number }) => {
+        if (fileUrl.value) URL.revokeObjectURL(fileUrl.value);
+        fileName.value = file.name; fileUrl.value = URL.createObjectURL(file.blob);
+        fileStatus.value = '文件接收完成 · ' + file.speedMiBs.toFixed(2) + ' MiB/s，展开“文件互传”保存';
+      },
+      onFileProgress: (message: string) => { fileStatus.value = message; },
       onClipboard: (text: string) => { void clipboardSynchronizer?.receiveRemote(text); },
       onCursorState: (cursor: HostCursorState) => handleHostCursor(cursor),
       onError: (error: Error) => {
@@ -903,6 +942,8 @@ onBeforeUnmount(() => {
     </template>
     <RemoteViewer
       ref="viewer"
+      :file-busy="fileBusy" :file-status="fileStatus" :file-name="fileName" :file-url="fileUrl"
+      @send-file="sendFile"
       :frame-visible="frameVisible"
       :control-active="controlActive"
       :status="status"
