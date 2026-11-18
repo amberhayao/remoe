@@ -518,7 +518,8 @@ int run(const Options& options) {
         std::uint64_t video_bytes = 0;
         std::uint64_t network_bytes = 0;
         std::mutex clipboard_mutex;
-        remoe::FileClipboardTransfer file_clipboard;
+        remoe::FileClipboardLog file_clipboard_log = [](std::string_view line) { diagnostic_log().write(line); };
+        remoe::FileClipboardTransfer file_clipboard{file_clipboard_log};
         DWORD file_receive_sequence = 0;
         std::atomic<DWORD> clipboard_sequence{GetClipboardSequenceNumber()};
         std::atomic_uint32_t outbound_clipboard_sequence{0};
@@ -602,8 +603,11 @@ int run(const Options& options) {
                 std::lock_guard lock(state->clipboard_mutex);
                 if (h.kind == 1) state->file_receive_sequence = GetClipboardSequenceNumber();
                 if (auto path = state->file_clipboard.receive(message)) {
-                    if (state->file_receive_sequence == GetClipboardSequenceNumber() && remoe::write_clipboard_file(*path))
+                    if (state->file_receive_sequence != GetClipboardSequenceNumber()) {
+                        remoe::log_file_clipboard(state->file_clipboard_log, "publish_skipped_sequence_changed", h);
+                    } else if (remoe::write_clipboard_file(*path, state->file_clipboard_log, h)) {
                         state->clipboard_sequence = GetClipboardSequenceNumber();
+                    }
                 }
                 return;
             }
@@ -888,7 +892,7 @@ int run(const Options& options) {
                 if (current != previous) {
                     state->file_clipboard.cancel_send();
                     if (remoe::clipboard_has_files()) {
-                        if (auto path = remoe::read_clipboard_file()) state->file_clipboard.offer(*path);
+                        if (auto path = remoe::read_clipboard_file(state->file_clipboard_log)) state->file_clipboard.offer(*path);
                     } else if (auto text = remoe::read_clipboard_text(); text &&
                         !send_clipboard_text(*control_channel, *text, state->outbound_clipboard_sequence++)) break;
                 }

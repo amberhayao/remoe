@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace remoe {
@@ -30,14 +31,20 @@ static_assert(sizeof(FileClipboardHeader) == 36);
 bool safe_clipboard_filename(std::string_view name);
 std::vector<std::uint8_t> make_file_clipboard_message(FileClipboardHeader header,
     std::span<const std::uint8_t> payload = {});
-std::optional<std::filesystem::path> read_clipboard_file();
-bool write_clipboard_file(const std::filesystem::path& path);
+// Keep diagnostics metadata-only: stage is a fixed label, never a path or payload.
+using FileClipboardLog = std::function<void(std::string_view)>;
+void log_file_clipboard(const FileClipboardLog& log, const char* stage,
+                        FileClipboardHeader header = {}, unsigned long error = 0) noexcept;
+std::optional<std::filesystem::path> read_clipboard_file(const FileClipboardLog& log = {});
+bool write_clipboard_file(const std::filesystem::path& path, const FileClipboardLog& log = {},
+                          FileClipboardHeader header = {});
 bool clipboard_has_files();
 
 // Call on one serialized clipboard thread (including receive). Disk usage is
 // bounded to 256 MiB/session; completed cache files survive disconnect for paste.
 class FileClipboardTransfer {
 public:
+    explicit FileClipboardTransfer(FileClipboardLog log = {});
     ~FileClipboardTransfer();
     void offer(const std::filesystem::path& path);
     void cancel_send();
@@ -51,6 +58,7 @@ public:
                     const std::function<std::size_t()>& buffered);
     std::optional<std::filesystem::path> receive(std::span<const std::uint8_t> message);
 private:
+    FileClipboardLog log_;
     std::ifstream source_;
     std::ofstream target_;
     std::filesystem::path partial_;

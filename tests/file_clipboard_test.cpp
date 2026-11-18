@@ -3,6 +3,9 @@
 #include <iostream>
 #include <stdexcept>
 #include <iterator>
+#include <algorithm>
+#include <future>
+#include <thread>
 using namespace remoe;
 void check(bool value, const char* reason) { if (!value) throw std::runtime_error(reason); }
 int main(int argc, char**) {
@@ -30,7 +33,12 @@ int main(int argc, char**) {
             std::vector<std::uint8_t> data(size);
             for (std::size_t i = 0; i < size; ++i) data[i] = static_cast<std::uint8_t>(i * 31);
             { std::ofstream f(source, std::ios::binary); f.write(reinterpret_cast<const char*>(data.data()), data.size()); }
-            FileClipboardTransfer sender, receiver;
+            std::vector<std::string> trace;
+            const FileClipboardLog log = [&](std::string_view line) { trace.emplace_back(line); };
+            const auto stage = [&](std::string_view label) {
+                return std::find_if(trace.begin(), trace.end(), [&](const auto& line) { return line.find(label) != std::string::npos; });
+            };
+            FileClipboardTransfer sender(log), receiver(log);
             std::optional<std::filesystem::path> result;
             sender.offer(source);
             int sent = 0;
@@ -42,9 +50,35 @@ int main(int argc, char**) {
             const std::vector<std::uint8_t> actual((std::istreambuf_iterator<char>(f)), {});
             check(actual == data, "file bytes differ"); f.close();
             if (argc > 1) {
-                check(write_clipboard_file(*result), "CF_HDROP write failed");
-                check(read_clipboard_file() == result, "CF_HDROP roundtrip failed");
+                if (!write_clipboard_file(*result, log, {.id = 1, .size = size})) {
+                    if (!trace.empty()) std::cerr << trace.back() << '\n';
+                    check(false, "CF_HDROP write failed");
+                }
+                check(read_clipboard_file(log) == result, "CF_HDROP roundtrip failed");
+                check(stage("publish_ok id=1") != trace.end() && stage("capture_read") != trace.end(), "missing clipboard diagnostics");
+                if (size == 1) {
+                    std::promise<bool> ready;
+                    std::promise<void> release;
+                    auto hold = release.get_future();
+                    std::thread blocker([&] {
+                        const HWND owner = SetThreadDesktop(isolated_desktop) ? CreateWindowExW(0, L"STATIC", L"test-blocker", 0,
+                            0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr) : nullptr;
+                        const bool locked = owner && OpenClipboard(owner);
+                        ready.set_value(locked);
+                        if (locked) { hold.wait(); CloseClipboard(); }
+                        if (owner) DestroyWindow(owner);
+                    });
+                    const bool locked = ready.get_future().get();
+                    const bool busy_read = read_clipboard_file(log).has_value();
+                    const bool busy_write = write_clipboard_file(*result, log, {.id = 1, .size = size});
+                    release.set_value(); blocker.join();
+                    check(locked && !busy_read && !busy_write, "clipboard contention not reproduced");
+                    check(stage("capture_open_failed") != trace.end() && stage("publish_open_failed id=1") != trace.end(), "missing busy diagnostics");
+                }
             }
+            check(stage("tx_begin_queued id=1") != trace.end() && stage("rx_begin id=1") != trace.end() &&
+                  stage("tx_end_queued id=1") != trace.end() && stage("rx_saved id=1") != trace.end(), "missing transfer milestones");
+            check(stage("sample.bin") == trace.end(), "private filename leaked into diagnostics");
             std::filesystem::remove_all(result->parent_path());
         }
         FileClipboardTransfer receiver;

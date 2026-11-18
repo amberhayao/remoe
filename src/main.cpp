@@ -931,7 +931,13 @@ int run(const Options& options) {
         std::atomic_bool cursor_state_refresh_requested{false};
         std::atomic_bool clipboard_enabled{false};
         std::atomic_bool file_clipboard_enabled{false};
-        remoe::FileClipboardTransfer file_clipboard; // serialized by input_thread
+        const remoe::FileClipboardLog file_clipboard_log = [](std::string_view line) {
+            const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            std::fprintf(stderr, "[%lld] %.*s\n", static_cast<long long>(now_ms),
+                         static_cast<int>(line.size()), line.data());
+        };
+        remoe::FileClipboardTransfer file_clipboard{file_clipboard_log}; // serialized by input_thread
         DWORD file_receive_sequence = 0;
         std::atomic_bool text_input_enabled{false};
         std::atomic<DWORD> clipboard_sequence{GetClipboardSequenceNumber()};
@@ -1066,7 +1072,11 @@ int run(const Options& options) {
                         if (h.kind == 1) file_receive_sequence = GetClipboardSequenceNumber();
                         bool accepted = false;
                         if (auto path = file_clipboard.receive(message)) {
-                            accepted = file_receive_sequence == GetClipboardSequenceNumber() && remoe::write_clipboard_file(*path);
+                            if (file_receive_sequence != GetClipboardSequenceNumber()) {
+                                remoe::log_file_clipboard(file_clipboard_log, "publish_skipped_sequence_changed", h);
+                            } else {
+                                accepted = remoe::write_clipboard_file(*path, file_clipboard_log, h);
+                            }
                             if (accepted) clipboard_sequence = GetClipboardSequenceNumber();
                         }
                         if (h.kind == 3) {
@@ -1287,6 +1297,7 @@ int run(const Options& options) {
         }
         clipboard_enabled = (request.flags & remoe::protocol::kClientClipboardText) != 0;
         file_clipboard_enabled = (request.flags & remoe::protocol::kClientClipboardFile) != 0;
+        remoe::log_file_clipboard(file_clipboard_log, file_clipboard_enabled ? "session_enabled" : "session_disabled");
         text_input_enabled = (request.flags & remoe::protocol::kClientTextInput) != 0;
         const bool stream_status_enabled =
             (request.flags & remoe::protocol::kClientStreamStatus) != 0;
@@ -1398,23 +1409,64 @@ int run(const Options& options) {
         // desktop thread, preserving desktop guards and sequence suppression.
         std::jthread clipboard_monitor([&](std::stop_token stop) {
             bool first_clipboard_poll = true;
+            bool desktop_skipped = false;
+            auto last_probe = std::chrono::steady_clock::time_point::min();
+            std::optional<bool> last_file_format;
+            const UINT virtual_file_format = RegisterClipboardFormatW(L"FileGroupDescriptorW");
+            DWORD worker_session = 0;
+            ProcessIdToSessionId(GetCurrentProcessId(), &worker_session);
+            if (file_clipboard_enabled) remoe::log_file_clipboard(file_clipboard_log, "monitor_started");
             try {
                 while (!stop.stop_requested() && g_running && session_running && control_channel->is_open()) {
                     bool sending = false;
                     if (clipboard_enabled || file_clipboard_enabled) {
                         input_thread.run([&](remoe::InputDesktopThread::State desktop) {
                             if (!desktop.available || !desktop.default_desktop) {
+                                if (file_clipboard_enabled && !desktop_skipped) {
+                                    remoe::log_file_clipboard(file_clipboard_log, desktop.available ?
+                                        "scan_nondefault_desktop" : "scan_desktop_unavailable");
+                                }
+                                desktop_skipped = true;
                                 file_clipboard.cancel_send(); file_clipboard.cancel_receive(); return;
                             }
                             // Observe and update the sequence on the same serialized thread
                             // as receive/publication, so a remote file cannot echo back.
                             const DWORD current = GetClipboardSequenceNumber();
                             const DWORD previous = clipboard_sequence.exchange(current);
-                            if (first_clipboard_poll || current != previous) {
+                            const bool changed = first_clipboard_poll || current != previous;
+                            bool has_files = false;
+                            if (file_clipboard_enabled) {
+                                const auto now = std::chrono::steady_clock::now();
+                                if (changed || desktop_skipped || now >= last_probe + std::chrono::milliseconds(250)) {
+                                    last_probe = now;
+                                    has_files = remoe::clipboard_has_files();
+                                    if (changed || desktop_skipped || last_file_format != has_files) {
+                                        const HWND owner = GetClipboardOwner();
+                                        DWORD owner_pid = 0, owner_session = 0;
+                                        if (owner) GetWindowThreadProcessId(owner, &owner_pid);
+                                        const bool owner_session_known = owner_pid && ProcessIdToSessionId(owner_pid, &owner_session);
+                                        char line[256];
+                                        const int n = std::snprintf(line, sizeof(line),
+                                            "File clipboard: scan_default reason=%s seq=%lu previous=%lu hdrop=%d text=%d virtual=%d owner=%d owner_session_known=%d owner_session=%lu worker_session=%lu",
+                                            first_clipboard_poll ? "initial" : desktop_skipped ? "desktop_resume" :
+                                                changed ? "sequence" : "format_only",
+                                            current, previous, static_cast<int>(has_files),
+                                            static_cast<int>(IsClipboardFormatAvailable(CF_UNICODETEXT) != FALSE),
+                                            static_cast<int>(virtual_file_format && IsClipboardFormatAvailable(virtual_file_format)),
+                                            static_cast<int>(owner != nullptr), static_cast<int>(owner_session_known),
+                                            owner_session, worker_session);
+                                        if (n > 0 && static_cast<std::size_t>(n) < sizeof(line))
+                                            file_clipboard_log({line, static_cast<std::size_t>(n)});
+                                    }
+                                    last_file_format = has_files;
+                                }
+                            }
+                            desktop_skipped = false;
+                            if (changed) {
                                 first_clipboard_poll = false;
                                 file_clipboard.cancel_send();
-                                if (file_clipboard_enabled && remoe::clipboard_has_files()) {
-                                    if (auto path = remoe::read_clipboard_file()) file_clipboard.offer(*path);
+                                if (file_clipboard_enabled && has_files) {
+                                    if (auto path = remoe::read_clipboard_file(file_clipboard_log)) file_clipboard.offer(*path);
                                 } else if (clipboard_enabled) {
                                     if (auto text = remoe::read_clipboard_text(); text &&
                                         !send_clipboard_text(*control_channel, *text, outbound_clipboard_sequence++)) session_running = false;
@@ -1432,6 +1484,7 @@ int run(const Options& options) {
                 std::cerr << "Clipboard worker failed: " << error.what() << '\n';
                 session_running = false;
             }
+            if (file_clipboard_enabled) remoe::log_file_clipboard(file_clipboard_log, "monitor_stopped");
         });
         std::optional<remoe::protocol::CursorState> last_cursor_state;
         std::uint32_t outbound_cursor_sequence = 0;
