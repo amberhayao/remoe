@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol.h"
+#include "presentation_gate.h"
 
 #include <Windows.h>
 #include <d3d11.h>
@@ -41,6 +42,7 @@ public:
 private:
     // GPU-free access for the real Win32 window/message lifecycle regression.
     friend struct VideoWindowLifecycleTest;
+    friend struct VideoWindowPresentationTest;
     VideoWindow() = default;
     static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
     void create_device_and_swapchain(std::uint32_t width, std::uint32_t height);
@@ -64,6 +66,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<IDXGISwapChain1> swapchain_;
     HANDLE frame_latency_waitable_ = nullptr;
+    PresentationGate presentation_gate_;
     Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_device_;
     Microsoft::WRL::ComPtr<ID3D11VideoContext> video_context_;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> video_enumerator_;

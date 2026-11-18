@@ -28,6 +28,7 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_tcp(
     WebRtcTransport::Callbacks callbacks,
     std::chrono::milliseconds timeout = std::chrono::seconds(15),
     std::vector<std::string> ice_servers = {},
-    std::optional<WebRtcTransport::VideoCodec> video_codec = std::nullopt);
+    std::optional<WebRtcTransport::VideoCodec> video_codec = std::nullopt,
+    std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate);
 
 } // namespace remoe

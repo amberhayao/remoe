@@ -4,6 +4,7 @@
 #include "launcher_window.h"
 #include "protocol.h"
 #include "video_chunk_assembler.h"
+#include "windows_audio.h"
 #include "video_recovery_watchdog.h"
 #include "video_window.h"
 #include "vpl_decoder.h"
@@ -126,6 +127,7 @@ struct Options {
     std::uint32_t scale_percent = 100;
     bool fixed_quality = false;
     std::uint32_t quality = 28;
+    std::uint32_t audio_bitrate_kbps = 96;
     std::string signaling_url;
     std::string direct_host;
     std::uint16_t direct_port = 5000;
@@ -153,6 +155,7 @@ void print_help() {
         "Usage: remoe_client [options]\n"
         "  --fps <1-240>     Requested frame rate (default: 60)\n"
         "  --bitrate <Mbps>  Requested AV1 CBR bitrate (default: 20)\n"
+        "  --audio-bitrate <kbps>  Requested Opus bitrate, 6..510 (default: 96)\n"
         "  --quality <1-51>  Use fixed quality; smaller is higher quality (default: 28)\n"
         "  --scale <10-100>  Requested encoding resolution percent (default: 100)\n"
         "  --signal-url <invite-url> Compatibility mode: connect directly with an invite URL\n"
@@ -178,6 +181,8 @@ Options parse_options(int argc, char** argv) {
             options.fps = parse_u32(value, argument, 1, 240);
         } else if (argument == "--bitrate") {
             options.bitrate_mbps = parse_u32(value, argument, 1, 1000);
+        } else if (argument == "--audio-bitrate") {
+            options.audio_bitrate_kbps = parse_u32(value, argument, 6, 510);
         } else if (argument == "--quality") {
             options.quality = parse_u32(value, argument, 1, 51);
             options.fixed_quality = true;
@@ -434,12 +439,27 @@ private:
 void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
                    PipelineState& pipeline, FrameAgeTracker& frame_age) {
     try {
-        const auto create_decoder = [&window, &frame_age] {
+        auto last_present = std::chrono::steady_clock::now();
+        auto last_present_log = last_present;
+        bool presentation_stalled = false;
+        const auto create_decoder = [&window, &frame_age, &last_present, &last_present_log, &presentation_stalled] {
             return std::make_unique<remoe::VplAv1Decoder>(window.device(),
-                [&window, &frame_age](ID3D11Texture2D* texture, std::uint32_t width,
+                [&window, &frame_age, &last_present, &last_present_log, &presentation_stalled](ID3D11Texture2D* texture, std::uint32_t width,
                           std::uint32_t height, std::uint64_t timestamp_us) {
                     if (window.present(texture, width, height)) {
                         window.update_frame_age(frame_age.relative_age_ms(timestamp_us));
+                        last_present = std::chrono::steady_clock::now();
+                        if (presentation_stalled) diagnostic_log().write("D3D11 presentation resumed");
+                        presentation_stalled = false;
+                    } else {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now - last_present >= std::chrono::seconds(3) &&
+                            now - last_present_log >= std::chrono::seconds(3)) {
+                            last_present_log = now;
+                            presentation_stalled = true;
+                            diagnostic_log().write("D3D11 decoded frames not presented (busy/minimized/occluded), silence_ms=" +
+                                std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now - last_present).count()));
+                        }
                     }
                 }, [](std::string message) {
                     diagnostic_log().write(message);
@@ -572,6 +592,12 @@ int run(const Options& options) {
     control_callbacks.on_open = [] {
         diagnostic_log().write("Control DataChannel opened");
         std::cout << "WebRTC control DataChannel connected\n";
+    };
+    auto audio_playback = std::make_shared<remoe::AudioPlayback>([](const char* error) {
+        diagnostic_log().write(std::string("Audio playback: ") + error);
+    });
+    control_callbacks.on_audio_frame = [audio_playback](auto packet, std::uint32_t timestamp) {
+        audio_playback->enqueue(std::move(packet), timestamp);
     };
     control_callbacks.on_video_open = [] {
         diagnostic_log().write("Standard video track opened");
@@ -771,16 +797,20 @@ int run(const Options& options) {
     if (!options.direct_host.empty()) {
         diagnostic_log().write("Connecting using authenticated direct address (optional DNS, no TLS SNI)");
         control_channel = remoe::connect_direct(options.direct_host, options.direct_port, options.direct_key,
-                                               std::move(control_callbacks));
+                                               std::move(control_callbacks), std::chrono::seconds(15),
+                                               options.audio_bitrate_kbps * 1000);
     } else {
         control_channel = remoe::establish_webrtc_over_websocket(
             remoe::WebRtcTransport::Role::Offerer, options.signaling_url,
-            std::move(control_callbacks));
+            std::move(control_callbacks), std::chrono::seconds(15), {}, {},
+            remoe::WebRtcTransport::VideoCodec::AV1, options.audio_bitrate_kbps * 1000);
     }
     {
         std::lock_guard lock(state->mutex);
         state->transport = control_channel.get();
     }
+    diagnostic_log().write("Opus requested_kbps=" + std::to_string(options.audio_bitrate_kbps) +
+        ", negotiated_bps=" + std::to_string(control_channel->audio_bitrate_bps()));
     if (!control_channel->send_binary(std::span<const std::uint8_t>(
             reinterpret_cast<const std::uint8_t*>(&request), sizeof(request)))) {
         throw std::runtime_error("failed to send the protocol v11 stream request");
@@ -942,7 +972,7 @@ int run(const Options& options) {
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     try {
-        diagnostic_log().write("remoe_client process started; build=videorecovery-20261111; protocol=" +
+        diagnostic_log().write("remoe_client process started; build=idle-present-20261112; protocol=" +
                                std::to_string(remoe::protocol::kVersion));
         Options options = parse_options(__argc, __argv);
         if (options.signaling_url.empty() && options.direct_host.empty()) {
@@ -957,6 +987,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 session_options.scale_percent = selected.scale_percent;
                 session_options.fixed_quality = selected.fixed_quality;
                 session_options.quality = selected.quality;
+                session_options.audio_bitrate_kbps = selected.audio_bitrate_kbps;
                 run(session_options);
             });
             return 0;

@@ -15,6 +15,7 @@
 #include "webrtc_websocket_signaling.h"
 #include "direct_connection.h"
 #include "windows_service.h"
+#include "windows_audio.h"
 #include "input_desktop_thread.h"
 #include "host_recovery.h"
 
@@ -1403,6 +1404,18 @@ int run(const Options& options) {
             continue;
         }
 
+        // Joins before control_channel is destroyed, including exception paths.
+        std::jthread audio_worker([&](std::stop_token stop) {
+            while (!stop.stop_requested() && session_running && g_running &&
+                   !control_channel->is_audio_open())
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (stop.stop_requested() || !session_running || !g_running) return;
+            std::cout << "Negotiated Opus audio: " << control_channel->audio_bitrate_bps() / 1000 << " kbps\n";
+            remoe::capture_system_audio(stop, [&](auto packet, std::uint64_t timestamp) {
+                return session_running && g_running && control_channel->send_audio_frame(packet, timestamp);
+            }, [](const char* error) { std::cerr << "Audio capture: " << error << '\n'; },
+                control_channel->audio_bitrate_bps());
+        });
         bool first_input = true;
         // File transport must not wait for a video frame, capture timeout, or
         // encoder recovery. Clipboard access still runs on the serialized input
@@ -1702,6 +1715,8 @@ int run(const Options& options) {
         session_running = false;
         clipboard_monitor.request_stop();
         clipboard_monitor.join();
+        audio_worker.request_stop();
+        audio_worker.join();
         control_channel->close();
         {
             std::lock_guard lock(adaptive_controller_mutex);

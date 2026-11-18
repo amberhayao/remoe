@@ -33,5 +33,6 @@ private:
 std::unique_ptr<WebRtcTransport> connect_direct(
     const std::string& address, std::uint16_t port, const std::string& key,
     WebRtcTransport::Callbacks callbacks,
-    std::chrono::milliseconds timeout = std::chrono::seconds(15));
+    std::chrono::milliseconds timeout = std::chrono::seconds(15),
+    std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate);
 } // namespace remoe

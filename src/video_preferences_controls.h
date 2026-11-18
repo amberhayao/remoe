@@ -8,6 +8,7 @@ struct VideoPreferenceControls {
     HWND scale;
     HWND fixed_quality;
     HWND quality;
+    HWND audio_bitrate;
 };
 void apply_video_preferences(const VideoPreferenceControls& controls, const VideoPreferences& settings);
 VideoPreferences read_video_preferences(const VideoPreferenceControls& controls);

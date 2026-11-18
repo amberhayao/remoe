@@ -10,8 +10,8 @@
 namespace remoe {
 namespace {
 constexpr std::uint32_t kMagic = 0x31515652; // RVQ1
-constexpr std::uint32_t kVersion = 1;
-using Record = std::array<unsigned char, 32>;
+constexpr std::uint32_t kVersion = 2;
+using Record = std::array<unsigned char, 36>;
 std::atomic_uint64_t temporary_sequence{0};
 struct File {
     HANDLE handle = INVALID_HANDLE_VALUE;
@@ -25,15 +25,16 @@ std::uint32_t read_u32(const Record& bytes, std::size_t offset) {
     for(int i=0;i<4;++i) value |= std::uint32_t(bytes[offset+i])<<(8*i);
     return value;
 }
-std::uint32_t checksum(const Record& bytes) {
+std::uint32_t checksum(const Record& bytes, std::size_t length = 32) {
     std::uint32_t hash=2166136261u;
-    for(std::size_t i=0;i<28;++i) { hash ^= bytes[i]; hash *= 16777619u; }
+    for(std::size_t i=0;i<length;++i) { hash ^= bytes[i]; hash *= 16777619u; }
     return hash;
 }
 }
 bool valid_video_preferences(const VideoPreferences& value) noexcept {
     return value.fps >= 1 && value.fps <= 240 && value.bitrate_mbps >= 1 && value.bitrate_mbps <= 1000 &&
-        value.scale_percent >= 10 && value.scale_percent <= 100 && value.quality >= 1 && value.quality <= 51;
+        value.scale_percent >= 10 && value.scale_percent <= 100 && value.quality >= 1 && value.quality <= 51 &&
+        value.audio_bitrate_kbps >= 6 && value.audio_bitrate_kbps <= 510;
 }
 std::filesystem::path video_preferences_path() {
     PWSTR raw=nullptr;
@@ -50,14 +51,16 @@ VideoPreferences load_video_preferences(const std::filesystem::path& path) noexc
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
         if (file.handle==INVALID_HANDLE_VALUE) return {};
         LARGE_INTEGER length{};
-        if (!GetFileSizeEx(file.handle,&length) || length.QuadPart!=sizeof(Record)) return {};
+        if (!GetFileSizeEx(file.handle,&length) || (length.QuadPart!=32 && length.QuadPart!=sizeof(Record))) return {};
+        const auto size = static_cast<DWORD>(length.QuadPart);
         Record bytes{};
         DWORD read=0;
-        if (!ReadFile(file.handle,bytes.data(),static_cast<DWORD>(bytes.size()),&read,nullptr) || read!=bytes.size()) return {};
-        if (read_u32(bytes,0)!=kMagic || read_u32(bytes,4)!=kVersion ||
-            read_u32(bytes,28)!=checksum(bytes) || read_u32(bytes,20)>1) return {};
+        if (!ReadFile(file.handle,bytes.data(),size,&read,nullptr) || read!=size) return {};
+        const bool legacy = size == 32 && read_u32(bytes,4) == 1;
+        if (read_u32(bytes,0)!=kMagic || (!legacy && (size!=36 || read_u32(bytes,4)!=kVersion)) ||
+            read_u32(bytes,size-4)!=checksum(bytes,size-4) || read_u32(bytes,20)>1) return {};
         VideoPreferences result{read_u32(bytes,8),read_u32(bytes,12),read_u32(bytes,16),
-                                read_u32(bytes,20)!=0,read_u32(bytes,24)};
+                                read_u32(bytes,20)!=0,read_u32(bytes,24),legacy ? 96u : read_u32(bytes,28)};
         return valid_video_preferences(result) ? result : VideoPreferences{};
     } catch (...) { return {}; }
 }
@@ -68,7 +71,8 @@ bool save_video_preferences(const std::filesystem::path& path, const VideoPrefer
         write_u32(bytes,0,kMagic); write_u32(bytes,4,kVersion);
         write_u32(bytes,8,value.fps); write_u32(bytes,12,value.bitrate_mbps);
         write_u32(bytes,16,value.scale_percent); write_u32(bytes,20,value.fixed_quality?1u:0u);
-        write_u32(bytes,24,value.quality); write_u32(bytes,28,checksum(bytes));
+        write_u32(bytes,24,value.quality); write_u32(bytes,28,value.audio_bitrate_kbps);
+        write_u32(bytes,32,checksum(bytes));
         std::error_code error;
         if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path(),error);
         if (error) return false;

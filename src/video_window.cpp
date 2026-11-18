@@ -211,22 +211,20 @@ void VideoWindow::ensure_video_processor(std::uint32_t input_width, std::uint32_
 
 bool VideoWindow::present(ID3D11Texture2D* texture, std::uint32_t width, std::uint32_t height) {
     if (!running_ || !texture) return false;
-    // Wait briefly for an imminent VSync, but never let presentation throttle
-    // the decoder. While the single queued frame is pending, decoded outputs
-    // are superseded until DXGI has room for the newest candidate.
-    const DWORD wait_result = WaitForSingleObject(frame_latency_waitable_, 1);
-    if (wait_result == WAIT_TIMEOUT) return false;
-    if (wait_result == WAIT_FAILED) {
-        throw std::runtime_error("frame-latency wait failed, error=" +
-                                 std::to_string(GetLastError()));
-    }
-    if (wait_result != WAIT_OBJECT_0) return false;
-
     RECT client{};
     if (!GetClientRect(window_, &client)) return false;
     const auto output_width = static_cast<std::uint32_t>((std::max)(client.right - client.left, 0L));
     const auto output_height = static_cast<std::uint32_t>((std::max)(client.bottom - client.top, 0L));
-    if (output_width == 0 || output_height == 0) return false;
+    // Do not consume a readiness signal when there is nothing to present to.
+    if (output_width == 0 || output_height == 0 || IsIconic(window_)) return false;
+    if (!presentation_gate_.ready()) {
+        const DWORD wait_result = WaitForSingleObject(frame_latency_waitable_, 1);
+        if (wait_result == WAIT_FAILED) {
+            throw std::runtime_error("frame-latency wait failed, error=" +
+                                     std::to_string(GetLastError()));
+        }
+        if (!presentation_gate_.acquire(wait_result == WAIT_OBJECT_0)) return false;
+    }
 
     resize_swapchain(output_width, output_height);
     ensure_video_processor(width, height, output_width, output_height);
@@ -263,9 +261,12 @@ bool VideoWindow::present(ID3D11Texture2D* texture, std::uint32_t width, std::ui
     // The waitable object keeps one VSync-paced frame in flight. DO_NOT_WAIT is
     // a final guard against DXGI turning a transiently busy queue into latency.
     const HRESULT result = swapchain_->Present(1, DXGI_PRESENT_DO_NOT_WAIT);
-    if (result == DXGI_ERROR_WAS_STILL_DRAWING) return false;
+    // A busy or occluded Present has not displayed a frame. Retain readiness
+    // so the next decoded frame can retry without waiting for another signal.
+    presentation_gate_.completed(result == S_OK);
+    if (result == DXGI_ERROR_WAS_STILL_DRAWING || result == DXGI_STATUS_OCCLUDED) return false;
     check_hr(result, "IDXGISwapChain::Present");
-    return true;
+    return result == S_OK;
 }
 
 int VideoWindow::message_loop() {

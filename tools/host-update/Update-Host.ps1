@@ -26,9 +26,22 @@ $exeName = if ($HostKind -eq 'X264') { 'remoe_host_x264.exe' } else { 'remoe_hos
 $existing = if ($HostKind -eq 'X264') { $x264 } else { $av1 }
 $executable = Join-Path $PSScriptRoot $exeName
 if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) { throw "Missing package binary: $exeName" }
-$manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'SHA256.json') -Raw | ConvertFrom-Json
-$expected = $manifest.$exeName
-if ((Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash -ne $expected) { throw 'Binary checksum mismatch. Extract a fresh package.' }
+$manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'SHA256.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+# Accept both legacy { executable: hash } manifests and the full release
+# inventory [{ path, sha256 }]. Never accept missing or duplicate binary entries.
+$entries = @($manifest | Where-Object { $_.PSObject.Properties['path'] -and $_.path -ceq $exeName })
+if ($entries.Count -eq 1) {
+    $hashProperty = $entries[0].PSObject.Properties['sha256']
+    $expected = if ($hashProperty) { [string]$hashProperty.Value } else { '' }
+} elseif ($entries.Count -eq 0 -and $manifest -isnot [array] -and $manifest.PSObject.Properties[$exeName]) {
+    $expected = [string]$manifest.PSObject.Properties[$exeName].Value
+} else {
+    throw 'Missing or duplicate binary entry in SHA256.json. Extract a fresh package.'
+}
+if ($expected -notmatch '^[A-Fa-f0-9]{64}$' -or
+    (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash -ine $expected) {
+    throw 'Binary checksum mismatch. Extract a fresh package.'
+}
 $old = $null
 if ($existing) {
     if ($SignalUrl) { throw 'Omit -SignalUrl when updating an existing service; its complete configuration is preserved.' }

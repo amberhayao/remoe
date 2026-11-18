@@ -40,6 +40,7 @@ constexpr int kDirectKey = 114;
 constexpr int kDirectConnect = 115;
 constexpr int kRememberDirect = 116;
 constexpr int kForgetDirect = 117;
+constexpr int kAudioBitrateEdit = 118;
 
 std::wstring widen(std::string_view value) {
     if (value.empty()) return {};
@@ -198,6 +199,8 @@ private:
         refresh_ = add_control(L"BUTTON", L"刷新", BS_PUSHBUTTON, 20, 395, 80, 28, kRefreshButton);
         connect_ = add_control(L"BUTTON", L"连接", BS_DEFPUSHBUTTON, 110, 395, 100, 28, kConnectButton);
         logout_ = add_control(L"BUTTON", L"退出登录", BS_PUSHBUTTON, 220, 395, 90, 28, kLogoutButton);
+        add_control(L"STATIC", L"Opus kbps", 0, 330, 398, 85, 22);
+        audio_bitrate_ = add_control(L"EDIT", L"96", WS_BORDER | ES_NUMBER, 425, 395, 75, 25, kAudioBitrateEdit);
         status_ = add_control(L"STATIC", L"请输入服务器地址并使用 passkey 登录。", SS_LEFT,
                               20, 440, 575, 40, kStatusText);
         add_control(L"STATIC", L"IP 直连（无需登录；双方使用相同的 64 位十六进制密钥）", 0, 20, 490, 575, 22);
@@ -231,7 +234,7 @@ private:
     }
 
     VideoPreferenceControls video_controls() const noexcept {
-        return {fps_, bitrate_, scale_, fixed_quality_, quality_};
+        return {fps_, bitrate_, scale_, fixed_quality_, quality_, audio_bitrate_};
     }
 
     void remember_video_settings(const VideoPreferences& settings) noexcept {
@@ -261,6 +264,7 @@ private:
         EnableWindow(remember_direct_, idle);
         EnableWindow(forget_direct_, idle);
         EnableWindow(bitrate_, idle);
+        EnableWindow(audio_bitrate_, idle);
         EnableWindow(quality_, idle && fixed_quality);
     }
 
@@ -611,6 +615,7 @@ private:
     HWND scale_ = nullptr;
     HWND fixed_quality_ = nullptr;
     HWND quality_ = nullptr;
+    HWND audio_bitrate_ = nullptr;
     HWND status_ = nullptr;
     HWND direct_host_ = nullptr, direct_port_ = nullptr, direct_key_ = nullptr, direct_connect_ = nullptr;
     HWND remember_direct_ = nullptr, forget_direct_ = nullptr;

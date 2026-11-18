@@ -9,6 +9,7 @@ struct VideoPreferences {
     std::uint32_t scale_percent = 100;
     bool fixed_quality = false;
     std::uint32_t quality = 28;
+    std::uint32_t audio_bitrate_kbps = 96;
     bool operator==(const VideoPreferences&) const = default;
 };
 bool valid_video_preferences(const VideoPreferences& settings) noexcept;

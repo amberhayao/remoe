@@ -866,6 +866,9 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
     std::shared_ptr<rtc::DataChannel> data_channel;
     std::shared_ptr<rtc::DataChannel> video_data_channel;
     std::shared_ptr<rtc::Track> video_track;
+    std::shared_ptr<rtc::Track> audio_track;
+    std::atomic_bool audio_open{false};
+    std::atomic_uint32_t audio_bitrate{0};
     std::shared_ptr<rtc::MediaHandler> video_sender_handler;
     std::shared_ptr<AdaptivePacingHandler> video_pacer;
     mutable std::mutex channel_mutex;
@@ -891,6 +894,8 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
         : configuration(std::move(config)), callbacks(std::move(callback_set)) {}
 
     void initialize() {
+        if (!valid_opus_bitrate(configuration.audio_bitrate_bps))
+            throw std::invalid_argument("Opus bitrate must be 6000..510000 bps");
         if (configuration.data_channel_label.empty()) {
             throw std::invalid_argument("WebRTC data channel label must not be empty");
         }
@@ -899,6 +904,9 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
              configuration.video_data_channel_label == configuration.data_channel_label)) {
             throw std::invalid_argument("WebRTC video data channel label is invalid");
         }
+        if ((configuration.audio_direction == VideoDirection::SendOnly && configuration.role != Role::Answerer) ||
+            (configuration.audio_direction == VideoDirection::ReceiveOnly && configuration.role != Role::Offerer))
+            throw std::invalid_argument("Opus audio must flow from answerer to offerer");
         if (configuration.video_direction == VideoDirection::SendOnly &&
             configuration.role != Role::Answerer) {
             throw std::invalid_argument("WebRTC sending video track must use the answerer role");
@@ -994,6 +1002,11 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
         });
         peer_connection->onTrack([weak_self](std::shared_ptr<rtc::Track> track) {
             if (const auto self = weak_self.lock(); self && !self->closing.load()) {
+                if (track->description().type() == "audio" &&
+                    self->configuration.audio_direction == VideoDirection::SendOnly) {
+                    self->attach_audio_track(std::move(track), true);
+                    return;
+                }
                 if (self->configuration.video_direction != VideoDirection::SendOnly ||
                     track->description().type() != "video") {
                     track->close();
@@ -1021,6 +1034,11 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
                 attach_video_track(peer_connection->addTrack(std::move(media)), false);
             }
 #endif
+            if (configuration.audio_direction == VideoDirection::ReceiveOnly) {
+                rtc::Description::Audio media("audio", rtc::Description::Direction::RecvOnly);
+                media.addOpusCodec(111, opus_fmtp(configuration.audio_bitrate_bps));
+                attach_audio_track(peer_connection->addTrack(std::move(media)), false);
+            }
             attach_data_channel(peer_connection->createDataChannel(configuration.data_channel_label), false);
             if (configuration.enable_video_data_channel) {
                 rtc::DataChannelInit init;
@@ -1099,6 +1117,67 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
                 invoke_callback(callbacks.on_open);
             }
         }
+    }
+
+    void attach_audio_track(std::shared_ptr<rtc::Track> track, bool sending) {
+        auto description = track->description();
+        std::optional<int> payload;
+        for (int candidate : description.payloadTypes()) {
+            const auto* map = description.rtpMap(candidate);
+            if (map && (map->format == "opus" || map->format == "OPUS") &&
+                map->clockRate == 48000 && map->encParams == "2") {
+                payload = candidate; break;
+            }
+        }
+        // Audio is optional. Unsupported/duplicate tracks must not kill video.
+        if (!payload) { track->close(); return; }
+        const auto bitrate = opus_bitrate_from_fmtp(description.rtpMap(*payload)->fmtps);
+        if (!bitrate) { track->close(); return; }
+        audio_bitrate = sending ? *bitrate : (std::min)(*bitrate, configuration.audio_bitrate_bps);
+        {
+            std::lock_guard lock(channel_mutex);
+            if (audio_track && !audio_track->isClosed()) { track->close(); return; }
+            audio_track = track;
+        }
+        const std::weak_ptr<Impl> weak_self = weak_from_this();
+        if (sending) {
+            for (int candidate : description.payloadTypes())
+                if (candidate != *payload) description.removeRtpMap(candidate);
+            auto* opus = description.rtpMap(*payload);
+            opus->fmtps = {opus_fmtp(audio_bitrate.load())};
+            description.setDirection(rtc::Description::Direction::SendOnly);
+            const auto ssrc = random_ssrc();
+            description.clearSSRCs();
+            description.addSSRC(ssrc, "remoe-audio", "remoe-stream", "remoe-audio");
+            track->setDescription(std::move(description));
+            auto config = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "remoe-audio", *payload, 48000);
+            config->startTimestamp = 0;
+            config->timestamp = 0;
+            auto packetizer = std::make_shared<rtc::OpusRtpPacketizer>(config);
+            packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(config));
+            track->setMediaHandler(std::move(packetizer));
+        } else {
+            auto depacketizer = std::make_shared<rtc::OpusRtpDepacketizer>();
+            depacketizer->addToChain(std::make_shared<rtc::RtcpReceivingSession>());
+            track->setMediaHandler(std::move(depacketizer));
+            track->onFrame([weak_self](rtc::binary data, rtc::FrameInfo info) {
+                if (const auto self = weak_self.lock(); self && !self->closing.load() &&
+                    !data.empty() && data.size() <= 1275) {
+                    std::vector<std::uint8_t> packet(data.size());
+                    std::memcpy(packet.data(), data.data(), data.size());
+                    invoke_callback(self->callbacks.on_audio_frame, std::move(packet), info.timestamp);
+                }
+            });
+        }
+        track->onOpen([weak_self] {
+            if (const auto self = weak_self.lock(); self && !self->closing.load()) {
+                self->audio_open = true;
+                invoke_callback(self->callbacks.on_audio_open);
+            }
+        });
+        track->onClosed([weak_self] { if (const auto self = weak_self.lock()) self->audio_open = false; });
+        track->onError([weak_self](std::string) { if (const auto self = weak_self.lock()) self->audio_open = false; });
+        if (track->isOpen() && !closing.load()) audio_open = true;
     }
 
     void attach_video_track(std::shared_ptr<rtc::Track> track, bool sending) {
@@ -1248,6 +1327,11 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
         return data_channel;
     }
 
+    std::shared_ptr<rtc::Track> current_audio_track() const {
+        std::lock_guard lock(channel_mutex);
+        return audio_track;
+    }
+
     std::shared_ptr<rtc::Track> current_video_track() const {
         std::lock_guard lock(channel_mutex);
         return video_track;
@@ -1270,6 +1354,7 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
         if (closing.exchange(true)) return;
         open.store(false);
         video_open.store(false);
+        audio_open.store(false);
         video_data_open.store(false);
 
         // Stop and join the pacing worker before its Track callbacks disappear.
@@ -1289,6 +1374,10 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
             if (const auto channel = current_video_data_channel()) {
                 channel->resetCallbacks();
                 channel->close();
+            }
+            if (const auto track = current_audio_track()) {
+                track->resetCallbacks();
+                track->close();
             }
             if (const auto track = current_video_track()) {
                 track->resetCallbacks();
@@ -1324,8 +1413,26 @@ void WebRtcTransport::set_remote_description(std::string_view sdp, std::string_v
     if (sdp.empty()) throw std::invalid_argument("Remote WebRTC SDP must not be empty");
     if (type.empty()) throw std::invalid_argument("Remote WebRTC SDP type must not be empty");
     if (impl_->closing.load()) throw std::logic_error("WebRTC transport is closed");
-    impl_->peer_connection->setRemoteDescription(
-        rtc::Description(std::string(sdp), std::string(type)));
+    rtc::Description remote{std::string(sdp), std::string(type)};
+    if (impl_->configuration.audio_direction == VideoDirection::ReceiveOnly && type == "answer") {
+        impl_->audio_bitrate = 0;
+        for (int i = 0; i < remote.mediaCount(); ++i) {
+            const auto entry = std::as_const(remote).media(i);
+            const auto* media = std::get_if<const rtc::Description::Media*>(&entry);
+            if (!media || (*media)->type() != "audio" || (*media)->isRemoved() ||
+                ((*media)->direction() != rtc::Description::Direction::SendOnly &&
+                 (*media)->direction() != rtc::Description::Direction::SendRecv)) continue;
+            for (int pt : (*media)->payloadTypes()) {
+                const auto* map = (*media)->rtpMap(pt);
+                if (!map || (map->format != "opus" && map->format != "OPUS")) continue;
+                const auto bitrate = opus_bitrate_from_fmtp(map->fmtps);
+                if (!bitrate || *bitrate > impl_->configuration.audio_bitrate_bps)
+                    throw std::invalid_argument("Peer answered with invalid Opus bitrate");
+                impl_->audio_bitrate = *bitrate;
+            }
+        }
+    }
+    impl_->peer_connection->setRemoteDescription(std::move(remote));
 }
 
 void WebRtcTransport::add_remote_candidate(std::string_view candidate, std::string_view mid) {
@@ -1371,6 +1478,29 @@ bool WebRtcTransport::send_video_binary(std::span<const std::uint8_t> message) n
         impl_->report_error(error.what());
         return false;
     }
+}
+
+std::uint32_t WebRtcTransport::audio_bitrate_bps() const noexcept {
+    return impl_ ? impl_->audio_bitrate.load() : 0;
+}
+
+bool WebRtcTransport::is_audio_open() const noexcept {
+    return impl_ && impl_->audio_open.load();
+}
+
+bool WebRtcTransport::send_audio_frame(std::span<const std::uint8_t> packet,
+                                      std::uint64_t timestamp_us) noexcept {
+    if (packet.empty() || packet.size() > 1275 ||
+        impl_->configuration.audio_direction != VideoDirection::SendOnly) return false;
+    try {
+        const auto track = impl_->current_audio_track();
+        if (!track || !track->isOpen() || impl_->closing.load()) return false;
+        const auto ticks = (timestamp_us / 1000000) * 48000 +
+                           (timestamp_us % 1000000) * 48000 / 1000000;
+        track->sendFrame(reinterpret_cast<const rtc::byte*>(packet.data()), packet.size(),
+            rtc::FrameInfo(static_cast<std::uint32_t>(ticks)));
+        return true;
+    } catch (...) { return false; } // Audio loss never tears down the video session.
 }
 
 bool WebRtcTransport::send_video_frame(std::span<const std::uint8_t> frame,

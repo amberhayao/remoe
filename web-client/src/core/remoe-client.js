@@ -69,6 +69,9 @@ export function parseInvite(input, pageLocation = globalThis.location) {
   };
 }
 
+import { RemoteAudioPlayer } from './audio.js';
+import { validateOpusBitrate, withOpusBitrate, opusBitrateFromSdp } from './opus-sdp.js';
+
 export class RemoeBrowserClient {
   #invite;
   #settings;
@@ -78,6 +81,7 @@ export class RemoeBrowserClient {
   #control = null;
   #video = null;
   #remoteTrack = null;
+  #audioPlayer = null;
   #streamHeader = null;
   #decoder = null;
   #decoderConfig = null;
@@ -131,6 +135,7 @@ export class RemoeBrowserClient {
    * @param {object} events
    */
   constructor(invite, settings, events = {}) {
+    validateOpusBitrate(settings.audioBitrateKbps ?? 96);
     this.#invite = invite;
     this.#settings = settings;
     this.#events = events;
@@ -144,9 +149,13 @@ export class RemoeBrowserClient {
     if (!('VideoDecoder' in globalThis)) throw new Error('浏览器不支持 WebCodecs VideoDecoder');
     this.#status('正在注册邀请…');
     await this.#connectWebSocket();
+    this.#audioPlayer = new RemoteAudioPlayer(() => {
+      this.#status('浏览器阻止了声音播放，点击画面开启声音');
+    });
     this.#createPeerConnection();
     this.#status('正在交换 SDP/ICE…');
-    const offer = await this.#peer.createOffer();
+    const original = await this.#peer.createOffer();
+    const offer = { type: original.type, sdp: withOpusBitrate(original.sdp, this.#settings.audioBitrateKbps ?? 96) };
     await this.#peer.setLocalDescription(offer);
     this.#sendSignal(SIGNAL_TYPE.description, offer.sdp, offer.type);
   }
@@ -154,6 +163,7 @@ export class RemoeBrowserClient {
   stop() {
     if (this.#stopped) return;
     this.#stopped = true;
+    this.#audioPlayer?.stop();
     this.#fileReceiver.reset();
     this.#fileAck?.reject(new Error('文件传输已断开'));
     if (this.#clockTimer) clearInterval(this.#clockTimer);
@@ -256,6 +266,10 @@ export class RemoeBrowserClient {
     };
     peer.ontrack = (event) => this.#attachRemoteTrack(event);
 
+    const audio = peer.addTransceiver('audio', { direction: 'recvonly' });
+    const opus = globalThis.RTCRtpReceiver?.getCapabilities?.('audio')?.codecs
+      ?.filter(({ mimeType }) => mimeType.toLowerCase() === 'audio/opus');
+    if (opus?.length && audio.setCodecPreferences) audio.setCodecPreferences(opus);
     const transceiver = peer.addTransceiver('video', { direction: 'recvonly' });
     const capabilities = globalThis.RTCRtpReceiver?.getCapabilities?.('video');
     if (capabilities?.codecs && transceiver.setCodecPreferences) {
@@ -297,7 +311,11 @@ export class RemoeBrowserClient {
     for (const frame of this.#signalBuffer.push(toBytes(value))) {
       if (frame.type === SIGNAL_TYPE.description) {
         if (this.#remoteDescription) throw new Error('Host 发来了多个 SDP description');
+        const audioBitrateBps = opusBitrateFromSdp(frame.value);
+        if (audioBitrateBps > validateOpusBitrate(this.#settings.audioBitrateKbps ?? 96))
+          throw new Error("Host 回答的 Opus 码率超过客户端请求值");
         await this.#peer.setRemoteDescription({ type: frame.metadata, sdp: frame.value });
+        this.#events.onAudioBitrate?.(audioBitrateBps);
         this.#remoteDescription = true;
         for (const candidate of this.#pendingCandidates) await this.#peer.addIceCandidate(candidate);
         this.#pendingCandidates = [];
@@ -338,6 +356,10 @@ export class RemoeBrowserClient {
   }
 
   #attachRemoteTrack(event) {
+    if (event.track.kind === 'audio') {
+      this.#audioPlayer?.attach(event.track);
+      return;
+    }
     if (event.track.kind !== 'video') return;
     if (this.#remoteTrack && this.#remoteTrack !== event.track) {
       this.#fail(new Error('Host 发来了多个视频 Track'));

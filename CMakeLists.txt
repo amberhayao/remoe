@@ -88,6 +88,24 @@ set(ENABLE_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${LIBDATACHANNEL_ROOT}" third_party/libdatachannel EXCLUDE_FROM_ALL)
 set_target_properties(datachannel PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# Pinned Opus 1.5.2 source (BSD); static linkage, no extra runtime DLL.
+set(BUILD_SHARED_LIBS OFF)
+set(_remoe_build_testing ${BUILD_TESTING})
+set(BUILD_TESTING OFF)
+set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/opus-1.5.2 third_party/opus EXCLUDE_FROM_ALL)
+set(BUILD_TESTING ${_remoe_build_testing})
+add_library(remoe_audio STATIC src/opus_audio.cpp src/windows_audio.cpp)
+target_include_directories(remoe_audio PUBLIC src)
+target_compile_definitions(remoe_audio PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+target_compile_options(remoe_audio PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /EHsc /utf-8>)
+target_link_libraries(remoe_audio PUBLIC Opus::opus PRIVATE ole32 uuid)
+install(FILES third_party/opus-1.5.2/COPYING DESTINATION licenses/opus)
+
 set(REMOE_WEBRTC_TRANSPORT_SOURCES
     src/direct_connection.cpp
     src/direct_connection.h
@@ -234,6 +252,7 @@ target_link_options(remoe_host PRIVATE
 
 target_link_libraries(remoe_host PRIVATE
     remoe_webrtc_transport
+    remoe_audio
     advapi32
     d3d11
     dxgi
@@ -331,6 +350,7 @@ if(REMOE_BUILD_X264_HOST)
         $<$<CXX_COMPILER_ID:MSVC>:/MANIFESTUAC:NO>)
     target_link_libraries(remoe_host_x264 PRIVATE
         remoe_webrtc_transport
+        remoe_audio
         yuv
         remoe_x264
         advapi32
@@ -386,6 +406,7 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
     target_link_libraries(remoe_client PRIVATE
         remoe_webrtc_transport_with_receiver
+        remoe_audio
         remoe_vpl_dispatcher
         d3d11
         dxgi
@@ -401,6 +422,19 @@ elseif(REMOE_BUILD_CLIENT)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(remoe_windows_audio_smoke tests/windows_audio_smoke.cpp)
+    target_link_libraries(remoe_windows_audio_smoke PRIVATE remoe_audio ole32 uuid)
+    target_compile_definitions(remoe_windows_audio_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    add_test(NAME windows_audio_smoke COMMAND remoe_windows_audio_smoke)
+    set_tests_properties(windows_audio_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 15 LABELS hardware RUN_SERIAL TRUE)
+    add_executable(remoe_opus_audio_test tests/opus_audio_test.cpp)
+    target_link_libraries(remoe_opus_audio_test PRIVATE remoe_audio)
+    add_test(NAME opus_audio COMMAND remoe_opus_audio_test)
+    add_executable(remoe_opus_transport_test tests/opus_transport_test.cpp)
+    target_link_libraries(remoe_opus_transport_test PRIVATE remoe_audio remoe_webrtc_transport_with_receiver)
+    target_compile_definitions(remoe_opus_transport_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    add_test(NAME opus_transport COMMAND remoe_opus_transport_test)
+    set_tests_properties(opus_transport PROPERTIES TIMEOUT 35)
     add_executable(remoe_file_clipboard_transport_test tests/file_clipboard_transport_test.cpp src/file_clipboard.cpp)
     target_include_directories(remoe_file_clipboard_transport_test PRIVATE src)
     target_compile_definitions(remoe_file_clipboard_transport_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -520,6 +554,18 @@ if(BUILD_TESTING)
     target_compile_definitions(remoe_isolated_worker_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
     add_test(NAME isolated_worker COMMAND remoe_isolated_worker_test)
     set_tests_properties(isolated_worker PROPERTIES TIMEOUT 30)
+
+    add_executable(remoe_presentation_gate_test tests/presentation_gate_test.cpp)
+    target_include_directories(remoe_presentation_gate_test PRIVATE src)
+    add_test(NAME presentation_gate COMMAND remoe_presentation_gate_test)
+
+    add_executable(remoe_video_window_presentation_test tests/video_window_presentation_test.cpp src/video_window.cpp)
+    target_include_directories(remoe_video_window_presentation_test PRIVATE src)
+    target_compile_definitions(remoe_video_window_presentation_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _WIN32_WINNT=0x0A00)
+    target_compile_options(remoe_video_window_presentation_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    target_link_libraries(remoe_video_window_presentation_test PRIVATE d3d11 dxgi imm32)
+    add_test(NAME video_window_presentation COMMAND remoe_video_window_presentation_test)
+    set_tests_properties(video_window_presentation PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS "gpu")
 
     add_executable(remoe_video_window_lifecycle_test tests/video_window_lifecycle_test.cpp src/video_window.cpp)
     target_include_directories(remoe_video_window_lifecycle_test PRIVATE src)

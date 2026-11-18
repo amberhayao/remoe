@@ -11,12 +11,14 @@ data class VideoConnectionSettings(
     val scalePercent: Int = 100,
     val rateControl: VideoRateControl = VideoRateControl.CBR,
     val quality: Int = 28,
+    val audioBitrateKbps: Int = 96,
 ) {
     init {
         require(fps in 1..240)
         require(bitrateMbps in 1..1000)
         require(scalePercent in 10..100)
         require(quality in 1..51)
+        require(audioBitrateKbps in 6..510)
     }
 
     fun toClientConfig(): ClientConfig = ClientConfig(
@@ -42,6 +44,7 @@ class VideoSettingsStore(context: Context) {
                     ?: VideoRateControl.CBR.name,
             ),
             quality = preferences.getInt(KEY_QUALITY, 28),
+            audioBitrateKbps = preferences.getInt(KEY_AUDIO_BITRATE, 96),
         )
     }.getOrDefault(VideoConnectionSettings())
 
@@ -52,6 +55,7 @@ class VideoSettingsStore(context: Context) {
             .putInt(KEY_SCALE_PERCENT, settings.scalePercent)
             .putString(KEY_RATE_CONTROL, settings.rateControl.name)
             .putInt(KEY_QUALITY, settings.quality)
+            .putInt(KEY_AUDIO_BITRATE, settings.audioBitrateKbps)
             .apply()
     }
 
@@ -62,5 +66,6 @@ class VideoSettingsStore(context: Context) {
         const val KEY_SCALE_PERCENT = "scale_percent"
         const val KEY_RATE_CONTROL = "rate_control"
         const val KEY_QUALITY = "quality"
+        const val KEY_AUDIO_BITRATE = "audio_bitrate_kbps"
     }
 }

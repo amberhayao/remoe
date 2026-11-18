@@ -253,7 +253,7 @@ WebRtcTcpBootstrapIo stream_io(std::shared_ptr<DirectStream> stream) {
 std::unique_ptr<WebRtcTransport> establish_direct_session(
     std::shared_ptr<DirectStream> stream, WebRtcTransport::Role role,
     WebRtcTransport::Callbacks callbacks, std::chrono::milliseconds timeout,
-    WebRtcTransport::VideoCodec codec) {
+    WebRtcTransport::VideoCodec codec, std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate) {
     auto notified = std::make_shared<std::atomic_bool>(false);
     auto disconnected = [notified, callback = callbacks.on_closed] {
         if (!notified->exchange(true)) {
@@ -264,7 +264,7 @@ std::unique_ptr<WebRtcTransport> establish_direct_session(
         stream->close(); // Joins the monitor before app callback state can expire.
         disconnected();
     };
-    auto transport = establish_webrtc_over_tcp(role, stream_io(stream), std::move(callbacks), timeout, {}, codec);
+    auto transport = establish_webrtc_over_tcp(role, stream_io(stream), std::move(callbacks), timeout, {}, codec, audio_bitrate_bps);
     stream->monitor_disconnect(disconnected);
     return transport;
 }
@@ -345,7 +345,8 @@ std::unique_ptr<WebRtcTransport> DirectHostListener::accept(
 }
 std::unique_ptr<WebRtcTransport> connect_direct(
     const std::string& address, std::uint16_t port, const std::string& key,
-    WebRtcTransport::Callbacks callbacks, std::chrono::milliseconds timeout) {
+    WebRtcTransport::Callbacks callbacks, std::chrono::milliseconds timeout, std::uint32_t audio_bitrate_bps) {
+    if (!valid_opus_bitrate(audio_bitrate_bps)) throw std::invalid_argument("Invalid Opus bitrate");
     if (timeout <= 0ms) throw std::runtime_error("Direct timeout must be positive");
     if (!valid_direct_key(key)) throw std::runtime_error("Invalid direct key");
     auto stream = std::make_shared<DirectStream>();
@@ -354,6 +355,6 @@ std::unique_ptr<WebRtcTransport> connect_direct(
     stream->handshake(false, key, deadline);
     const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
     return establish_direct_session(stream, WebRtcTransport::Role::Offerer,
-        std::move(callbacks), remaining, WebRtcTransport::VideoCodec::AV1);
+        std::move(callbacks), remaining, WebRtcTransport::VideoCodec::AV1, audio_bitrate_bps);
 }
 } // namespace remoe

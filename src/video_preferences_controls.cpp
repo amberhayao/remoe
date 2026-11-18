@@ -25,12 +25,13 @@ void apply_video_preferences(const VideoPreferenceControls& controls, const Vide
     SetWindowTextW(controls.bitrate,std::to_wstring(settings.bitrate_mbps).c_str());
     SetWindowTextW(controls.scale,std::to_wstring(settings.scale_percent).c_str());
     SetWindowTextW(controls.quality,std::to_wstring(settings.quality).c_str());
+    SetWindowTextW(controls.audio_bitrate,std::to_wstring(settings.audio_bitrate_kbps).c_str());
     SendMessageW(controls.fixed_quality,BM_SETCHECK,settings.fixed_quality?BST_CHECKED:BST_UNCHECKED,0);
     EnableWindow(controls.quality,settings.fixed_quality);
 }
 VideoPreferences read_video_preferences(const VideoPreferenceControls& controls) {
     return {control_number(controls.fps,1,240,"FPS"),control_number(controls.bitrate,1,1000,"bitrate"),
         control_number(controls.scale,10,100,"scale"),SendMessageW(controls.fixed_quality,BM_GETCHECK,0,0)==BST_CHECKED,
-        control_number(controls.quality,1,51,"quality")};
+        control_number(controls.quality,1,51,"quality"),control_number(controls.audio_bitrate,6,510,"Opus kbps")};
 }
 } // namespace remoe

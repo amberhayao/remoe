@@ -48,6 +48,7 @@ class RtcSession(
     private val clientConfig: ClientConfig,
     private val diagnostics: DiagnosticLog,
     private val observer: Observer,
+    private val audioBitrateKbps: Int = 96,
 ) {
     interface Observer {
         fun onStatus(message: String)
@@ -185,6 +186,15 @@ class RtcSession(
             ?: return fail("无法创建 PeerConnection")
         peer = created
 
+        val audio = created.addTransceiver(
+            MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
+            RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
+        )
+        val opus = runtime.peerConnectionFactory
+            .getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO)
+            .codecs.filter { it.mimeType.equals("audio/opus", true) }
+        if (opus.isNotEmpty()) audio.setCodecPreferences(opus)
+
         val transceiver = created.addTransceiver(
             MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
             RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
@@ -216,19 +226,21 @@ class RtcSession(
     private inner class CreateOfferObserver : SimpleSdpObserver() {
         override fun onCreateSuccess(description: SessionDescription) {
             val currentPeer = peer ?: return
+            val offer = SessionDescription(description.type, OpusSdp.withBitrate(description.description, audioBitrateKbps))
+            diagnostics.append("audio", "Requested Opus bitrate kbps=" + audioBitrateKbps)
             currentPeer.setLocalDescription(object : SimpleSdpObserver() {
                 override fun onSetSuccess() {
                     sendSignal(
                         SignalFrame(
                             SignalType.DESCRIPTION,
-                            description.description,
-                            description.type.canonicalForm(),
+                            offer.description,
+                            offer.type.canonicalForm(),
                         ),
                     )
                 }
 
                 override fun onSetFailure(error: String) = fail("设置 local SDP 失败：$error")
-            }, description)
+            }, offer)
         }
 
         override fun onCreateFailure(error: String) = fail("创建 SDP offer 失败：$error")
@@ -313,7 +325,12 @@ class RtcSession(
 
     @Synchronized
     private fun handleRemoteTrack(track: MediaStreamTrack?) {
-        if (stopped || track !is VideoTrack) return
+        if (stopped) return
+        if (track is org.webrtc.AudioTrack) {
+            track.setEnabled(true) // libwebrtc owns Opus decoding, jitter buffering and playout.
+            return
+        }
+        if (track !is VideoTrack) return
         val existing = remoteTrack
         if (existing != null && existing.id() != track.id()) {
             fail("Host 发来了多个视频 Track")
@@ -438,6 +455,10 @@ class RtcSession(
                     remoteMidToMLineIndex.putAll(parseMidToMLineIndex(frame.value))
                 }
                 diagnostics.append("signal", "Remote SDP m-lines=${remoteMidToMLineIndex.size}")
+                val audioBitrate = OpusSdp.bitrateFromAnswer(frame.value)
+                if (audioBitrate != null && audioBitrate > audioBitrateKbps * 1000)
+                    return fail("Host 回答的 Opus 码率超过客户端请求值")
+                diagnostics.append("audio", "Negotiated Opus bitrate bps=" + audioBitrate)
                 val description = SessionDescription(
                     SessionDescription.Type.fromCanonicalForm(frame.metadata),
                     frame.value,

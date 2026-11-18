@@ -141,7 +141,7 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_tcp(
     WebRtcTransport::Role role, WebRtcTcpBootstrapIo io,
     WebRtcTransport::Callbacks callbacks, std::chrono::milliseconds timeout,
     std::vector<std::string> ice_servers,
-    std::optional<WebRtcTransport::VideoCodec> video_codec) {
+    std::optional<WebRtcTransport::VideoCodec> video_codec, std::uint32_t audio_bitrate_bps) {
     if (!io.send_all || !io.receive_all) {
         throw std::invalid_argument("WebRTC TCP bootstrap requires send and receive functions");
     }
@@ -184,6 +184,12 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_tcp(
         state->progress.notify_all();
         invoke_callback(state->application_callbacks.on_open);
     };
+    transport_callbacks.on_audio_open = [state] {
+        invoke_callback(state->application_callbacks.on_audio_open);
+    };
+    transport_callbacks.on_audio_frame = [state](std::vector<std::uint8_t> packet, std::uint32_t timestamp) {
+        invoke_callback(state->application_callbacks.on_audio_frame, std::move(packet), timestamp);
+    };
     transport_callbacks.on_video_open = [state] {
         invoke_callback(state->application_callbacks.on_video_open);
     };
@@ -224,6 +230,7 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_tcp(
 
     WebRtcTransport::Configuration configuration;
     configuration.role = role;
+    configuration.audio_bitrate_bps = audio_bitrate_bps;
     configuration.ice_servers = std::move(ice_servers);
     // Browser and native low-latency offerers opt in by installing the video
     // binary callback. Answerers accept the optional channel from either peer.
@@ -232,6 +239,11 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_tcp(
         static_cast<bool>(state->application_callbacks.on_video_binary) ||
         static_cast<bool>(state->application_callbacks.on_video_data_open);
     if (video_codec) {
+        configuration.audio_direction = role == WebRtcTransport::Role::Answerer
+            ? WebRtcTransport::VideoDirection::SendOnly
+            : (state->application_callbacks.on_audio_frame
+                ? WebRtcTransport::VideoDirection::ReceiveOnly
+                : WebRtcTransport::VideoDirection::Disabled);
         configuration.video_codec = *video_codec;
         configuration.video_direction = role == WebRtcTransport::Role::Offerer
             ? WebRtcTransport::VideoDirection::ReceiveOnly

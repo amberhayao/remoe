@@ -28,6 +28,10 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v6
 
+      - name: Test release archive policy
+        shell: pwsh
+        run: ./tests/release_archive_policy_test.ps1
+
       - name: Build Release
         shell: cmd
         run: build.cmd Release
@@ -45,10 +49,14 @@ jobs:
           Copy-Item "build-local/Release/remoe_host.exe" $packageDir
           Copy-Item "README.md" $packageDir
 
+          ./tools/Test-ReleaseArchive.ps1 -Directory $packageDir
+
           Compress-Archive `
             -Path "$packageDir/*" `
             -DestinationPath "dist/remoe-windows-x64.zip" `
             -Force
+
+          ./tools/Test-ReleaseArchive.ps1 -ArchivePath dist/remoe-windows-x64.zip
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
@@ -124,6 +132,10 @@ jobs:
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk \
             dist/remoe-android-arm64-v8a-release.apk
+
+      - name: Verify APK archive policy
+        shell: pwsh
+        run: ../tools/Test-ReleaseArchive.ps1 -ArchivePath dist/remoe-android-arm64-v8a-release.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7

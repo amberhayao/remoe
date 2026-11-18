@@ -1,5 +1,6 @@
 #pragma once
 
+#include "opus_bitrate.h"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -74,6 +75,9 @@ public:
         std::string video_data_channel_label = "remoe-video";
         VideoDirection video_direction = VideoDirection::Disabled;
         VideoCodec video_codec = VideoCodec::H264;
+        // Optional host-to-client Opus RTP track, independent of video.
+        VideoDirection audio_direction = VideoDirection::Disabled;
+        std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate;
         // Only explicit stun: URLs are accepted; TURN is intentionally disabled.
         std::vector<std::string> ice_servers;
         std::optional<std::string> bind_address;
@@ -129,6 +133,9 @@ public:
         std::function<void(GatheringState)> on_gathering_state_changed;
         std::function<void()> on_open;
         std::function<void()> on_video_open;
+        std::function<void()> on_audio_open;
+        // Complete 20 ms Opus packets; timestamp is the raw 48 kHz RTP clock.
+        std::function<void(std::vector<std::uint8_t>, std::uint32_t)> on_audio_frame;
         std::function<void()> on_video_data_open;
         std::function<void()> on_closed;
         std::function<void(std::string)> on_text;
@@ -176,6 +183,11 @@ public:
     [[nodiscard]] bool send_text(std::string_view message) noexcept;
     [[nodiscard]] bool send_binary(std::span<const std::uint8_t> message) noexcept;
     [[nodiscard]] bool send_video_binary(std::span<const std::uint8_t> message) noexcept;
+    [[nodiscard]] bool send_audio_frame(std::span<const std::uint8_t> packet,
+                                         std::uint64_t timestamp_us) noexcept;
+    [[nodiscard]] bool is_audio_open() const noexcept;
+    // Selected maxaveragebitrate from SDP (0 if no accepted Opus track).
+    [[nodiscard]] std::uint32_t audio_bitrate_bps() const noexcept;
     // Sends one complete encoded access unit through the configured RTP
     // packetizer. The timestamp is expressed in the caller's monotonic epoch.
     [[nodiscard]] bool send_video_frame(std::span<const std::uint8_t> frame,

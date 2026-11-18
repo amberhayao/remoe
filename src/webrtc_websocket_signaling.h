@@ -39,7 +39,8 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_websocket(
     std::chrono::milliseconds timeout = std::chrono::seconds(15),
     std::function<bool()> stop_requested = {},
     std::function<void()> on_signaling_open = {},
-    WebRtcTransport::VideoCodec video_codec = WebRtcTransport::VideoCodec::AV1);
+    WebRtcTransport::VideoCodec video_codec = WebRtcTransport::VideoCodec::AV1,
+    std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate);
 
 // Registers a paired Host and waits on the same WebSocket until an authorized
 // browser client is assigned by the account service.
@@ -50,6 +51,7 @@ std::unique_ptr<WebRtcTransport> establish_managed_host_webrtc(
     std::chrono::milliseconds timeout = std::chrono::seconds(15),
     std::function<bool()> stop_requested = {},
     std::function<void()> on_signaling_open = {},
-    WebRtcTransport::VideoCodec video_codec = WebRtcTransport::VideoCodec::AV1);
+    WebRtcTransport::VideoCodec video_codec = WebRtcTransport::VideoCodec::AV1,
+    std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate);
 
 } // namespace remoe

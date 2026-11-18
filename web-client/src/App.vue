@@ -77,6 +77,7 @@ interface PerformanceStats {
 
 interface RemoteWindowPayload {
   invite: string;
+  audioBitrate: number;
   fps: number;
   bitrate: number;
   rateControl: 'cbr' | 'fixed-quality';
@@ -102,6 +103,7 @@ const nativeClientName = ref('remoe Windows client');
 const invite = ref('');
 const fps = ref(60);
 const bitrate = ref(20);
+const audioBitrate = ref(96);
 const rateControl = ref<'cbr' | 'fixed-quality'>('cbr');
 const quality = ref(28);
 const scale = ref(100);
@@ -231,6 +233,7 @@ function remoteWindowPayload(inviteUrl: string): RemoteWindowPayload {
     invite: inviteUrl,
     fps: fps.value,
     bitrate: bitrate.value,
+    audioBitrate: audioBitrate.value,
     rateControl: rateControl.value,
     quality: quality.value,
     scale: scale.value,
@@ -257,6 +260,8 @@ function readRemoteWindowPayload(): RemoteWindowPayload {
   const payload = JSON.parse(serialized) as Partial<RemoteWindowPayload>;
   if (typeof payload.invite !== 'string' || typeof payload.fps !== 'number' ||
       typeof payload.bitrate !== 'number' ||
+      !Number.isInteger(payload.audioBitrate ?? 96) || (payload.audioBitrate ?? 96) < 6 ||
+      (payload.audioBitrate ?? 96) > 510 ||
       (payload.rateControl !== 'cbr' && payload.rateControl !== 'fixed-quality') ||
       typeof payload.quality !== 'number' || typeof payload.scale !== 'number') {
     throw new Error('远程窗口的连接信息无效，请从设备列表重新连接');
@@ -582,11 +587,15 @@ async function connect(inviteOverride?: string) {
     const nextClient = new RemoeBrowserClient(parsedInvite, {
       fps: fps.value,
       bitrateMbps: bitrate.value,
+      audioBitrateKbps: audioBitrate.value,
       rateControl: rateControl.value,
       quality: quality.value,
       scalePercent: scale.value,
     }, {
       onStatus: (message: string) => setStatus(message),
+      onAudioBitrate: (bps: number | null) => {
+        if (bps) details.value = `Opus 协商码率 ${bps / 1000} kbps`;
+      },
       onIceState: (state: string) => { details.value = `ICE: ${state}`; },
       onStream: (stream: StreamDescription) => {
         streamSize = { width: stream.width, height: stream.height };
@@ -839,6 +848,7 @@ onMounted(() => {
       const payload = readRemoteWindowPayload();
       fps.value = payload.fps;
       bitrate.value = payload.bitrate;
+      audioBitrate.value = payload.audioBitrate ?? 96;
       rateControl.value = payload.rateControl;
       quality.value = payload.quality;
       scale.value = payload.scale;
@@ -885,6 +895,7 @@ onBeforeUnmount(() => {
           v-model:invite="invite"
           v-model:fps="fps"
           v-model:bitrate="bitrate"
+        v-model:audio-bitrate="audioBitrate"
           v-model:rate-control="rateControl"
           v-model:quality="quality"
           v-model:scale="scale"
@@ -921,6 +932,7 @@ onBeforeUnmount(() => {
       <DevicePanel
         v-model:fps="fps"
         v-model:bitrate="bitrate"
+        v-model:audio-bitrate="audioBitrate"
         v-model:rate-control="rateControl"
         v-model:quality="quality"
         v-model:scale="scale"

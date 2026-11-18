@@ -76,6 +76,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     private lateinit var inviteInput: EditText
     private lateinit var fpsInput: EditText
     private lateinit var bitrateInput: EditText
+    private lateinit var audioBitrateInput: EditText
     private lateinit var scaleInput: EditText
     private lateinit var qualityInput: EditText
     private lateinit var rateControlButton: Button
@@ -261,6 +262,9 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         bitrateInput = editText("", InputType.TYPE_CLASS_NUMBER).apply {
             setText(storedVideoSettings.bitrateMbps.toString())
         }
+        audioBitrateInput = editText("", InputType.TYPE_CLASS_NUMBER).apply {
+            setText(storedVideoSettings.audioBitrateKbps.toString())
+        }
         scaleInput = editText("", InputType.TYPE_CLASS_NUMBER).apply {
             setText(storedVideoSettings.scalePercent.toString())
         }
@@ -325,6 +329,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             orientation = LinearLayout.HORIZONTAL
             addView(settingColumn("码控", rateControlButton), weightedColumn())
             addView(settingColumn("质量（小=好）", qualityInput), weightedColumn(start = 8))
+            addView(settingColumn("Opus kbps", audioBitrateInput), weightedColumn(start = 8))
         }
         val videoSettings = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -693,12 +698,13 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         }
         val fps = fpsInput.text.toString().toIntOrNull()
         val bitrateMbps = bitrateInput.text.toString().toIntOrNull()
+        val audioBitrateKbps = audioBitrateInput.text.toString().toIntOrNull()
         val scale = scaleInput.text.toString().toIntOrNull()
         val quality = qualityInput.text.toString().toIntOrNull()
         if (fps !in 1..240 || bitrateMbps !in 1..1000 || scale !in 10..100 ||
-            quality !in 1..51
+            quality !in 1..51 || audioBitrateKbps !in 6..510
         ) {
-            return showStatus("FPS/码率/缩放/质量参数无效", true)
+            return showStatus("FPS/码率/缩放/质量参数无效；Opus 码率范围 6–510 kbps", true)
         }
         val videoSettings = VideoConnectionSettings(
             fps = fps!!,
@@ -706,6 +712,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             scalePercent = scale!!,
             rateControl = selectedRateControl,
             quality = quality!!,
+            audioBitrateKbps = audioBitrateKbps!!,
         )
         val config = videoSettings.toClientConfig()
         videoSettingsStore.save(videoSettings)
@@ -729,6 +736,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
                             httpClient = app.httpClient,
                             invite = invite,
                             clientConfig = config,
+                            audioBitrateKbps = videoSettings.audioBitrateKbps,
                             diagnostics = app.diagnosticLog,
                             observer = this,
                         )

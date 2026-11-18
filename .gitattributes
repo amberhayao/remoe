@@ -1,0 +1,2 @@
+# Exclude dependency trees from Git source exports, at any depth or casing.
+[Tt][Hh][Ii][Rr][Dd]_[Pp][Aa][Rr][Tt][Yy] export-ignore

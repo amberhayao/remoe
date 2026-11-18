@@ -32,7 +32,7 @@ Web、Android 和 Windows 原生客户端共享同一连接协议。账号以 pa
 
 > [!IMPORTANT]
 > 当前版本为 `0.1.3`，仍处于积极开发阶段。协议、部署方式和兼容性边界可能在正式稳定版之前调整。
-> 当前未实现音频；文件互传测试版支持 Windows/网页单文件 ≤ 64 MiB（Android 暂不支持）。只支持 STUN 直连，不提供 TURN 中继。
+> 已支持 Host 系统声音的 Opus 单向传输（Windows/网页/Android 接收，不采集麦克风）；需要同步升级 Host 与客户端。文件互传测试版支持 Windows/网页单文件 ≤ 64 MiB（Android 暂不支持）。只支持 STUN 直连，不提供 TURN 中继。
 
 ## Windows 原生 IP 直连
 
@@ -48,6 +48,7 @@ Web、Android 和 Windows 原生客户端共享同一连接协议。账号以 pa
   Windows 原生端使用标准 WebRTC VideoTrack。两条路径都支持 AV1 与 H.264 编码。
 - **硬件加速与功耗控制**：Windows AV1 路径使用 D3D11、oneVPL 或 NVENC；原生 Windows Client
   使用 oneVPL 和 D3D11 视频内存解码、缩放及呈现，避免逐帧回读 CPU。
+- **Opus 系统声音**：WASAPI 默认输出设备回环采集，48 kHz 双声道、20 ms 帧、客户端协商 6–510 kbps（默认 96）约束 VBR，使用独立的加密 WebRTC 音轨。详见 [音频说明](docs/opus-audio.md)。
 - **跨平台客户端**：提供 Chromium 浏览器客户端、原生 Android 客户端和 Windows 原生客户端。
 - **远程输入与剪贴板**：支持键鼠控制、移动端触控板指针、点击/拖拽、双指滚动、缩放和平移，
   以及双向纯文本剪贴板和单文件复制粘贴；网页端接收使用显式保存入口。
@@ -87,6 +88,7 @@ Web、Android 和 Windows 原生客户端共享同一连接协议。账号以 pa
 - libdatachannel 0.24.5 及其固定版本子依赖，默认路径：
   `third_party/libdatachannel-0.24.5`
 - Mbed TLS 3.6.7 源码，默认路径：`third_party/mbedtls-3.6.7`
+- Opus 1.5.2 源码（已随仓库提供），默认路径：`third_party/opus-1.5.2`
 - 构建 Intel host 编码器或 client 时需要 Intel oneVPL 2.10+ 源码，默认路径：
   `third_party/libvpl`
 - 运行 client 时需要支持 AV1 硬件解码的 Intel GPU 和当前 Intel 图形驱动
