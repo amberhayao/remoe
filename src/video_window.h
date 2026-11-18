@@ -12,9 +12,15 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <unordered_set>
 
 namespace remoe {
+
+class IntelGraphicsAdapterNotFound final : public std::runtime_error {
+public:
+    IntelGraphicsAdapterNotFound() : std::runtime_error("no Intel graphics adapter was found") {}
+};
 
 class VideoWindow {
 public:

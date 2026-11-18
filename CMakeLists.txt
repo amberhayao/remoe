@@ -565,7 +565,7 @@ if(BUILD_TESTING)
     target_compile_options(remoe_video_window_presentation_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
     target_link_libraries(remoe_video_window_presentation_test PRIVATE d3d11 dxgi imm32)
     add_test(NAME video_window_presentation COMMAND remoe_video_window_presentation_test)
-    set_tests_properties(video_window_presentation PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS "gpu")
+    set_tests_properties(video_window_presentation PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 RUN_SERIAL TRUE LABELS "gpu")
 
     add_executable(remoe_video_window_lifecycle_test tests/video_window_lifecycle_test.cpp src/video_window.cpp)
     target_include_directories(remoe_video_window_lifecycle_test PRIVATE src)

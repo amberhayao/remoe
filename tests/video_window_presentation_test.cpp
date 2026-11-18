@@ -59,5 +59,8 @@ int main() {
         window.request_close(); pump();
         std::cout << "Intel D3D11: presentation, three minimize/restore cycles and missing-signal recovery passed\n";
         return 0;
+    } catch (const remoe::IntelGraphicsAdapterNotFound& e) {
+        std::cout << "SKIP: " << e.what() << '\n';
+        return 77;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

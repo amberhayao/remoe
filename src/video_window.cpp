@@ -29,7 +29,9 @@ void check_hr(HRESULT hr, const char* operation) {
 Microsoft::WRL::ComPtr<IDXGIAdapter1> find_intel_adapter(IDXGIFactory2* factory) {
     for (UINT index = 0;; ++index) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(index, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        const HRESULT result = factory->EnumAdapters1(index, &adapter);
+        if (result == DXGI_ERROR_NOT_FOUND) break;
+        check_hr(result, "IDXGIFactory2::EnumAdapters1");
         DXGI_ADAPTER_DESC1 description{};
         check_hr(adapter->GetDesc1(&description), "IDXGIAdapter1::GetDesc1");
         if (description.VendorId == 0x8086 &&
@@ -37,7 +39,7 @@ Microsoft::WRL::ComPtr<IDXGIAdapter1> find_intel_adapter(IDXGIFactory2* factory)
             return adapter;
         }
     }
-    throw std::runtime_error("no Intel graphics adapter was found");
+    throw IntelGraphicsAdapterNotFound();
 }
 
 RECT fitted_video_rectangle(std::uint32_t input_width, std::uint32_t input_height,
@@ -94,7 +96,13 @@ VideoWindow::VideoWindow(std::uint32_t width, std::uint32_t height) {
         throw std::runtime_error("failed to disable input methods for the remote window");
     }
 
-    create_device_and_swapchain(width, height);
+    try {
+        create_device_and_swapchain(width, height);
+    } catch (...) {
+        DestroyWindow(window_);
+        window_ = nullptr;
+        throw;
+    }
     ShowWindow(window_, SW_SHOWMAXIMIZED);
     UpdateWindow(window_);
     SetTimer(window_, kTitleTimer, 1000, nullptr);
