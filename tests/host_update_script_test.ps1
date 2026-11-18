@@ -30,8 +30,17 @@ function Assert($Condition, [string]$Message) { if(-not $Condition) { throw $Mes
         return $null
     }
     function Start-Process { throw 'Unexpected mutation' }
-    . $script -PlanOnly
-    Assert ($HostKind -eq 'X264' -and $serviceName -eq 'remoe-host-x264') 'Auto-detect X264'
+    if (Test-Path -LiteralPath (Join-Path $package 'AV1-HOST-ONLY.txt') -PathType Leaf) {
+        $rejected = $false
+        try { & $script -PlanOnly } catch {
+            if ($_.Exception.Message -notlike '*Missing package binary: remoe_host_x264.exe*') { throw }
+            $rejected = $true
+        }
+        Assert $rejected 'AV1-only package rejects updating an existing X264 service'
+    } else {
+        . $script -PlanOnly
+        Assert ($HostKind -eq 'X264' -and $serviceName -eq 'remoe-host-x264') 'Auto-detect X264'
+    }
 }
 & {
     function Get-CimInstance { param($ClassName,$Filter) return [pscustomobject]@{ StartName='LocalSystem' } }

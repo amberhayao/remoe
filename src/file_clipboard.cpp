@@ -87,7 +87,7 @@ void log_file_clipboard(const FileClipboardLog& log, const char* stage,
     } catch (...) {} // Diagnostics cannot interrupt a transfer.
 }
 bool clipboard_has_files() { return IsClipboardFormatAvailable(CF_HDROP) != FALSE; }
-std::optional<std::filesystem::path> read_clipboard_file(const FileClipboardLog& log) {
+std::optional<std::filesystem::path> read_clipboard_file(const FileClipboardLog& log, DWORD* captured_sequence) {
     log_file_clipboard(log, "capture_detected");
     if (!clipboard_has_files()) {
         log_file_clipboard(log, "capture_format_gone"); return {};
@@ -107,12 +107,14 @@ std::optional<std::filesystem::path> read_clipboard_file(const FileClipboardLog&
             if (DragQueryFileW(drop, 0, path.data(), n + 1) == n) { path.resize(n); result = path; }
         }
     }
+    if (captured_sequence) *captured_sequence = GetClipboardSequenceNumber();
     CloseClipboard();
     log_file_clipboard(log, result ? "capture_read" : !drop ? "capture_data_failed" :
                        count != 1 ? "capture_not_single_file" : "capture_path_failed", {}, error);
     return result;
 }
-bool write_clipboard_file(const std::filesystem::path& path, const FileClipboardLog& log, FileClipboardHeader h) {
+bool write_clipboard_file(const std::filesystem::path& path, const FileClipboardLog& log,
+                          FileClipboardHeader h, HWND owner) {
     const auto w = path.wstring();
     const auto bytes = sizeof(DROPFILES) + (w.size() + 2) * sizeof(wchar_t);
     HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
@@ -127,22 +129,26 @@ bool write_clipboard_file(const std::filesystem::path& path, const FileClipboard
     GlobalUnlock(data);
     // A real owner is required: OpenClipboard(nullptr) followed by
     // EmptyClipboard leaves no owner and SetClipboardData fails.
-    HWND owner = CreateWindowExW(0, L"STATIC", L"remoe-file-clipboard", 0,
-                                 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    const bool temporary_owner = !owner;
+    if (temporary_owner) {
+        owner = CreateWindowExW(0, L"STATIC", L"remoe-file-clipboard", 0,
+                               0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    }
     if (!owner) {
         const auto error = GetLastError(); GlobalFree(data);
         log_file_clipboard(log, "publish_owner_failed", h, error); return false;
     }
     DWORD error = 0;
     if (!open_files_clipboard(owner, error)) {
-        DestroyWindow(owner); GlobalFree(data);
+        if (temporary_owner) DestroyWindow(owner);
+        GlobalFree(data);
         log_file_clipboard(log, "publish_open_failed", h, error); return false;
     }
     const bool emptied = EmptyClipboard() != FALSE;
     const bool ok = emptied && SetClipboardData(CF_HDROP, data);
     error = ok ? 0 : GetLastError();
     CloseClipboard();
-    DestroyWindow(owner);
+    if (temporary_owner) DestroyWindow(owner);
     if (!ok) GlobalFree(data);
     log_file_clipboard(log, ok ? "publish_ok" : emptied ? "publish_set_failed" : "publish_empty_failed", h, error);
     return ok;

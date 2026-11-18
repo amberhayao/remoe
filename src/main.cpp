@@ -8,6 +8,7 @@
 #include "adaptive_stream_controller.h"
 #include "clipboard.h"
 #include "file_clipboard.h"
+#include "user_file_clipboard.h"
 #include "encoded_video_frame.h"
 #include "host_identity.h"
 #include "protocol.h"
@@ -55,6 +56,49 @@ constexpr wchar_t kFirewallRuleName[] = L"remoe host WebRTC UDP";
 constexpr long kFirewallProfiles = NET_FW_PROFILE2_DOMAIN |
                                    NET_FW_PROFILE2_PRIVATE |
                                    NET_FW_PROFILE2_PUBLIC;
+
+// Lives on the serialized input desktop thread. Destroy it before switching
+// desktops: SetThreadDesktop would otherwise fail while this HWND exists.
+class FileClipboardUpdateWindow {
+public:
+    void start(const remoe::FileClipboardLog& log) {
+        if (attempted_) return;
+        attempted_ = true;
+        window_ = CreateWindowExW(0, L"STATIC", L"remoe-clipboard-updates", 0,
+                                  0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!window_ || !AddClipboardFormatListener(window_)) {
+            const DWORD error = GetLastError();
+            if (window_) DestroyWindow(window_);
+            window_ = nullptr;
+            remoe::log_file_clipboard(log, "listener_failed", {}, error);
+            return;
+        }
+        remoe::log_file_clipboard(log, "listener_started");
+    }
+    void stop() {
+        if (window_) {
+            RemoveClipboardFormatListener(window_);
+            DestroyWindow(window_);
+            window_ = nullptr;
+        }
+        attempted_ = false;
+    }
+    HWND window() const { return window_; }
+    bool take_update() const {
+        if (!window_) return false;
+        MSG msg{};
+        bool updated = false;
+        // The notification is a dirty bit; only the current clipboard can be read.
+        for (int i = 0; i < 32 && PeekMessageW(&msg, window_, WM_CLIPBOARDUPDATE,
+                                               WM_CLIPBOARDUPDATE, PM_REMOVE); ++i) {
+            updated |= msg.message == WM_CLIPBOARDUPDATE;
+        }
+        return updated;
+    }
+private:
+    HWND window_ = nullptr;
+    bool attempted_ = false;
+};
 
 bool send_clipboard_text(remoe::WebRtcTransport& transport, std::string_view text,
                          std::uint32_t sequence) {
@@ -940,6 +984,8 @@ int run(const Options& options) {
         };
         remoe::FileClipboardTransfer file_clipboard{file_clipboard_log}; // serialized by input_thread
         DWORD file_receive_sequence = 0;
+        std::optional<DWORD> published_file_sequence;
+        FileClipboardUpdateWindow file_updates;
         std::atomic_bool text_input_enabled{false};
         std::atomic<DWORD> clipboard_sequence{GetClipboardSequenceNumber()};
         std::atomic_uint32_t outbound_clipboard_sequence{0};
@@ -950,6 +996,7 @@ int run(const Options& options) {
         // Owns all SendInput calls and pressed state. Also releases keys on
         // desktop changes, disconnects and early handshake/exception exits.
         remoe::InputDesktopThread input_thread([&] {
+            file_updates.stop();
             release_remote_inputs(pressed_keys, pressed_buttons);
             injection_warning_shown = false;
         }, {}, remoe::InputDesktopThread::kInputAccess | DESKTOP_CREATEWINDOW, "input");
@@ -1076,9 +1123,15 @@ int run(const Options& options) {
                             if (file_receive_sequence != GetClipboardSequenceNumber()) {
                                 remoe::log_file_clipboard(file_clipboard_log, "publish_skipped_sequence_changed", h);
                             } else {
-                                accepted = remoe::write_clipboard_file(*path, file_clipboard_log, h);
+                                file_updates.start(file_clipboard_log);
+                                accepted = remoe::write_clipboard_file(*path, file_clipboard_log, h,
+                                                                       file_updates.window());
                             }
-                            if (accepted) clipboard_sequence = GetClipboardSequenceNumber();
+                            if (accepted) {
+                                const DWORD published = GetClipboardSequenceNumber();
+                                clipboard_sequence = published;
+                                published_file_sequence = published;
+                            }
                         }
                         if (h.kind == 3) {
                             h.kind = accepted ? 5 : 6; h.payload_size = 0;
@@ -1425,13 +1478,17 @@ int run(const Options& options) {
             bool desktop_skipped = false;
             auto last_probe = std::chrono::steady_clock::time_point::min();
             std::optional<bool> last_file_format;
+            HWND last_file_owner = nullptr;
             const UINT virtual_file_format = RegisterClipboardFormatW(L"FileGroupDescriptorW");
             DWORD worker_session = 0;
             ProcessIdToSessionId(GetCurrentProcessId(), &worker_session);
+            const bool service_clipboard = remoe::is_running_as_local_system();
+            std::optional<DWORD> last_user_probe;
             if (file_clipboard_enabled) remoe::log_file_clipboard(file_clipboard_log, "monitor_started");
             try {
                 while (!stop.stop_requested() && g_running && session_running && control_channel->is_open()) {
                     bool sending = false;
+                    std::optional<std::pair<DWORD, unsigned long long>> user_probe;
                     if (clipboard_enabled || file_clipboard_enabled) {
                         input_thread.run([&](remoe::InputDesktopThread::State desktop) {
                             if (!desktop.available || !desktop.default_desktop) {
@@ -1448,23 +1505,42 @@ int run(const Options& options) {
                             const DWORD previous = clipboard_sequence.exchange(current);
                             const bool changed = first_clipboard_poll || current != previous;
                             bool has_files = false;
+                            bool send_file = false;
                             if (file_clipboard_enabled) {
                                 const auto now = std::chrono::steady_clock::now();
-                                if (changed || desktop_skipped || now >= last_probe + std::chrono::milliseconds(250)) {
+                                file_updates.start(file_clipboard_log);
+                                // Delayed Explorer rendering can leave the clipboard sequence
+                                // unchanged until CF_HDROP is read. Do not wait for that sequence.
+                                const bool notified = file_updates.take_update();
+                                if (changed || notified || desktop_skipped || now >= last_probe + std::chrono::milliseconds(250)) {
                                     last_probe = now;
                                     has_files = remoe::clipboard_has_files();
-                                    if (changed || desktop_skipped || last_file_format != has_files) {
-                                        const HWND owner = GetClipboardOwner();
+                                    const HWND owner = GetClipboardOwner();
+                                    const bool format_changed = last_file_format != has_files;
+                                    const bool owner_changed = last_file_format.has_value() && owner && owner != last_file_owner;
+                                    const bool from_peer = owner ? owner == file_updates.window() : published_file_sequence == current;
+                                    if (changed || notified || desktop_skipped || format_changed || owner_changed) {
                                         DWORD owner_pid = 0, owner_session = 0;
                                         if (owner) GetWindowThreadProcessId(owner, &owner_pid);
                                         const bool owner_session_known = owner_pid && ProcessIdToSessionId(owner_pid, &owner_session);
+                                        const bool has_text = IsClipboardFormatAvailable(CF_UNICODETEXT) != FALSE;
+                                        if (!from_peer && (changed || notified || format_changed || owner_changed)) {
+                                            if (!service_clipboard) {
+                                                send_file = has_files;
+                                            } else if (owner_session_known && owner_session == worker_session &&
+                                                       owner_pid != GetCurrentProcessId() && (has_files || !has_text) &&
+                                                       last_user_probe != current) {
+                                                last_user_probe = current;
+                                                user_probe.emplace(current, desktop.generation);
+                                            }
+                                        }
                                         char line[256];
                                         const int n = std::snprintf(line, sizeof(line),
                                             "File clipboard: scan_default reason=%s seq=%lu previous=%lu hdrop=%d text=%d virtual=%d owner=%d owner_session_known=%d owner_session=%lu worker_session=%lu",
                                             first_clipboard_poll ? "initial" : desktop_skipped ? "desktop_resume" :
-                                                changed ? "sequence" : "format_only",
+                                                changed ? "sequence" : notified ? "notification" : owner_changed ? "owner" : "format_only",
                                             current, previous, static_cast<int>(has_files),
-                                            static_cast<int>(IsClipboardFormatAvailable(CF_UNICODETEXT) != FALSE),
+                                            static_cast<int>(has_text),
                                             static_cast<int>(virtual_file_format && IsClipboardFormatAvailable(virtual_file_format)),
                                             static_cast<int>(owner != nullptr), static_cast<int>(owner_session_known),
                                             owner_session, worker_session);
@@ -1472,24 +1548,41 @@ int run(const Options& options) {
                                             file_clipboard_log({line, static_cast<std::size_t>(n)});
                                     }
                                     last_file_format = has_files;
+                                    last_file_owner = owner;
                                 }
                             }
                             desktop_skipped = false;
-                            if (changed) {
-                                first_clipboard_poll = false;
-                                file_clipboard.cancel_send();
-                                if (file_clipboard_enabled && has_files) {
-                                    if (auto path = remoe::read_clipboard_file(file_clipboard_log)) file_clipboard.offer(*path);
-                                } else if (clipboard_enabled) {
-                                    if (auto text = remoe::read_clipboard_text(); text &&
-                                        !send_clipboard_text(*control_channel, *text, outbound_clipboard_sequence++)) session_running = false;
-                                }
+                            if (changed) first_clipboard_poll = false;
+                            if (changed || send_file) file_clipboard.cancel_send();
+                            if (send_file) {
+                                DWORD captured = current;
+                                const auto source = remoe::read_clipboard_file(file_clipboard_log, &captured);
+                                clipboard_sequence = captured;
+                                if (source) file_clipboard.offer(*source);
+                            } else if (changed && !has_files && clipboard_enabled) {
+                                if (auto text = remoe::read_clipboard_text(); text &&
+                                    !send_clipboard_text(*control_channel, *text, outbound_clipboard_sequence++)) session_running = false;
                             }
                             if (file_clipboard_enabled &&
                                 !file_clipboard.pump_batch([&](auto bytes) { return control_channel->send_binary(bytes); },
                                                           [&] { return control_channel->buffered_amount(); })) session_running = false;
                             sending = file_clipboard.sending();
                         });
+                    }
+                    if (user_probe && !stop.stop_requested() && session_running && g_running) {
+                        // Process startup and Explorer's delayed render never block input handling.
+                        if (auto file = remoe::user_file_clipboard::capture(worker_session, user_probe->first,
+                                                                          file_clipboard_log)) {
+                            input_thread.run([&](remoe::InputDesktopThread::State desktop) {
+                                if (!desktop.available || !desktop.default_desktop ||
+                                    desktop.generation != user_probe->second || !session_running ||
+                                    GetClipboardSequenceNumber() != file->sequence) return;
+                                clipboard_sequence = file->sequence;
+                                last_user_probe = file->sequence;
+                                file_clipboard.cancel_send();
+                                remoe::user_file_clipboard::offer_as_user(file_clipboard, *file, file_clipboard_log);
+                            });
+                        }
                     }
                     std::this_thread::sleep_for(sending ? remoe::kClipboardFileActivePoll : remoe::kClipboardFileIdlePoll);
                 }
@@ -1786,6 +1879,10 @@ int run_service_worker(const Options& options, const std::wstring& stop_event_na
 
 int main(int argc, char** argv) {
     try {
+        if (argc > 1 && std::string_view(argv[1]) == remoe::user_file_clipboard::kMode) {
+            if (argc != 4) return 2;
+            return remoe::user_file_clipboard::run_reader(argv[2], argv[3]);
+        }
         for (int index = 1; index < argc; ++index) {
             if (std::string_view(argv[index]) == "--install-firewall-rule") {
                 return install_firewall_rule();

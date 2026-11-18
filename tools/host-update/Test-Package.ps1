@@ -6,7 +6,17 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = (Resolve-Path -LiteralPath $PackageDirectory).Path
-$required = @('remoe_client.exe','remoe_host.exe','remoe_host_x264.exe','SHA256.json','BUILD-INFO.txt')
+$required = @('remoe_host.exe','SHA256.json','BUILD-INFO.txt')
+$releaseMarker = Join-Path $root 'AV1-HOST-ONLY.txt'
+if (-not $PayloadOnly -and (Test-Path -LiteralPath $releaseMarker -PathType Leaf)) {
+    if ((Get-Content -LiteralPath $releaseMarker -Raw -Encoding ASCII).Trim() -cne 'remoe-release: av1-host-only') { throw 'Invalid AV1 Host-only release marker' }
+    $required += 'AV1-HOST-ONLY.txt'
+    foreach ($license in @('oneVPL.txt','libdatachannel-MPL-2.0.txt','libjuice-MPL-2.0.txt','libSRTP.txt','usrsctp.md','plog.txt','Mbed-TLS.txt','Everest.md','P256-M.md','Opus.txt','NVIDIA-Video-Codec-SDK.pdf','NVIDIA-Video-Codec-SDK-NOTICES.txt','Corresponding-Source.txt')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $root ('licenses/' + $license)) -PathType Leaf)) { throw "Missing license file: $license" }
+    }
+} else {
+    $required += @('remoe_client.exe','remoe_host_x264.exe')
+}
 if (-not $PayloadOnly) {
     $required += @('Update-Host.cmd','Update-Host.ps1','Rollback-Host.ps1','Get-HostStatus.ps1',
         'New-DirectKey.ps1','Install-DirectHost.ps1','Test-Package.ps1','README.md','AUDIO-README.md')

@@ -1,4 +1,5 @@
 #pragma once
+#include <Windows.h>
 #include <cstdint>
 #include <chrono>
 #include <cstring>
@@ -35,9 +36,11 @@ std::vector<std::uint8_t> make_file_clipboard_message(FileClipboardHeader header
 using FileClipboardLog = std::function<void(std::string_view)>;
 void log_file_clipboard(const FileClipboardLog& log, const char* stage,
                         FileClipboardHeader header = {}, unsigned long error = 0) noexcept;
-std::optional<std::filesystem::path> read_clipboard_file(const FileClipboardLog& log = {});
+// If requested, sample the sequence while the clipboard is still open, after any delayed rendering.
+std::optional<std::filesystem::path> read_clipboard_file(const FileClipboardLog& log = {},
+                                                        DWORD* captured_sequence = nullptr);
 bool write_clipboard_file(const std::filesystem::path& path, const FileClipboardLog& log = {},
-                          FileClipboardHeader header = {});
+                          FileClipboardHeader header = {}, HWND owner = nullptr);
 bool clipboard_has_files();
 
 // Call on one serialized clipboard thread (including receive). Disk usage is
