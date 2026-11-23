@@ -1,3 +1,4 @@
+#include "client_options.h"
 #include "clipboard.h"
 #include "file_clipboard.h"
 #include "frame_age.h"
@@ -8,8 +9,6 @@
 #include "video_recovery_watchdog.h"
 #include "video_window.h"
 #include "vpl_decoder.h"
-#include "webrtc_websocket_signaling.h"
-#include "direct_connection.h"
 
 #include <Windows.h>
 
@@ -28,11 +27,11 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -121,42 +120,17 @@ const char* ice_state_name(remoe::WebRtcTransport::IceState state) noexcept {
     return "unknown";
 }
 
-struct Options {
-    std::uint32_t fps = 60;
-    std::uint32_t bitrate_mbps = 20;
-    std::uint32_t scale_percent = 100;
-    bool fixed_quality = false;
-    std::uint32_t quality = 28;
-    std::uint32_t audio_bitrate_kbps = 96;
-    std::string signaling_url;
-    std::string direct_host;
-    std::uint16_t direct_port = 5000;
-    std::string direct_key;
-};
-
-std::uint32_t parse_u32(std::string_view text, std::string_view name,
-                        std::uint32_t minimum, std::uint32_t maximum) {
-    std::size_t used = 0;
-    unsigned long value = 0;
-    try {
-        value = std::stoul(std::string(text), &used, 10);
-    } catch (...) {
-        throw std::runtime_error("invalid value for " + std::string(name));
-    }
-    if (used != text.size() || value < minimum || value > maximum) {
-        throw std::runtime_error("value for " + std::string(name) + " is out of range");
-    }
-    return static_cast<std::uint32_t>(value);
-}
-
 void print_help() {
     constexpr const char* help =
         "remoe_client - low-power Intel AV1 remote desktop viewer\n\n"
         "Usage: remoe_client [options]\n"
         "  --fps <1-240>     Requested frame rate (default: 60)\n"
-        "  --bitrate <Mbps>  Requested AV1 CBR bitrate (default: 20)\n"
+        "  --bitrate <Mbps>  Requested bitrate (default: 20); ceiling in weak-network mode\n"
+        "  --video-mode <low-latency|weak-network>  Default: low-latency DataChannel\n"
+        "    weak-network uses AV1 RTP and CBR; rate changes depend on Host/encoder support.\n"
+        "    If unsupported, reconnect with --video-mode low-latency.\n"
         "  --audio-bitrate <kbps>  Requested Opus bitrate, 6..510 (default: 96)\n"
-        "  --quality <1-51>  Use fixed quality; smaller is higher quality (default: 28)\n"
+        "  --quality <1-51>  Fixed quality (low-latency only); smaller is higher quality\n"
         "  --scale <10-100>  Requested encoding resolution percent (default: 100)\n"
         "  --signal-url <invite-url> Compatibility mode: connect directly with an invite URL\n"
         "  --host <IP/name>  Direct mode; optional DNS resolution, no server/account/SNI\n"
@@ -165,43 +139,6 @@ void print_help() {
         "Without --host/--signal-url, the account/IP connection window is shown.\n"
         "  --help            Show this help\n";
     MessageBoxA(nullptr, help, "remoe client", MB_OK | MB_ICONINFORMATION);
-}
-
-Options parse_options(int argc, char** argv) {
-    Options options;
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view argument(argv[i]);
-        if (argument == "--help" || argument == "-h") {
-            print_help();
-            std::exit(0);
-        }
-        if (i + 1 >= argc) throw std::runtime_error("missing value after " + std::string(argument));
-        const std::string_view value(argv[++i]);
-        if (argument == "--fps") {
-            options.fps = parse_u32(value, argument, 1, 240);
-        } else if (argument == "--bitrate") {
-            options.bitrate_mbps = parse_u32(value, argument, 1, 1000);
-        } else if (argument == "--audio-bitrate") {
-            options.audio_bitrate_kbps = parse_u32(value, argument, 6, 510);
-        } else if (argument == "--quality") {
-            options.quality = parse_u32(value, argument, 1, 51);
-            options.fixed_quality = true;
-        } else if (argument == "--scale") {
-            options.scale_percent = parse_u32(value, argument, 10, 100);
-        } else if (argument == "--signal-url") options.signaling_url = value;
-        else if (argument == "--host") options.direct_host = value;
-        else if (argument == "--port") options.direct_port = static_cast<std::uint16_t>(parse_u32(value, argument, 1, 65535));
-        else if (argument == "--direct-key-file") options.direct_key = remoe::load_direct_key_file(std::string(value));
-        else throw std::runtime_error("unknown option: " + std::string(argument));
-    }
-    if (!options.direct_host.empty()) {
-        if (!options.signaling_url.empty()) throw std::runtime_error("--host cannot be combined with --signal-url");
-        if (!remoe::valid_direct_address(options.direct_host)) throw std::runtime_error("--host must be an IP address or DNS name (without scheme/port)");
-        if (!remoe::valid_direct_key(options.direct_key)) throw std::runtime_error("--host requires --direct-key-file");
-    } else if (!options.direct_key.empty() || options.direct_port != 5000) {
-        throw std::runtime_error("--port/--direct-key-file require --host");
-    }
-    return options;
 }
 
 void validate_stream_header(const remoe::protocol::StreamHeader& header) {
@@ -267,11 +204,12 @@ public:
         synchronized_ = true;
     }
 
-    [[nodiscard]] double relative_age_ms(std::uint64_t host_timestamp_us) const noexcept {
+    [[nodiscard]] std::optional<double> relative_age_ms(std::uint64_t host_timestamp_us,
+                                                        std::uint64_t client_present_us) const noexcept {
         std::lock_guard lock(mutex_);
-        if (!synchronized_) return 0.0;
+        if (!synchronized_) return std::nullopt;
         return remoe::frame_age_ms_from_rtp_timestamp(
-            now_us_signed() + host_minus_client_us_, host_timestamp_us);
+            static_cast<std::int64_t>(client_present_us) + host_minus_client_us_, host_timestamp_us);
     }
 
     static std::uint64_t now_us() noexcept {
@@ -293,6 +231,50 @@ private:
     std::deque<SyncSample> samples_;
     std::int64_t host_minus_client_us_ = 0;
     bool synchronized_ = false;
+};
+
+// Opt-in, buffered sample stream for lab measurements. No per-present disk
+// flush and no endpoint credentials. Give each test process its own file.
+class ClientPresentTrace {
+public:
+    explicit ClientPresentTrace(remoe::ClientVideoMode mode) {
+        std::wstring path(32768, L'\0');
+        const DWORD length = GetEnvironmentVariableW(
+            L"REMOE_CLIENT_PRESENT_TRACE", path.data(), static_cast<DWORD>(path.size()));
+        if (length == 0) return;
+        if (length >= path.size()) throw std::runtime_error("Client present trace path is too long");
+        path.resize(length);
+        stream_.open(std::filesystem::path(path), std::ios::out | std::ios::app);
+        if (!stream_) throw std::runtime_error("Could not open the requested client present trace");
+        stream_.imbue(std::locale::classic());
+        stream_ << "# pid=" << GetCurrentProcessId() << " mode=" << remoe::client_video_mode_name(mode) << '\n'
+                << "event,client_monotonic_us,utc_us,host_capture_us,age_ms\n";
+        mark("begin");
+    }
+
+    ~ClientPresentTrace() {
+        if (!stream_.is_open()) return;
+        mark("end");
+        stream_.close();
+        if (!stream_) diagnostic_log().write("Client present trace is incomplete (write failed)");
+    }
+
+    void mark(const char* event) {
+        if (!stream_.is_open()) return;
+        const auto utc_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        stream_ << event << ',' << FrameAgeTracker::now_us() << ',' << utc_us << ",,\n";
+    }
+
+    void present(std::uint64_t client_us, std::uint64_t capture_us, std::optional<double> age_ms) {
+        if (!stream_.is_open()) return;
+        stream_ << "present," << client_us << ",," << capture_us << ',';
+        if (age_ms) stream_ << *age_ms;
+        stream_ << '\n';
+    }
+
+private:
+    std::ofstream stream_;
 };
 
 bool send_clock_sync(remoe::WebRtcTransport& transport, std::uint32_t sequence) {
@@ -437,33 +419,43 @@ private:
 };
 
 void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
-                   PipelineState& pipeline, FrameAgeTracker& frame_age) {
+                   PipelineState& pipeline, FrameAgeTracker& frame_age,
+                   std::atomic_bool& first_frame_presented, ClientPresentTrace& trace) {
     try {
         auto last_present = std::chrono::steady_clock::now();
         auto last_present_log = last_present;
         bool presentation_stalled = false;
-        const auto create_decoder = [&window, &frame_age, &last_present, &last_present_log, &presentation_stalled] {
-            return std::make_unique<remoe::VplAv1Decoder>(window.device(),
-                [&window, &frame_age, &last_present, &last_present_log, &presentation_stalled](ID3D11Texture2D* texture, std::uint32_t width,
-                          std::uint32_t height, std::uint64_t timestamp_us) {
-                    if (window.present(texture, width, height)) {
-                        window.update_frame_age(frame_age.relative_age_ms(timestamp_us));
-                        last_present = std::chrono::steady_clock::now();
-                        if (presentation_stalled) diagnostic_log().write("D3D11 presentation resumed");
-                        presentation_stalled = false;
-                    } else {
-                        const auto now = std::chrono::steady_clock::now();
-                        if (now - last_present >= std::chrono::seconds(3) &&
-                            now - last_present_log >= std::chrono::seconds(3)) {
-                            last_present_log = now;
-                            presentation_stalled = true;
-                            diagnostic_log().write("D3D11 decoded frames not presented (busy/minimized/occluded), silence_ms=" +
-                                std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now - last_present).count()));
-                        }
-                    }
-                }, [](std::string message) {
-                    diagnostic_log().write(message);
-                });
+        const auto on_decoded = [&](ID3D11Texture2D* texture, std::uint32_t width,
+                                    std::uint32_t height, std::uint64_t timestamp_us) {
+            if (window.present(texture, width, height)) {
+                last_present = std::chrono::steady_clock::now();
+                const auto present_us = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        last_present.time_since_epoch()).count());
+                const auto age = frame_age.relative_age_ms(timestamp_us, present_us);
+                window.update_frame_age(age.value_or(0.0));
+                if (!first_frame_presented) {
+                    first_frame_presented = true;
+                    diagnostic_log().write("First AV1 frame presented: timestamp_us=" +
+                        std::to_string(timestamp_us));
+                }
+                trace.present(present_us, timestamp_us, age);
+                if (presentation_stalled) diagnostic_log().write("D3D11 presentation resumed");
+                presentation_stalled = false;
+            } else {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last_present >= std::chrono::seconds(3) &&
+                    now - last_present_log >= std::chrono::seconds(3)) {
+                    last_present_log = now;
+                    presentation_stalled = true;
+                    diagnostic_log().write("D3D11 decoded frames not presented (busy/minimized/occluded), silence_ms=" +
+                        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now - last_present).count()));
+                }
+            }
+        };
+        const auto create_decoder = [&] {
+            return std::make_unique<remoe::VplAv1Decoder>(window.device(), on_decoded,
+                [](std::string message) { diagnostic_log().write(message); });
         };
         auto decoder = create_decoder();
         std::cout << "Decoder: " << decoder->implementation_name() << '\n';
@@ -506,22 +498,17 @@ void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
     }
 }
 
-int run(const Options& options) {
-    diagnostic_log().write("Starting client session: fps=" + std::to_string(options.fps) +
+int run(const remoe::ClientOptions& options) {
+    const auto request = remoe::make_client_config(options);
+    const bool weak_network = options.video_mode == remoe::ClientVideoMode::WeakNetwork;
+    const char* requested_mode = remoe::client_video_mode_name(options.video_mode);
+    diagnostic_log().write(std::string("Starting client session: requested_video_mode=") + requested_mode +
+        ", entry=" + (options.direct_host.empty() ? "signaling" : "direct") +
+        ", fps=" + std::to_string(options.fps) +
         ", scale_percent=" + std::to_string(options.scale_percent) +
-        ", rate_control=" + (options.fixed_quality ? std::string("fixed_quality") : "cbr") +
-        ", quality=" + std::to_string(options.quality) +
-        ", bitrate_mbps=" + std::to_string(options.bitrate_mbps));
-    remoe::protocol::ClientConfig request;
-    request.fps_num = options.fps;
-    request.bitrate_bps = options.bitrate_mbps * 1'000'000u;
-    request.rate_control = options.fixed_quality
-        ? remoe::protocol::VideoRateControl::FixedQuality
-        : remoe::protocol::VideoRateControl::Cbr;
-    request.quality = options.fixed_quality ? options.quality : 0;
-    request.scale_percent = options.scale_percent;
-    request.flags = remoe::protocol::kClientClipboardFile | remoe::protocol::kClientClipboardText |
-                    remoe::protocol::kClientLowLatencyVideo;
+        ", rate_control=" + (options.fixed_quality ? "fixed_quality" : "cbr") +
+        ", quality=" + std::to_string(request.quality) +
+        (weak_network ? ", bitrate_ceiling_mbps=" : ", bitrate_mbps=") + std::to_string(options.bitrate_mbps));
 
     struct ClientSessionState {
         std::mutex mutex;
@@ -548,9 +535,41 @@ int run(const Options& options) {
         remoe::VideoChunkAssembler video_assembler;
         remoe::LowLatencyVideoGate video_gate;
         remoe::VideoRecoveryWatchdog video_recovery;
-        bool low_latency_active = false;
+        bool video_data_packets_seen = false;
+        bool received_video_data_frame = false;
+        bool received_rtp_frame = false;
+        std::atomic_bool first_frame_presented{false};
+        remoe::ClientHostRate host_rate;
     };
-    auto state = std::make_shared<ClientSessionState>();
+    const auto state = std::make_shared<ClientSessionState>();
+    struct SessionVideoSummary {
+        ClientSessionState& state;
+        const char* requested_mode;
+        bool weak_network;
+        ~SessionVideoSummary() {
+            try {
+                std::lock_guard lock(state.mutex);
+                const char* path = state.received_rtp_frame
+                    ? (state.received_video_data_frame ? "rtp+datachannel" : "rtp")
+                    : (state.received_video_data_frame ? "datachannel" : "none");
+                std::string result = std::string("Video session result: requested_video_mode=") + requested_mode +
+                    ", actual_receive_path=" + path + ", first_frame_presented=" +
+                    (state.first_frame_presented ? "yes" : "no");
+                if (weak_network) {
+                    result += ", last_host_target_bps=";
+                    result += state.host_rate.last_target_bps ? std::to_string(state.host_rate.last_target_bps) : "not_reported";
+                    result += state.host_rate.target_changed ? ", host_target_change_observed=yes" : ", host_target_change_observed=no";
+                }
+                diagnostic_log().write(result);
+            } catch (...) {
+            }
+        }
+    } video_summary{*state, requested_mode, weak_network};
+    ClientPresentTrace present_trace(options.video_mode);
+    if (weak_network) {
+        diagnostic_log().write("Weak network requests AV1 RTP/CBR. Adaptation depends on the Host/encoder; "
+            "check the Host log for rejected runtime bitrate changes. Reconnect in low-latency mode if needed.");
+    }
 
     const auto fail = [state](std::string error) {
         diagnostic_log().write("Session failure: " + error);
@@ -571,7 +590,7 @@ int run(const Options& options) {
         remoe::protocol::InputEvent event;
         event.type = remoe::protocol::InputType::RequestKeyFrame;
         if (!send_control_event(*transport, event)) {
-            fail("failed to request a low-latency AV1 key frame");
+            fail("failed to request an AV1 key frame");
             return false;
         }
         return true;
@@ -607,8 +626,30 @@ int run(const Options& options) {
         diagnostic_log().write("Low-latency video DataChannel opened");
         std::cout << "WebRTC low-latency video DataChannel connected\n";
     };
-    control_callbacks.on_binary = [state, fail](std::vector<std::uint8_t> message) {
+    control_callbacks.on_binary = [state, fail, weak_network, ceiling_bps = request.bitrate_bps](
+                                      std::vector<std::uint8_t> message) {
         const auto client_receive_us = FrameAgeTracker::now_us();
+        if (weak_network && message.size() >= sizeof(std::uint32_t)) {
+            std::uint32_t magic = 0;
+            std::memcpy(&magic, message.data(), sizeof(magic));
+            if (magic == remoe::protocol::kStreamStatusMagic) {
+                remoe::protocol::StreamStatus status;
+                if (message.size() != sizeof(status)) return; // Optional telemetry, not a handshake.
+                std::memcpy(&status, message.data(), sizeof(status));
+                std::lock_guard lock(state->mutex);
+                if (state->host_rate.observe(status, ceiling_bps)) {
+                    diagnostic_log().write("Host rate report: target_bps=" + std::to_string(status.media_bitrate_bps) +
+                        ", pacer_bps=" + std::to_string(status.pacing_bitrate_bps) +
+                        ", target_change_observed=" + (state->host_rate.target_changed ? "yes" : "no") +
+                        ", client_monotonic_us=" + std::to_string(client_receive_us));
+                    if (state->window) {
+                        state->window->update_weak_network_status(state->received_rtp_frame,
+                            state->host_rate.last_target_bps, state->host_rate.target_changed);
+                    }
+                }
+                return;
+            }
+        }
         if (message.size() == sizeof(remoe::protocol::ClockSyncResponse)) {
             remoe::protocol::ClockSyncResponse response;
             std::memcpy(&response, message.data(), sizeof(response));
@@ -684,10 +725,14 @@ int run(const Options& options) {
             std::unique_lock lock(state->mutex);
             if (!state->queue || !state->window || !state->transport) return;
             state->network_bytes += message.size();
-            state->low_latency_active = true;
+            state->video_data_packets_seen = true;
             state->video_recovery.packet_received();
             auto assembled = state->video_assembler.consume(
                 std::span<const std::uint8_t>(message));
+            if (assembled.frame && !state->received_video_data_frame) {
+                state->received_video_data_frame = true;
+                diagnostic_log().write("First complete AV1 frame received via DataChannel");
+            }
             auto decision = state->video_gate.evaluate(
                 std::move(assembled.frame), assembled.loss_detected);
             request_recovery = decision.request_key_frame;
@@ -732,12 +777,21 @@ int run(const Options& options) {
             fail(error.what());
         }
     };
-    control_callbacks.on_video_frame = [state, fail, request_key_frame](
+    control_callbacks.on_video_frame = [state, fail, request_key_frame, weak_network](
                                            std::vector<std::uint8_t> payload,
                                            std::uint64_t timestamp_us,
                                            bool key_frame) {
         try {
+            if (payload.empty()) return;
             std::unique_lock lock(state->mutex);
+            if (!state->received_rtp_frame) {
+                state->received_rtp_frame = true;
+                diagnostic_log().write("First complete AV1 frame received via RTP");
+                if (weak_network && state->window) {
+                    state->window->update_weak_network_status(true,
+                        state->host_rate.last_target_bps, state->host_rate.target_changed);
+                }
+            }
             if (!state->queue || !state->window || !state->transport) return;
             EncodedFrame frame;
             frame.frame_number = state->next_frame_number++;
@@ -793,18 +847,10 @@ int run(const Options& options) {
         diagnostic_log().write("Transport: " + message);
     };
 
-    std::unique_ptr<remoe::WebRtcTransport> control_channel;
     if (!options.direct_host.empty()) {
         diagnostic_log().write("Connecting using authenticated direct address (optional DNS, no TLS SNI)");
-        control_channel = remoe::connect_direct(options.direct_host, options.direct_port, options.direct_key,
-                                               std::move(control_callbacks), std::chrono::seconds(15),
-                                               options.audio_bitrate_kbps * 1000);
-    } else {
-        control_channel = remoe::establish_webrtc_over_websocket(
-            remoe::WebRtcTransport::Role::Offerer, options.signaling_url,
-            std::move(control_callbacks), std::chrono::seconds(15), {}, {},
-            remoe::WebRtcTransport::VideoCodec::AV1, options.audio_bitrate_kbps * 1000);
     }
+    auto control_channel = remoe::connect_client_transport(options, std::move(control_callbacks));
     {
         std::lock_guard lock(state->mutex);
         state->transport = control_channel.get();
@@ -819,9 +865,22 @@ int run(const Options& options) {
     remoe::protocol::StreamHeader stream_header;
     {
         std::unique_lock lock(state->mutex);
-        state->changed.wait(lock, [&] {
+        const auto header_or_closed = [&] {
             return state->stream_header.has_value() || state->closed || !state->error.empty();
-        });
+        };
+        if (weak_network) {
+            // An older Host may wait for a video DataChannel instead of
+            // honoring the RTP request. Do not leave the launcher stuck.
+            state->changed.wait_for(lock, std::chrono::seconds(20), header_or_closed);
+            if (!state->stream_header) {
+                constexpr auto reason = "Weak network: no stream header. The Host may not support AV1 RTP/CBR; "
+                                        "reconnect in low-latency mode.";
+                diagnostic_log().write(reason);
+                throw std::runtime_error(reason);
+            }
+        } else {
+            state->changed.wait(lock, header_or_closed);
+        }
         if (!state->error.empty()) throw std::runtime_error(state->error);
         if (!state->stream_header) {
             throw std::runtime_error("WebRTC connection closed before the stream header");
@@ -834,7 +893,9 @@ int run(const Options& options) {
         stream_header.bitrate_bps != request.bitrate_bps ||
         stream_header.rate_control != request.rate_control ||
         stream_header.quality != request.quality) {
-        throw std::runtime_error("host did not honor the requested video parameters");
+        throw std::runtime_error(weak_network
+            ? "Host did not honor the requested RTP/CBR settings; reconnect in low-latency mode."
+            : "host did not honor the requested video parameters");
     }
     std::cout << "Stream: " << stream_header.width << 'x' << stream_header.height << ", "
               << stream_header.fps_num << '/' << stream_header.fps_den << " fps, ";
@@ -842,7 +903,8 @@ int run(const Options& options) {
         std::cout << "fixed quality " << stream_header.quality << ", network target "
                   << stream_header.bitrate_bps / 1'000'000.0 << " Mbps\n";
     } else {
-        std::cout << stream_header.bitrate_bps / 1'000'000.0 << " Mbps CBR\n";
+        std::cout << stream_header.bitrate_bps / 1'000'000.0
+                  << (weak_network ? " Mbps CBR ceiling\n" : " Mbps CBR\n");
     }
 
     for (int sample = 0; sample < 8; ++sample) {
@@ -851,7 +913,7 @@ int run(const Options& options) {
         }
     }
 
-    remoe::VideoWindow window(stream_header.width, stream_header.height);
+    remoe::VideoWindow window(stream_header.width, stream_header.height, weak_network);
     window.set_input_callback([&control_channel](const remoe::protocol::InputEvent& event) {
         return send_control_event(*control_channel, event);
     });
@@ -865,9 +927,24 @@ int run(const Options& options) {
     const std::size_t queue_frames = static_cast<std::size_t>(stream_header.fps_num) * 2;
     EncodedFrameQueue queue(queue_bytes, queue_frames);
     PipelineState pipeline;
+    // On startup failure, detach before destroying playback objects. The
+    // transport may still be delivering callbacks until its own destruction.
+    struct DetachPlayback {
+        ClientSessionState& state;
+        ~DetachPlayback() {
+            std::lock_guard lock(state.mutex);
+            state.window = nullptr;
+            state.queue = nullptr;
+            state.transport = nullptr;
+        }
+    } detach_playback{*state};
     {
         std::lock_guard lock(state->mutex);
         state->window = &window;
+        if (weak_network) {
+            window.update_weak_network_status(state->received_rtp_frame,
+                state->host_rate.last_target_bps, state->host_rate.target_changed);
+        }
         state->queue = &queue;
         state->statistics_epoch = std::chrono::steady_clock::now();
         state->video_recovery = remoe::VideoRecoveryWatchdog(state->statistics_epoch);
@@ -877,8 +954,10 @@ int run(const Options& options) {
             reinterpret_cast<const std::uint8_t*>(&ready), sizeof(ready)))) {
         throw std::runtime_error("failed to acknowledge the WebRTC video stream");
     }
+    present_trace.mark("ready");
     std::thread decoder(decode_frames, std::ref(window), std::ref(queue),
-                        std::ref(pipeline), std::ref(state->frame_age));
+                        std::ref(pipeline), std::ref(state->frame_age),
+                        std::ref(state->first_frame_presented), std::ref(present_trace));
     std::atomic_bool clock_running{true};
     std::thread clock_monitor([&] {
         int ticks = 0;
@@ -890,7 +969,7 @@ int run(const Options& options) {
             {
                 std::lock_guard lock(state->mutex);
                 if (state->queue && state->window && state->window->running() && !state->closed) {
-                    gate_waiting = state->low_latency_active && state->video_gate.waiting_for_key_frame();
+                    gate_waiting = state->video_data_packets_seen && state->video_gate.waiting_for_key_frame();
                     queue_waiting = state->queue->waiting_for_key_frame();
                     recover_video = state->video_recovery.needs_recovery(gate_waiting || queue_waiting);
                     packet_silence = state->video_recovery.packet_silence_ms();
@@ -955,12 +1034,6 @@ int run(const Options& options) {
     diagnostic_log().write("Session cleanup: decoder joined");
     {
         std::lock_guard lock(state->mutex);
-        state->window = nullptr;
-        state->queue = nullptr;
-        state->transport = nullptr;
-    }
-    {
-        std::lock_guard lock(state->mutex);
         if (!state->error.empty()) throw std::runtime_error(state->error);
     }
     diagnostic_log().write("Session cleanup complete; returning to launcher");
@@ -972,29 +1045,24 @@ int run(const Options& options) {
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     try {
-        diagnostic_log().write("remoe_client process started; build=idle-present-20261112; protocol=" +
+        diagnostic_log().write("remoe_client process started; protocol=" +
                                std::to_string(remoe::protocol::kVersion));
-        Options options = parse_options(__argc, __argv);
-        if (options.signaling_url.empty() && options.direct_host.empty()) {
-            remoe::show_client_launcher([](const remoe::ClientLaunchSelection& selected) {
-                Options session_options;
-                session_options.signaling_url = selected.invite_url;
-                session_options.direct_host = selected.direct_host;
-                session_options.direct_port = selected.direct_port;
-                session_options.direct_key = selected.direct_key;
-                session_options.fps = selected.fps;
-                session_options.bitrate_mbps = selected.bitrate_mbps;
-                session_options.scale_percent = selected.scale_percent;
-                session_options.fixed_quality = selected.fixed_quality;
-                session_options.quality = selected.quality;
-                session_options.audio_bitrate_kbps = selected.audio_bitrate_kbps;
-                run(session_options);
+        const auto options = remoe::parse_client_options(
+            {__argv + 1, static_cast<std::size_t>(__argc - 1)});
+        if (!options) {
+            print_help();
+            return 0;
+        }
+        if (options->signaling_url.empty() && options->direct_host.empty()) {
+            remoe::show_client_launcher(options->video_mode, [](const remoe::ClientOptions& selection) {
+                run(selection);
             });
             return 0;
         }
-        return run(options);
+        return run(*options);
     } catch (const std::exception& error) {
-        diagnostic_log().write(std::string("Fatal client error: ") + error.what());
+        // Bootstrap errors from the signaling library can contain URL details.
+        diagnostic_log().write("Client failed; see the error dialog for details");
         MessageBoxA(nullptr, error.what(), "remoe client error", MB_OK | MB_ICONERROR);
         return 1;
     }

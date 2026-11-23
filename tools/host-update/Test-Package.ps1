@@ -6,20 +6,33 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = (Resolve-Path -LiteralPath $PackageDirectory).Path
-$required = @('remoe_host.exe','SHA256.json','BUILD-INFO.txt')
-$releaseMarker = Join-Path $root 'AV1-HOST-ONLY.txt'
-if (-not $PayloadOnly -and (Test-Path -LiteralPath $releaseMarker -PathType Leaf)) {
-    if ((Get-Content -LiteralPath $releaseMarker -Raw -Encoding ASCII).Trim() -cne 'remoe-release: av1-host-only') { throw 'Invalid AV1 Host-only release marker' }
-    $required += 'AV1-HOST-ONLY.txt'
-    foreach ($license in @('oneVPL.txt','libdatachannel-MPL-2.0.txt','libjuice-MPL-2.0.txt','libSRTP.txt','usrsctp.md','plog.txt','Mbed-TLS.txt','Everest.md','P256-M.md','Opus.txt','NVIDIA-Video-Codec-SDK.pdf','NVIDIA-Video-Codec-SDK-NOTICES.txt','Corresponding-Source.txt')) {
+$required = @('SHA256.json','BUILD-INFO.txt')
+$av1Marker = Join-Path $root 'AV1-HOST-ONLY.txt'
+$clientMarker = Join-Path $root 'CLIENT-ONLY.txt'
+$av1Only = -not $PayloadOnly -and (Test-Path -LiteralPath $av1Marker -PathType Leaf)
+$clientOnly = -not $PayloadOnly -and (Test-Path -LiteralPath $clientMarker -PathType Leaf)
+if ($av1Only -and $clientOnly) { throw 'Ambiguous runtime package profile' }
+if ($clientOnly) {
+    if ((Get-Content -LiteralPath $clientMarker -Raw -Encoding ASCII).Trim() -cne 'remoe-release: client-only') { throw 'Invalid client-only release marker' }
+    $required += @('CLIENT-ONLY.txt','remoe_client.exe')
+} elseif ($av1Only) {
+    if ((Get-Content -LiteralPath $av1Marker -Raw -Encoding ASCII).Trim() -cne 'remoe-release: av1-host-only') { throw 'Invalid AV1 Host-only release marker' }
+    $required += @('AV1-HOST-ONLY.txt','remoe_host.exe')
+} else {
+    $required += @('remoe_host.exe','remoe_client.exe','remoe_host_x264.exe')
+}
+$licenses = @('oneVPL.txt','libdatachannel-MPL-2.0.txt','libjuice-MPL-2.0.txt','libSRTP.txt',
+    'usrsctp.md','plog.txt','Mbed-TLS.txt','Everest.md','P256-M.md','Opus.txt','Corresponding-Source.txt')
+if ($av1Only) { $licenses += @('NVIDIA-Video-Codec-SDK.pdf','NVIDIA-Video-Codec-SDK-NOTICES.txt') }
+if ($clientOnly -or $av1Only) {
+    foreach ($license in $licenses) {
         if (-not (Test-Path -LiteralPath (Join-Path $root ('licenses/' + $license)) -PathType Leaf)) { throw "Missing license file: $license" }
     }
-} else {
-    $required += @('remoe_client.exe','remoe_host_x264.exe')
 }
 if (-not $PayloadOnly) {
     $required += @('Update-Host.cmd','Update-Host.ps1','Rollback-Host.ps1','Get-HostStatus.ps1',
-        'New-DirectKey.ps1','Install-DirectHost.ps1','Test-Package.ps1','README.md','AUDIO-README.md')
+        'New-DirectKey.ps1','Install-DirectHost.ps1','Test-Package.ps1','README.md')
+    if (-not $clientOnly) { $required += 'AUDIO-README.md' }
 }
 foreach ($name in $required) {
     if (-not (Test-Path -LiteralPath (Join-Path $root $name) -PathType Leaf)) { throw "Missing package file: $name" }
@@ -42,9 +55,13 @@ if (-not $PayloadOnly) {
             throw ("Unexpected runtime file: " + $item.Name)
         }
     }
-    foreach ($file in Get-ChildItem -LiteralPath (Join-Path $root 'licenses') -File -Recurse -Force) {
-        if ($file.Extension.ToLowerInvariant() -notin @('.txt','.md','.pdf','.html','.rst')) {
+    $licenseDirectory = Join-Path $root 'licenses'
+    foreach ($file in Get-ChildItem -LiteralPath $licenseDirectory -Recurse -Force) {
+        if (-not $file.PSIsContainer -and $file.Extension.ToLowerInvariant() -notin @('.txt','.md','.pdf','.html','.rst')) {
             throw ("Unexpected license file type: " + $file.Name)
+        }
+        if ($clientOnly -and ($file.PSIsContainer -or $file.DirectoryName -ine $licenseDirectory -or $file.Name -notin $licenses)) {
+            throw ("Unexpected client-only license entry: " + $file.Name)
         }
     }
 }

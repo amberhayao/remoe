@@ -41,6 +41,7 @@ constexpr int kDirectConnect = 115;
 constexpr int kRememberDirect = 116;
 constexpr int kForgetDirect = 117;
 constexpr int kAudioBitrateEdit = 118;
+constexpr int kWeakNetworkCheck = 119;
 
 std::wstring widen(std::string_view value) {
     if (value.empty()) return {};
@@ -96,8 +97,9 @@ struct TaskResult {
 
 class LauncherWindow {
 public:
-    explicit LauncherWindow(std::function<void(const ClientLaunchSelection&)> start_session)
-        : start_session_(std::move(start_session)) {}
+    LauncherWindow(ClientVideoMode initial_mode,
+                   std::function<void(const ClientOptions&)> start_session)
+        : initial_mode_(initial_mode), start_session_(std::move(start_session)) {}
 
     void show() {
         dpi_ = GetDpiForSystem();
@@ -185,10 +187,15 @@ private:
         login_ = add_control(L"BUTTON", L"使用 passkey 登录", BS_PUSHBUTTON, 485, 17, 110, 27, kLoginButton);
         add_control(L"STATIC", L"我的电脑", 0, 20, 65, 100, 22);
         hosts_list_ = add_control(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY,
-                                  20, 90, 575, 245, kHostList);
+                                  20, 90, 575, 193, kHostList);
+        weak_network_ = add_control(L"BUTTON", L"弱网模式（AV1 RTP + 自适应 CBR）", BS_AUTOCHECKBOX | WS_TABSTOP,
+                                    20, 287, 390, 25, kWeakNetworkCheck);
+        SendMessageW(weak_network_, BM_SETCHECK,
+                     initial_mode_ == ClientVideoMode::WeakNetwork ? BST_CHECKED : BST_UNCHECKED, 0);
+        mode_hint_ = add_control(L"STATIC", L"", SS_LEFT, 20, 313, 575, 37);
         add_control(L"STATIC", L"FPS", 0, 20, 355, 35, 22);
         fps_ = add_control(L"EDIT", L"60", WS_BORDER | ES_NUMBER, 55, 352, 55, 25, kFpsEdit);
-        add_control(L"STATIC", L"网络 Mbps", 0, 130, 355, 75, 22);
+        bitrate_label_ = add_control(L"STATIC", L"网络 Mbps", 0, 130, 355, 75, 22);
         bitrate_ = add_control(L"EDIT", L"20", WS_BORDER | ES_NUMBER, 210, 352, 65, 25, kBitrateEdit);
         add_control(L"STATIC", L"缩放 %", 0, 295, 355, 55, 22);
         scale_ = add_control(L"EDIT", L"100", WS_BORDER | ES_NUMBER, 355, 352, 60, 25, kScaleEdit);
@@ -243,6 +250,18 @@ private:
         }
     }
 
+    [[nodiscard]] ClientVideoMode selected_video_mode() const noexcept {
+        return SendMessageW(weak_network_, BM_GETCHECK, 0, 0) == BST_CHECKED
+            ? ClientVideoMode::WeakNetwork : ClientVideoMode::LowLatency;
+    }
+
+    void read_session_video_options(ClientOptions& selection) {
+        const auto preferences = read_video_preferences(video_controls());
+        remember_video_settings(preferences);
+        selection.video_mode = selected_video_mode();
+        static_cast<VideoPreferences&>(selection) = session_video_preferences(preferences, selection.video_mode);
+    }
+
     void set_status(std::string_view value) { SetWindowTextW(status_, widen(value).c_str()); }
 
     void update_controls() {
@@ -265,7 +284,15 @@ private:
         EnableWindow(forget_direct_, idle);
         EnableWindow(bitrate_, idle);
         EnableWindow(audio_bitrate_, idle);
-        EnableWindow(quality_, idle && fixed_quality);
+        const bool weak_network = selected_video_mode() == ClientVideoMode::WeakNetwork;
+        EnableWindow(weak_network_, idle);
+        EnableWindow(fixed_quality_, idle && !weak_network);
+        EnableWindow(quality_, idle && !weak_network && fixed_quality);
+        SetWindowTextW(bitrate_label_, weak_network ? L"上限 Mbps" : L"网络 Mbps");
+        SetWindowTextW(mode_hint_, weak_network
+            ? L"本次使用 CBR，码率为上限；固定质量设置保留但不生效。\n"
+              L"旧 Host 或编码器可能不支持动态调码率；可取消勾选后重连。"
+            : L"未勾选时使用默认的低延迟 DataChannel。损失清晰度可接受时，可尝试弱网模式。");
     }
 
     template <typename Function>
@@ -336,17 +363,17 @@ private:
     }
 
     void begin_connect() {
+        if (task_kind_ != TaskKind::None || session_running_ || !identity_) return;
         const int selected = static_cast<int>(SendMessageW(hosts_list_, LB_GETCURSEL, 0, 0));
         if (selected < 0 || static_cast<std::size_t>(selected) >= hosts_.size()) return;
         try {
-            static_cast<VideoPreferences&>(pending_selection_) = read_video_preferences(video_controls());
-            remember_video_settings(pending_selection_);
+            ClientOptions selection;
+            read_session_video_options(selection);
+            pending_selection_ = std::move(selection);
         } catch (const std::exception& error) {
             set_status(error.what());
             return;
         }
-        pending_selection_.direct_host.clear();
-        pending_selection_.direct_key.clear();
         const ClientIdentity identity = *identity_;
         const std::string host_id = hosts_[static_cast<std::size_t>(selected)].id;
         set_status("正在创建安全连接…");
@@ -362,14 +389,13 @@ private:
     void begin_direct_connect() {
         if (task_kind_ != TaskKind::None || session_running_) return;
         try {
-            ClientLaunchSelection selection;
+            ClientOptions selection;
             selection.direct_host = narrow(control_text(direct_host_));
             selection.direct_port = static_cast<std::uint16_t>(control_u32(direct_port_, 1, 65535, "port"));
             selection.direct_key = narrow(control_text(direct_key_));
             if (!valid_direct_address(selection.direct_host)) throw std::runtime_error("请输入 IP 或域名；不要填写 https://、端口或方括号（端口单独填写）");
             if (!valid_direct_key(selection.direct_key)) throw std::runtime_error("密钥必须为双方相同的 64 位十六进制随机密钥");
-            static_cast<VideoPreferences&>(selection) = read_video_preferences(video_controls());
-            remember_video_settings(selection);
+            read_session_video_options(selection);
             if (SendMessageW(remember_direct_, BM_GETCHECK, 0, 0) == BST_CHECKED) {
                 save_direct_client_profile({selection.direct_host, selection.direct_port, selection.direct_key});
                 saved_direct_key_loaded_ = true;
@@ -421,8 +447,8 @@ private:
     }
 
     void start_remote_session(std::string invite) {
-        pending_selection_.invite_url = std::move(invite);
-        const ClientLaunchSelection selection = pending_selection_;
+        pending_selection_.signaling_url = std::move(invite);
+        const ClientOptions selection = pending_selection_;
         session_running_ = true;
         set_status("远程会话已在最大化窗口中启动；关闭播放窗口即可断开。");
         update_controls();
@@ -579,7 +605,8 @@ private:
                     if (SendMessageW(remember_direct_, BM_GETCHECK, 0, 0) != BST_CHECKED) forget_direct_key(false);
                     break;
                 case kLogoutButton: begin_logout(); break;
-                case kFixedQualityCheck: update_controls(); break;
+                case kFixedQualityCheck:
+                case kWeakNetworkCheck: update_controls(); break;
                 }
             }
             return 0;
@@ -612,6 +639,9 @@ private:
     HWND logout_ = nullptr;
     HWND fps_ = nullptr;
     HWND bitrate_ = nullptr;
+    HWND bitrate_label_ = nullptr;
+    HWND weak_network_ = nullptr;
+    HWND mode_hint_ = nullptr;
     HWND scale_ = nullptr;
     HWND fixed_quality_ = nullptr;
     HWND quality_ = nullptr;
@@ -626,7 +656,8 @@ private:
     TaskKind task_kind_ = TaskKind::None;
     std::future<TaskResult> task_;
     std::future<std::string> session_task_;
-    std::function<void(const ClientLaunchSelection&)> start_session_;
+    ClientVideoMode initial_mode_;
+    std::function<void(const ClientOptions&)> start_session_;
     bool session_running_ = false;
     std::optional<ClientIdentity> identity_;
     std::optional<DeviceAuthorization> authorization_;
@@ -634,13 +665,14 @@ private:
     std::string server_origin_;
     std::string access_token_;
     std::vector<AccountHost> hosts_;
-    ClientLaunchSelection pending_selection_;
+    ClientOptions pending_selection_;
 };
 
 }  // namespace
 
-void show_client_launcher(std::function<void(const ClientLaunchSelection&)> start_session) {
-    LauncherWindow(std::move(start_session)).show();
+void show_client_launcher(ClientVideoMode initial_mode,
+                          std::function<void(const ClientOptions&)> start_session) {
+    LauncherWindow(initial_mode, std::move(start_session)).show();
 }
 
 }  // namespace remoe

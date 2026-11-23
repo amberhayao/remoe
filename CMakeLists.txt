@@ -378,6 +378,8 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         src/client_identity.cpp
         src/client_identity.h
         src/client_main.cpp
+        src/client_options.cpp
+        src/client_options.h
         src/frame_age.h
         src/http_client.cpp
         src/http_client.h
@@ -422,6 +424,14 @@ elseif(REMOE_BUILD_CLIENT)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(remoe_client_video_mode_test tests/client_video_mode_test.cpp src/client_options.cpp)
+    target_compile_definitions(remoe_client_video_mode_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_compile_options(remoe_client_video_mode_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+    target_link_libraries(remoe_client_video_mode_test PRIVATE
+        remoe_audio remoe_webrtc_transport_with_receiver LibJuice::LibJuiceStatic)
+    add_test(NAME client_video_mode COMMAND remoe_client_video_mode_test)
+    set_tests_properties(client_video_mode PROPERTIES TIMEOUT 65)
+
     add_executable(remoe_windows_audio_smoke tests/windows_audio_smoke.cpp)
     target_link_libraries(remoe_windows_audio_smoke PRIVATE remoe_audio ole32 uuid)
     target_compile_definitions(remoe_windows_audio_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)

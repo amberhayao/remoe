@@ -6,6 +6,9 @@ param(
     [string]$KeyFile = (Join-Path $env:ProgramData 'remoe/direct.key')
 )
 $ErrorActionPreference = 'Stop'
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'CLIENT-ONLY.txt')) {
+    throw 'This is a client-only package. Use a Host package to install or update the Host.'
+}
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run in Administrator PowerShell.' }
 if (-not (Test-Path -LiteralPath $KeyFile)) { & (Join-Path $PSScriptRoot 'New-DirectKey.ps1') -Path $KeyFile }

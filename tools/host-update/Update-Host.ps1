@@ -10,6 +10,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'CLIENT-ONLY.txt')) {
+    throw 'This is a client-only package. Use a Host package to install or update the Host.'
+}
 function Read-ServiceCommand([string]$Command) {
     $match = [regex]::Match($Command, '^\s*(?:"(?<exe>[^"]+)"|(?<exe>\S+))\s+--service(?:\s+(?<args>.*))?\s*$')
     if (-not $match.Success) { throw 'Unrecognized service command. Use the manual install command in the README; no changes made.' }

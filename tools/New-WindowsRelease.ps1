@@ -2,19 +2,25 @@
 param(
     [Parameter(Mandatory=$true,ParameterSetName='Full')][string]$BasePackageDirectory,
     [Parameter(Mandatory=$true,ParameterSetName='Av1')][switch]$Av1HostOnly,
-    [Parameter(Mandatory=$true,ParameterSetName='Av1')][ValidatePattern('^[0-9a-f]{40}$')][string]$CorrespondingSourceRevision,
+    [Parameter(Mandatory=$true,ParameterSetName='LocalClient')][switch]$LocalClientOnly,
+    [Parameter(Mandatory=$true,ParameterSetName='Av1')]
+    [Parameter(Mandatory=$true,ParameterSetName='LocalClient')][ValidatePattern('^[0-9a-f]{40}$')][string]$CorrespondingSourceRevision,
     [Parameter(Mandatory=$true)][string]$Destination,
-    [Parameter(ParameterSetName='Full')][string]$ClientExecutable,
-    [Parameter(ParameterSetName='Full')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedClientSha256,
-    [string]$HostExecutable,
-    [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedHostSha256,
+    [Parameter(ParameterSetName='Full')]
+    [Parameter(Mandatory=$true,ParameterSetName='LocalClient')][string]$ClientExecutable,
+    [Parameter(ParameterSetName='Full')]
+    [Parameter(Mandatory=$true,ParameterSetName='LocalClient')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedClientSha256,
+    [Parameter(ParameterSetName='Full')]
+    [Parameter(ParameterSetName='Av1')][string]$HostExecutable,
+    [Parameter(ParameterSetName='Full')]
+    [Parameter(ParameterSetName='Av1')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedHostSha256,
     [Parameter(ParameterSetName='Full')][string]$HostX264Executable,
     [Parameter(ParameterSetName='Full')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedHostX264Sha256
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $workspace = Split-Path -Parent $PSScriptRoot
-$base = if (-not $Av1HostOnly) { (Resolve-Path -LiteralPath $BasePackageDirectory).Path } else { $null }
+$base = if ($PSCmdlet.ParameterSetName -eq 'Full') { (Resolve-Path -LiteralPath $BasePackageDirectory).Path } else { $null }
 $destinationPath = [IO.Path]::GetFullPath($Destination)
 $artifactsPrefix = [IO.Path]::GetFullPath((Join-Path $workspace 'artifacts')) + [IO.Path]::DirectorySeparatorChar
 if (-not $destinationPath.StartsWith($artifactsPrefix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Destination must be a new version directory under workspace artifacts.' }
@@ -27,7 +33,9 @@ $helpers = @('Update-Host.ps1','Rollback-Host.ps1','Get-HostStatus.ps1','New-Dir
 foreach ($name in (@('Update-Host.cmd') + $helpers)) {
     if (-not (Test-Path -LiteralPath (Join-Path $updaterRoot $name) -PathType Leaf)) { throw "Missing required release template: $name" }
 }
-if ($Av1HostOnly) {
+if ($LocalClientOnly) {
+    $inputs = [ordered]@{ 'remoe_client.exe' = @{ Path = $ClientExecutable; Hash = $ExpectedClientSha256 } }
+} elseif ($Av1HostOnly) {
     if (-not $HostExecutable -or -not $ExpectedHostSha256) { throw 'AV1-only releases require a verified new Host executable and SHA256.' }
     $inputs = [ordered]@{ 'remoe_host.exe' = @{ Path = $HostExecutable; Hash = $ExpectedHostSha256 } }
 } else {
@@ -56,8 +64,8 @@ foreach ($name in $inputs.Keys) {
         throw "Binary copy mismatch: $name"
     }
 }
-if ($Av1HostOnly) {
-    # AV1 uses the static WebRTC stack. Do not include x264, sample binaries, or dependency trees.
+if ($Av1HostOnly -or $LocalClientOnly) {
+    # Both use the static WebRTC stack. Copy only the licenses for this profile.
     $licenseFiles = [ordered]@{
         'oneVPL.txt' = 'libvpl/LICENSE'
         'libdatachannel-MPL-2.0.txt' = 'libdatachannel-0.24.5/LICENSE'
@@ -69,8 +77,10 @@ if ($Av1HostOnly) {
         'Everest.md' = 'mbedtls-3.6.7/3rdparty/everest/README.md'
         'P256-M.md' = 'mbedtls-3.6.7/3rdparty/p256-m/README.md'
         'Opus.txt' = 'opus-1.5.2/COPYING'
-        'NVIDIA-Video-Codec-SDK.pdf' = 'NVENC_Video_Codec_SDK_13.0.37/License.pdf'
-        'NVIDIA-Video-Codec-SDK-NOTICES.txt' = 'NVENC_Video_Codec_SDK_13.0.37/NOTICES.txt'
+    }
+    if ($Av1HostOnly) {
+        $licenseFiles['NVIDIA-Video-Codec-SDK.pdf'] = 'NVENC_Video_Codec_SDK_13.0.37/License.pdf'
+        $licenseFiles['NVIDIA-Video-Codec-SDK-NOTICES.txt'] = 'NVENC_Video_Codec_SDK_13.0.37/NOTICES.txt'
     }
     $licenses = Join-Path $destinationPath 'licenses'
     New-Item -ItemType Directory -Path $licenses | Out-Null
@@ -79,12 +89,16 @@ if ($Av1HostOnly) {
     }
     @(
         'Corresponding source for the MPL 2.0 components in this local build:'
-        ("In the remoe source checkout used to build this package, open Git revision $CorrespondingSourceRevision.")
+        ("In this remoe workspace, Git revision $CorrespondingSourceRevision contains the exact vendored sources of these components.")
         'libdatachannel: third_party/libdatachannel-0.24.5 (upstream v0.24.5 plus tracked project changes).'
         'libjuice: third_party/libdatachannel-0.24.5/deps/libjuice (the exact vendored tree at that revision).'
         'These sources are available separately in that checkout, under their respective MPL 2.0 licenses.'
     ) | Set-Content -LiteralPath (Join-Path $licenses 'Corresponding-Source.txt') -Encoding ASCII
-    Set-Content -LiteralPath (Join-Path $destinationPath 'AV1-HOST-ONLY.txt') -Value 'remoe-release: av1-host-only' -Encoding ASCII
+    if ($LocalClientOnly) {
+        Set-Content -LiteralPath (Join-Path $destinationPath 'CLIENT-ONLY.txt') -Value 'remoe-release: client-only' -Encoding ASCII
+    } else {
+        Set-Content -LiteralPath (Join-Path $destinationPath 'AV1-HOST-ONLY.txt') -Value 'remoe-release: av1-host-only' -Encoding ASCII
+    }
 } else {
     Copy-Item -LiteralPath (Join-Path $base 'licenses') -Destination (Join-Path $destinationPath 'licenses') -Recurse
 }
@@ -94,13 +108,18 @@ foreach ($name in $helpers) { Copy-Item -LiteralPath (Join-Path $updaterRoot $na
 $launcher = Get-Content -LiteralPath $template -Raw -Encoding ASCII
 $launcher = $launcher.Replace("`r`n","`n").Replace("`n","`r`n")
 [IO.File]::WriteAllText((Join-Path $destinationPath 'Update-Host.cmd'),$launcher,[Text.Encoding]::ASCII)
-$readme = if ($Av1HostOnly) { 'docs/windows-av1-update-package.md' } else { 'docs/windows-update-package.md' }
+$readme = if ($LocalClientOnly) { 'docs/windows-client-local-package.md' }
+          elseif ($Av1HostOnly) { 'docs/windows-av1-update-package.md' } else { 'docs/windows-update-package.md' }
 Copy-Item -LiteralPath (Join-Path $workspace $readme) -Destination (Join-Path $destinationPath 'README.md')
-Copy-Item -LiteralPath (Join-Path $workspace 'docs/opus-audio.md') -Destination (Join-Path $destinationPath 'AUDIO-README.md')
+if (-not $LocalClientOnly) {
+    Copy-Item -LiteralPath (Join-Path $workspace 'docs/opus-audio.md') -Destination (Join-Path $destinationPath 'AUDIO-README.md')
+}
 @(
     'remoe Windows runtime-only release',
     ('Packaged: ' + (Get-Date -Format o)),
-    $(if ($base) { 'Validated binary input: ' + (Split-Path -Leaf $base) } else { 'Profile: AV1 Host only; no client or X264 binary' }),
+    $(if ($LocalClientOnly) { 'Profile: Local client only; no Host binary or retained archive' }
+        elseif ($base) { 'Validated binary input: ' + (Split-Path -Leaf $base) }
+        else { 'Profile: AV1 Host only; no client or X264 binary' }),
     $(foreach ($name in $inputs.Keys) {
         $source = if ($inputs[$name].Rebuilt) { 'verified new build' } else { 'verified base payload' }
         "$name ($source) SHA256: $($inputs[$name].Hash)"
@@ -134,7 +153,7 @@ try {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $workspace ('tests/' + $test)) -PackageDirectory $extracted
         if ($LASTEXITCODE -ne 0) { throw "Extracted-package regression failed: $test" }
     }
-    [IO.File]::Move($pending, $archive)
+    if (-not $LocalClientOnly) { [IO.File]::Move($pending, $archive) }
 } finally {
     if ([IO.File]::Exists($pending)) { [IO.File]::Delete($pending) }
     if (Test-Path -LiteralPath $tempExpected) {
@@ -143,12 +162,17 @@ try {
         Remove-Item -LiteralPath $resolved -Recurse -Force
     }
 }
-$archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-($archiveHash + '  ' + [IO.Path]::GetFileName($archive)) | Set-Content -LiteralPath ($archive + '.sha256') -Encoding ascii
+$archiveHash = $null
+if ($LocalClientOnly) {
+    $archive = $null
+} else {
+    $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+    ($archiveHash + '  ' + [IO.Path]::GetFileName($archive)) | Set-Content -LiteralPath ($archive + '.sha256') -Encoding ascii
+}
 $clientHash = $null
 if (-not $Av1HostOnly) {
     $client = Join-Path $destinationPath 'remoe_client.exe'
-    $clientHash = (Get-FileHash -LiteralPath $client -Algorithm SHA256).Hash
+    $clientHash = $inputs['remoe_client.exe'].Hash
     & (Join-Path $PSScriptRoot 'Update-LatestClientShortcut.ps1') -ClientExecutable $client -ExpectedSha256 $clientHash
 }
-[pscustomobject]@{Archive=$archive;SHA256=$archiveHash;Files=$manifest.Count;ClientSHA256=$clientHash}
+[pscustomobject]@{PackageDirectory=$destinationPath;Archive=$archive;SHA256=$archiveHash;Files=$manifest.Count;ClientSHA256=$clientHash}

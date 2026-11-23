@@ -24,7 +24,7 @@ public:
 
 class VideoWindow {
 public:
-    VideoWindow(std::uint32_t width, std::uint32_t height);
+    VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_network = false);
     ~VideoWindow();
 
     VideoWindow(const VideoWindow&) = delete;
@@ -39,6 +39,8 @@ public:
     [[nodiscard]] const char* loop_exit_reason() const noexcept { return loop_exit_reason_; }
     void update_transfer_statistics(double video_mbps, double network_mb_per_second) noexcept;
     void update_frame_age(double age_ms) noexcept;
+    void update_weak_network_status(bool rtp_received, std::uint32_t host_target_bps,
+                                    bool target_changed) noexcept;
     void set_input_callback(std::function<bool(const protocol::InputEvent&)> callback);
 
     // Called by the decoder thread. Returns false when the one-frame DXGI
@@ -65,6 +67,10 @@ private:
     HWND window_ = nullptr;
     std::atomic_bool running_{true};
     const char* loop_exit_reason_ = "not started";
+    const bool weak_network_ = false;
+    std::atomic_bool rtp_received_{false};
+    std::atomic_uint32_t host_target_bps_{0};
+    std::atomic_bool host_target_changed_{false};
     std::atomic<double> frame_age_ms_{0.0};
     std::atomic<double> video_mbps_{0.0};
     std::atomic<double> network_mb_per_second_{0.0};

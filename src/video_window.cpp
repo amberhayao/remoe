@@ -64,7 +64,8 @@ RECT fitted_video_rectangle(std::uint32_t input_width, std::uint32_t input_heigh
 
 } // namespace
 
-VideoWindow::VideoWindow(std::uint32_t width, std::uint32_t height) {
+VideoWindow::VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_network)
+    : weak_network_(weak_network) {
     video_width_ = width;
     video_height_ = height;
     HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -103,6 +104,7 @@ VideoWindow::VideoWindow(std::uint32_t width, std::uint32_t height) {
         window_ = nullptr;
         throw;
     }
+    if (weak_network_) refresh_title();
     ShowWindow(window_, SW_SHOWMAXIMIZED);
     UpdateWindow(window_);
     SetTimer(window_, kTitleTimer, 1000, nullptr);
@@ -396,14 +398,34 @@ void VideoWindow::update_transfer_statistics(double video_mbps,
 
 void VideoWindow::refresh_title() noexcept {
     if (!running_ || !window_) return;
-    wchar_t title[160]{};
-    swprintf_s(title, L"remoe client | AV1 %.2f Mbps | Network %.2f MB/s | Age +%.1f ms",
-               video_mbps_.load(), network_mb_per_second_.load(), frame_age_ms_.load());
+    wchar_t mode[144]{};
+    if (weak_network_) {
+        const auto target_bps = host_target_bps_.load();
+        if (!rtp_received_) {
+            swprintf_s(mode, L" | Weak network: waiting for AV1 RTP (try Low latency if unavailable)");
+        } else if (!target_bps) {
+            swprintf_s(mode, L" | AV1 RTP: no Host rate report (adaptation unconfirmed)");
+        } else {
+            swprintf_s(mode, L" | AV1 RTP: last Host target %.2f Mbps%ls", target_bps / 1'000'000.0,
+                       host_target_changed_ ? L"" : L" (adaptation unconfirmed)");
+        }
+    }
+    wchar_t title[256]{};
+    swprintf_s(title, L"remoe client%ls | %lsAV1 %.2f Mbps | Network %.2f MB/s | Age +%.1f ms",
+               mode, weak_network_ ? L"Received " : L"", video_mbps_.load(),
+               network_mb_per_second_.load(), frame_age_ms_.load());
     SetWindowTextW(window_, title);
 }
 
 void VideoWindow::update_frame_age(double age_ms) noexcept {
     frame_age_ms_ = (std::max)(age_ms, 0.0);
+}
+
+void VideoWindow::update_weak_network_status(bool rtp_received, std::uint32_t host_target_bps,
+                                            bool target_changed) noexcept {
+    host_target_bps_ = host_target_bps;
+    host_target_changed_ = target_changed;
+    rtp_received_ = rtp_received;
 }
 
 LRESULT CALLBACK VideoWindow::window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {

@@ -1,8 +1,8 @@
-param([Parameter(Mandatory=$true)][string]$PackageDirectory)
+param([Parameter(Mandatory=$true)][string]$PackageDirectory, [string]$VerifierPath)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $package = (Resolve-Path -LiteralPath $PackageDirectory).Path
-$verifier = Join-Path $package 'Test-Package.ps1'
+$verifier = if ($VerifierPath) { (Resolve-Path -LiteralPath $VerifierPath).Path } else { Join-Path $package 'Test-Package.ps1' }
 function Assert($Condition,[string]$Message) { if (-not $Condition) { throw $Message } }
 function Write-Inventory([string]$Root) {
     $manifestPath = Join-Path $Root 'SHA256.json'
@@ -30,6 +30,13 @@ try {
         @{Name='third-party-nested';Error='Forbidden third_party'},
         @{Name='third-party-file';Error='Forbidden third_party'}
     )
+    if (Test-Path -LiteralPath (Join-Path $package 'CLIENT-ONLY.txt') -PathType Leaf) {
+        $cases += @(
+            @{Name='client-only-host';Error='Unexpected runtime file: remoe_host.exe'},
+            @{Name='client-only-extra-license';Error='Unexpected client-only license entry'},
+            @{Name='ambiguous-profile';Error='Ambiguous runtime package profile'}
+        )
+    }
     foreach ($case in $cases) {
         $root = Join-Path $fixtureExpected $case.Name
         New-Item -ItemType Directory -Path $root | Out-Null
@@ -56,6 +63,9 @@ try {
             'third-party-file' { Set-Content -LiteralPath (Join-Path $root 'licenses/third_party') -Value 'forbidden component' }
             'src-directory' { New-Item -ItemType Directory -Path (Join-Path $root 'src') | Out-Null }
             'license-source' { Set-Content -LiteralPath (Join-Path $root 'licenses/hidden.cpp') -Value '// test fixture, not a license' }
+            'client-only-host' { Set-Content -LiteralPath (Join-Path $root 'remoe_host.exe') -Value 'not executable: test fixture' }
+            'client-only-extra-license' { Set-Content -LiteralPath (Join-Path $root 'licenses/extra.txt') -Value 'unexpected text' }
+            'ambiguous-profile' { Set-Content -LiteralPath (Join-Path $root 'AV1-HOST-ONLY.txt') -Value 'remoe-release: av1-host-only' }
         }
         # Recompute all hashes so failures prove policy enforcement, not merely
         # that a changed file invalidates a checksum.
@@ -68,6 +78,19 @@ try {
         Assert $rejected ('Runtime guard accepted invalid package: ' + $case.Name)
         Write-Output ('Runtime guard rejected: ' + $case.Name)
     }
+    $wrapperFixture = Join-Path $fixtureExpected 'wrapper test with spaces'
+    New-Item -ItemType Directory -Path $wrapperFixture | Out-Null
+    Copy-Item -LiteralPath (Join-Path $package 'Update-Host.cmd') -Destination $wrapperFixture
+    @'
+param([string]$HostKind, [switch]$PlanOnly)
+if ($HostKind -eq 'AV1' -and $PlanOnly) { exit 37 }
+exit 38
+'@ | Set-Content -LiteralPath (Join-Path $wrapperFixture 'Update-Host.ps1') -Encoding ASCII
+    Push-Location -LiteralPath $wrapperFixture
+    try {
+        & cmd.exe /d /c 'Update-Host.cmd -HostKind AV1 -PlanOnly < NUL' | Out-Null
+        Assert ($LASTEXITCODE -eq 37) 'Update-Host.cmd lost arguments or the adjacent updater exit code'
+    } finally { Pop-Location }
 } finally {
     $resolved = (Resolve-Path -LiteralPath $fixtureExpected).Path
     if ($resolved -ine $fixtureExpected -or (Split-Path -Leaf $resolved) -ne $fixtureName) { throw 'Unsafe runtime-test cleanup path' }

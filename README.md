@@ -126,6 +126,7 @@ Web、Android 和 Windows 原生客户端共享同一连接协议。账号以 pa
 `build-local/Release/remoe_client.exe`。如果 oneVPL 源码不在默认位置，可同时传入
 `-DVPL_ROOT="D:/path/to/libvpl"`。依赖缺失时 host 仍可构建，但只使用 NVENC。NVENC DLL
 在发生回退时才动态加载，因此没有安装 NVIDIA 驱动不会影响 Intel 路径启动。
+Windows 原生客户端可在连接前选择[弱网模式](docs/windows-client-weak-network.md)，默认仍使用低延迟 DataChannel。
 
 libdatachannel 使用随项目编译的 Mbed TLS 静态加密后端，因此不要求开发机额外安装 OpenSSL SDK。
 WSS 连接会将 Windows 当前用户和本机的 `ROOT` 证书库导出给 Mbed TLS，用于验证服务器证书链及

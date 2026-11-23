@@ -3,6 +3,24 @@ $ErrorActionPreference='Stop'
 $package=(Resolve-Path -LiteralPath $PackageDirectory).Path
 $script=Join-Path $package 'Update-Host.ps1'
 function Assert($Condition, [string]$Message) { if(-not $Condition) { throw $Message } }
+if (Test-Path -LiteralPath (Join-Path $package 'CLIENT-ONLY.txt') -PathType Leaf) {
+    function Get-CimInstance { throw 'Unexpected service query' }
+    function Start-Process { throw 'Unexpected mutation' }
+    $rejected = $false
+    try { & $script -HostKind AV1 -PlanOnly } catch {
+        if ($_.Exception.Message -notlike 'This is a client-only package.*') { throw }
+        $rejected = $true
+    }
+    Assert $rejected 'Client-only build must refuse Host updates'
+    $rejected = $false
+    try { & (Join-Path $package 'Install-DirectHost.ps1') } catch {
+        if ($_.Exception.Message -notlike 'This is a client-only package.*') { throw }
+        $rejected = $true
+    }
+    Assert $rejected 'Client-only build must refuse direct Host installation'
+    Write-Output 'Client-only package rejects Host update and install before touching services or keys.'
+    return
+}
 # Run only PlanOnly under mocked service discovery. Any mutation is a failure.
 & {
     function Get-CimInstance { param($ClassName,$Filter) return $null }
