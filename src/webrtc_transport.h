@@ -99,6 +99,8 @@ public:
     struct Statistics {
         std::uint64_t bytes_sent = 0;
         std::uint64_t bytes_received = 0;
+        std::uint64_t parity_sent = 0;
+        std::uint64_t parity_received = 0;
         std::optional<std::chrono::milliseconds> round_trip_time;
         std::optional<IceCandidate> local_candidate;
         std::optional<IceCandidate> remote_candidate;
@@ -106,6 +108,8 @@ public:
 
     struct VideoFeedback {
         bool receiver_report = false;
+        std::uint32_t delivered_bps = 0;
+        bool delay_overuse = false;
         // RTCP fraction lost converted from the RFC 3550 8-bit fixed point
         // field into the range [0, 1].
         double loss_fraction = 0.0;
@@ -186,6 +190,7 @@ public:
     [[nodiscard]] bool send_audio_frame(std::span<const std::uint8_t> packet,
                                          std::uint64_t timestamp_us) noexcept;
     [[nodiscard]] bool is_audio_open() const noexcept;
+    [[nodiscard]] bool has_video_repair() const noexcept;
     // Selected maxaveragebitrate from SDP (0 if no accepted Opus track).
     [[nodiscard]] std::uint32_t audio_bitrate_bps() const noexcept;
     // Sends one complete encoded access unit through the configured RTP

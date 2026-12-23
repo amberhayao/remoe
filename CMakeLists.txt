@@ -115,6 +115,8 @@ set(REMOE_WEBRTC_TRANSPORT_SOURCES
     src/webrtc_tcp_bootstrap.h
     src/webrtc_transport.cpp
     src/webrtc_transport.h
+    src/weak_video.cpp
+    src/weak_video.h
     src/webrtc_websocket_signaling.cpp
     src/webrtc_websocket_signaling.h)
 
@@ -523,6 +525,14 @@ if(BUILD_TESTING)
     target_compile_options(remoe_adaptive_stream_controller_test PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
     add_test(NAME adaptive_stream_controller COMMAND remoe_adaptive_stream_controller_test)
+
+    add_executable(remoe_av1_rtp_recovery_test tests/av1_rtp_recovery_test.cpp)
+    target_link_libraries(remoe_av1_rtp_recovery_test PRIVATE remoe_webrtc_transport_with_receiver)
+    add_test(NAME av1_rtp_recovery COMMAND remoe_av1_rtp_recovery_test)
+
+    add_executable(remoe_weak_video_test tests/weak_video_test.cpp)
+    target_link_libraries(remoe_weak_video_test PRIVATE remoe_webrtc_transport_with_receiver)
+    add_test(NAME weak_video COMMAND remoe_weak_video_test)
 
     if(REMOE_BUILD_X264_HOST)
         add_executable(remoe_x264_encoder_smoke

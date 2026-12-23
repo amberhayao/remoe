@@ -6,6 +6,7 @@
 #include "video_encoder.h"
 #endif
 #include "adaptive_stream_controller.h"
+#include "adaptive_resolution.h"
 #include "clipboard.h"
 #include "file_clipboard.h"
 #include "user_file_clipboard.h"
@@ -1050,6 +1051,8 @@ int run(const Options& options) {
             if (auto controller = current_adaptive_controller()) {
                 remoe::AdaptiveStreamController::NetworkFeedback observation;
                 observation.receiver_report = feedback.receiver_report;
+                observation.delivered_bps = feedback.delivered_bps;
+                observation.delay_overuse = feedback.delay_overuse;
                 observation.loss_fraction = feedback.loss_fraction;
                 observation.nack_packets = feedback.nack_packets;
                 controller->observe_network(observation);
@@ -1374,7 +1377,7 @@ int run(const Options& options) {
         if (!low_latency_video &&
             settings.rate_control == remoe::protocol::VideoRateControl::Cbr) {
             auto controller = std::make_shared<remoe::AdaptiveStreamController>(
-                settings.bitrate_bps);
+                settings.bitrate_bps, settings.fps);
             const auto initial = controller->initial_decision();
             working_bitrate_bps = initial.media_bitrate_bps;
             pacing_bitrate_bps = initial.pacing_bitrate_bps;
@@ -1401,8 +1404,12 @@ int run(const Options& options) {
                       << settings.bitrate_bps / 1'000'000.0 << " Mbps\n";
         }
 
-        const std::uint32_t encoded_width = scaled_dimension(capture.width(), settings.scale_percent);
-        const std::uint32_t encoded_height = scaled_dimension(capture.height(), settings.scale_percent);
+        auto encoded_width = scaled_dimension(capture.width(), settings.scale_percent);
+        auto encoded_height = scaled_dimension(capture.height(), settings.scale_percent);
+#if !defined(REMOE_X264_HOST)
+        remoe::ResolutionLadder resolution({encoded_width, encoded_height}, settings.bitrate_bps);
+        auto resolution_budget = settings.bitrate_bps;
+#endif
 
 #if defined(REMOE_X264_HOST)
         auto encoder = remoe::create_x264_h264_encoder(
@@ -1598,7 +1605,8 @@ int run(const Options& options) {
         const std::size_t low_latency_buffer_limit = (std::clamp)(
             static_cast<std::size_t>(settings.bitrate_bps / 8u / 40u),
             std::size_t{64 * 1024}, std::size_t{512 * 1024});
-        const auto frame_interval =
+        bool can_reconfigure = true;
+        auto frame_interval =
             std::chrono::microseconds(1'000'000 / settings.fps);
         auto next_frame = Clock::now();
         auto next_adaptive_update = Clock::now() + std::chrono::milliseconds(250);
@@ -1666,44 +1674,82 @@ int run(const Options& options) {
                         controller->observe_network(rtt);
                     }
                     if (auto decision = controller->take_decision()) {
-                        bool reconfigured = false;
-                        try { reconfigured = encoder->reconfigure_bitrate(decision->media_bitrate_bps); }
-                        catch (const std::exception& error) {
-                            {
-                                std::lock_guard lock(adaptive_controller_mutex);
-                                adaptive_controller.reset();
+#if !defined(REMOE_X264_HOST)
+                        resolution_budget = decision->media_bitrate_bps;
+#endif
+                        const auto old_bitrate = working_bitrate_bps;
+                        if (can_reconfigure && decision->media_bitrate_bps != working_bitrate_bps) {
+                            try {
+                                can_reconfigure = encoder->reconfigure_bitrate(decision->media_bitrate_bps);
+                            } catch (const std::exception& error) {
+                                // Reset may have invalidated the encoder. Rebuild using the last
+                                // accepted rate, then keep adapting capture without further resets.
+                                can_reconfigure = false;
+                                media_failed("bitrate reconfiguration", error);
                             }
-                            media_failed("bitrate reconfiguration", error);
-                            continue;
+                            if (can_reconfigure) {
+                                working_bitrate_bps = decision->media_bitrate_bps;
+                            } else {
+                                std::cerr << "Encoder cannot update CBR; using capture FPS fallback\n";
+                            }
                         }
-                        if (!reconfigured) {
-                            std::cerr << "Adaptive bitrate disabled: encoder rejected runtime "
-                                         "reconfiguration\n";
-                            std::lock_guard lock(adaptive_controller_mutex);
-                            adaptive_controller.reset();
-                        } else if (!control_channel->update_video_pacing(
-                                       decision->pacing_bitrate_bps,
-                                       decision->pacing_interval)) {
+                        const auto capture_fps = can_reconfigure ? decision->capture_fps :
+                            controller->fallback_fps(*decision, working_bitrate_bps);
+                        frame_interval = std::chrono::microseconds(1'000'000 / capture_fps);
+                        // Keep enough burst capacity for frames from a fixed-rate driver.
+                        // StreamStatus always describes the actual encoder, never an estimate.
+                        if (can_reconfigure) pacing_bitrate_bps = decision->pacing_bitrate_bps;
+                        if (!control_channel->update_video_pacing(pacing_bitrate_bps,
+                                can_reconfigure ? decision->pacing_interval : std::chrono::milliseconds(2))) {
                             std::cerr << "Adaptive bitrate failed to update RTP pacing\n";
                             session_running = false;
                             break;
-                        } else {
-                            working_bitrate_bps = decision->media_bitrate_bps;
-                            pacing_bitrate_bps = decision->pacing_bitrate_bps;
-                            if (decision->force_key_frame) key_frame_requested = true;
-                            std::cout << "Adaptive media rate: "
-                                      << working_bitrate_bps / 1'000'000.0 << " Mbps; pacer "
-                                      << decision->pacing_bitrate_bps / 1'000'000.0 << " Mbps / "
-                                      << decision->pacing_interval.count() << " ms ("
-                                      << decision->reason << ")\n";
-                            if (stream_status_enabled &&
-                                !send_stream_status(*control_channel, working_bitrate_bps,
-                                                    pacing_bitrate_bps)) {
-                                session_running = false;
-                                break;
+                        }
+                        if (decision->force_key_frame) key_frame_requested = true;
+                        std::cout << "Adaptive media rate: "
+                                  << working_bitrate_bps / 1'000'000.0 << " Mbps; capture cap "
+                                  << capture_fps << " fps; pacer " << pacing_bitrate_bps / 1'000'000.0
+                                  << " Mbps (" << decision->reason << ")\n";
+                        if (stream_status_enabled && old_bitrate != working_bitrate_bps &&
+                            !send_stream_status(*control_channel, working_bitrate_bps,
+                                                pacing_bitrate_bps)) {
+                            session_running = false;
+                            break;
+                        }
+                        if (media_rebuild_pending) continue;
+                    }
+#if !defined(REMOE_X264_HOST)
+                    // Only a peer that acknowledged the repair extension can
+                    // reset its AV1 decoder at an in-session sequence change.
+                    if (control_channel->has_video_repair()) {
+                        if (const auto size = resolution.poll(resolution_budget, now)) {
+                            try {
+                                std::lock_guard lock(input_mutex);
+                                auto candidate = remoe::create_preferred_av1_encoder(
+                                    capture.device(), size->width, size->height, settings.fps,
+                                    working_bitrate_bps, settings.rate_control, settings.quality);
+                                capture.use_device(candidate->device());
+                                encoder.swap(candidate);
+                                encoded_width = size->width;
+                                encoded_height = size->height;
+                                resolution.applied();
+                                key_frame_requested = true;
+                                std::cout << "Adaptive AV1 resolution: " << encoded_width
+                                          << 'x' << encoded_height << '\n';
+                            } catch (const std::exception& error) {
+                                resolution.disable();
+                                std::cerr << "Adaptive resize disabled: " << error.what() << '\n';
+                                try {
+                                    std::lock_guard lock(input_mutex);
+                                    capture.use_device(encoder->device());
+                                } catch (const std::exception& restore_error) {
+                                    media_failed("restore capture device", restore_error);
+                                    continue;
+                                }
                             }
                         }
                     }
+#endif
                 }
             }
             if (now > next_frame) next_frame = now;

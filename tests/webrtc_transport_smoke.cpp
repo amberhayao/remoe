@@ -29,6 +29,7 @@ struct SignalingEvent {
 };
 
 struct SharedState {
+    bool legacy_sdp = false;
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<SignalingEvent> signaling_events;
@@ -160,6 +161,11 @@ bool pump_until(SharedState& state, remoe::WebRtcTransport& offerer,
         if (!has_event) continue;
         auto& destination = event.from_offerer ? answerer : offerer;
         if (event.kind == EventKind::Description) {
+            if (state.legacy_sdp) {
+                const auto pos = event.value.find("a=x-remoe-repair:1");
+                if (pos != std::string::npos)
+                    event.value.erase(pos, event.value.find('\n', pos) + 1 - pos);
+            }
             destination.set_remote_description(event.value, event.metadata);
         } else {
             destination.add_remote_candidate(event.value, event.metadata);
@@ -311,6 +317,7 @@ int main() {
         av1_answerer_config.video_direction =
             remoe::WebRtcTransport::VideoDirection::SendOnly;
         av1_answerer_config.video_codec = remoe::WebRtcTransport::VideoCodec::AV1;
+        av1_state.legacy_sdp = true;
         remoe::WebRtcTransport av1_answerer(
             av1_answerer_config, callbacks_for(av1_state, false));
         remoe::WebRtcTransport::Configuration av1_offerer_config;
@@ -330,6 +337,7 @@ int main() {
             std::cerr << "Timed out opening the AV1 video track\n";
             return 1;
         }
+        if (av1_answerer.has_video_repair() || av1_offerer.has_video_repair()) return 1;
         if (!av1_answerer.configure_video_pacing(10'000'000)) {
             std::cerr << "AV1 sender rejected RTP pacing setup\n";
             return 1;

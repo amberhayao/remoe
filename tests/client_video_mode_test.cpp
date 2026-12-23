@@ -170,6 +170,8 @@ void test_transport(const remoe::ClientOptions& options, auto accept_host) {
         int rtp_frames = 0, data_frames = 0;
         bool key = false, got_config = false, keyboard = false, control_key_request = false;
         std::atomic_bool pli{false}, remote_closed{false};
+        std::atomic_bool receiver_report{false};
+        std::atomic_bool delivery_report{false};
         remoe::VideoChunkAssembler assembler;
     };
     const auto seen = std::make_shared<Seen>();
@@ -188,6 +190,10 @@ void test_transport(const remoe::ClientOptions& options, auto accept_host) {
         }
     };
     host_callbacks.on_video_keyframe_requested = [seen] { seen->pli = true; };
+    host_callbacks.on_video_feedback = [seen](WebRtcTransport::VideoFeedback feedback) {
+        if (feedback.receiver_report) seen->receiver_report = true;
+        if (feedback.delivered_bps) seen->delivery_report = true;
+    };
     host_callbacks.on_closed = [seen] { seen->remote_closed = true; };
     auto host_future = std::async(std::launch::async, accept_host, std::move(host_callbacks));
 
@@ -218,6 +224,13 @@ void test_transport(const remoe::ClientOptions& options, auto accept_host) {
         (weak || (client->is_video_data_open() && host->is_video_data_open())); }, "Expected media tracks did not open");
     require(client->is_open() && host->is_open(), "Control channel not open");
     require(!weak || (!client->is_video_data_open() && !host->is_video_data_open()), "RTP opened a video DataChannel");
+    if (weak) {
+        wait_for([&] { return host->has_video_repair() && client->has_video_repair(); },
+                 "Repair channel not negotiated");
+        require(host->configure_video_pacing(40'000'000), "Pacer setup failed");
+    } else {
+        require(!client->has_video_repair() && !host->has_video_repair(), "Repair leaked into low latency");
+    }
 
     const auto request = remoe::make_client_config(options);
     require(client->send_binary(bytes(request)), "Could not send ClientConfig");
@@ -261,12 +274,28 @@ void test_transport(const remoe::ClientOptions& options, auto accept_host) {
     wait_for([&] { std::lock_guard lock(seen->mutex); return seen->control_key_request && (!weak || seen->pli); },
              "Recovery request did not reach Host");
     ++frame.back();
+    if (weak) {
+        // 16 KiB OBU spanning an entire protection group. PLI arms recovery
+        // protection even on a lossless loopback connection.
+        frame = {0x12, 0x00, 0x0a, 0x01, 0xaa, 0x32, 0x80, 0x80, 0x01};
+        frame.resize(frame.size() + 16384, 0x45);
+    }
     require(send_frame(1), "Could not send recovery frame in the same session");
     wait_for([&] { std::lock_guard lock(seen->mutex); return seen->frame == frame && seen->key; },
              "Client did not receive recovery frame");
+    if (weak) wait_for([&] { return seen->receiver_report.load(); }, "RTCP report did not reach Host");
     {
         std::lock_guard lock(seen->mutex);
         require(seen->rtp_frames == (weak ? 2 : 0) && seen->data_frames == (weak ? 0 : 2), "Wrong actual receive path");
+    }
+    if (weak) {
+        for (unsigned i = 2; i < 45 && !seen->delivery_report; ++i) {
+            std::this_thread::sleep_for(16ms);
+            require(send_frame(i), "Paced frame failed");
+        }
+        require(seen->delivery_report, "Delay feedback did not reach Host");
+        wait_for([&] { return host->statistics().parity_sent && client->statistics().parity_received; },
+                 "Protected RTP session did not carry parity");
     }
     client->close();
     if (!options.direct_host.empty()) wait_for([&] { return seen->remote_closed.load(); }, "Host did not observe direct close");

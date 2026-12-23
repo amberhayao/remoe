@@ -44,8 +44,10 @@ Web、Android 和 Windows 原生客户端共享同一连接协议。账号以 pa
 
 ## 核心能力
 
-- **低延迟视频链路**：Web 端使用无序零重传 DataChannel + WebCodecs 即到即解码；Android 和
-  Windows 原生端使用标准 WebRTC VideoTrack。两条路径都支持 AV1 与 H.264 编码。
+- **视频传输**：Web 使用无序零重传 DataChannel + WebCodecs，Android 使用 WebRTC VideoTrack，
+  两者支持 AV1 与 H.264。Windows 原生端仅解码 AV1，默认使用低延迟 DataChannel，
+  可选[弱网模式](docs/windows-client-weak-network.md)使用 RTP、自适应码率和动态采集帧率。
+  新版 Windows AV1 两端还可协商 XOR 前向纠错、延迟趋势反馈和动态分辨率。
 - **硬件加速与功耗控制**：Windows AV1 路径使用 D3D11、oneVPL 或 NVENC；原生 Windows Client
   使用 oneVPL 和 D3D11 视频内存解码、缩放及呈现，避免逐帧回读 CPU。
 - **Opus 系统声音**：WASAPI 默认输出设备回环采集，48 kHz 双声道、20 ms 帧、客户端协商 6–510 kbps（默认 96）约束 VBR，使用独立的加密 WebRTC 音轨。详见 [音频说明](docs/opus-audio.md)。
@@ -133,8 +135,8 @@ WSS 连接会将 Windows 当前用户和本机的 `ROOT` 证书库导出给 Mbed
 域名；证书无效时连接会直接失败，不会退化为跳过验证。
 `src/webrtc_transport.*` 提供 WebRTC 传输封装。默认 Host 目标只编译发送路径；实验性 native client
 和端到端测试使用单独的接收兼容目标。可靠有序的 control DataChannel
-承载参数协商和键鼠输入；标准 VideoTrack 为原生端承载视频，可选的无序 DataChannel 为 WebCodecs
-端承载低延迟编码帧。SDP/ICE 经 WSS 中继，
+承载参数协商和键鼠输入；标准 VideoTrack 为 Android 和 Windows 弱网模式承载视频，无序 DataChannel
+为 Web 和 Windows 默认模式承载低延迟编码帧。SDP/ICE 经 WSS 中继，
 STUN 地址由信令 URL 自动派生，TURN 有意禁用。
 
 原有的 Visual Studio 生成器方式仍然支持。在 “Developer PowerShell for VS 2022” 中执行：
@@ -265,7 +267,7 @@ LocalSystem 使用 `%SystemRoot%\System32\config\systemprofile` 下独立的 DPA
 对 `remoe_host_x264.exe`，`--output` 是 GDI `EnumDisplayMonitors` 的顺序；`--check-encoder` 测试
 GDI 抓屏和 x264 H.264 软件编码。它接受同一套连接参数，但码率上限为 50 Mbps。GDI 路径会把鼠标
 指针合成到画面中。浏览器使用 WebCodecs 低延迟通道解码 H.264 或 AV1；Windows 原生 oneVPL
-Client 通过标准 VideoTrack 接收，并仍只解 AV1。
+Client 只解 AV1，无法连接 x264 Host。
 
 兼容原有启动脚本，`--fps` 和 `--bitrate` 分别作为以上两个上限的别名继续接受。实际编码参数由
 每次连接的 client 请求决定；host 不带这些参数启动时不额外设置上限，显式设置后超出上限的请求会被拒绝。
@@ -295,9 +297,15 @@ WebRTC 会为 ICE 使用本机随机 UDP 端口；Windows Defender Firewall 首�
 也不会接触 passkey 私钥。登录完成后可直接从“我的电脑”列表选择在线 Host，并设置 FPS、码率和缩放。
 点击连接会保留启动器，在它前方新建一个最大化播放窗口；关闭播放窗口只断开当前会话，随后可以
 回到启动器重新选择 Host。播放窗口使用单帧 DXGI waitable swap chain；显示队列忙时继续完整解码
-依赖帧，但跳过已被后续画面取代的合成与 Present，避免垂直同步反向阻塞解码队列。视频传输与
+依赖帧，但跳过已被后续画面取代的合成与 Present，避免垂直同步反向阻塞解码队列。默认视频传输与
 浏览器低延迟路径一致，使用无序、零重传的 `remoe-video` DataChannel；分片缺失或帧号跳变后会
-立即丢弃受影响的帧并通过控制通道请求新关键帧，不进入旧 RTP 接收器的重排等待。
+立即丢弃受影响的帧并通过控制通道请求新关键帧。
+
+若出现频繁停顿或画面恢复慢，可在连接前勾选 **弱网模式**，或在命令行加
+`--video-mode weak-network`。账号连接和 IP 直连都支持。该模式使用 AV1 RTP 和 CBR，
+`--bitrate` 设置编码目标上限，不能同时指定 `--quality`。两端都更新后可自动协商纠错与动态分辨率，
+无需升级信令服务。网络不稳时画面可能变模糊，恢复清晰度也需要时间。
+详见[弱网模式的实测结果与已知限制](docs/windows-client-weak-network.md)。
 
 原生 Client 获得的长期 refresh token 使用当前 Windows 用户的 DPAPI 加密，保存在
 `%LOCALAPPDATA%\remoe\client-identity.bin`。短期 access token 只保存在内存；点击“退出登录”会撤销
@@ -373,16 +381,16 @@ npm run build
 PeerConnection 建立后不再依赖信令服务器传输业务数据。可靠有序的 `remoe-control` DataChannel
 依次承载 `ClientConfig`、`StreamHeader`、`StreamReady`、`InputEvent`、`CursorState` 和
 `ClipboardHeader + text`。
-原生端视频由标准 RTP/SRTP VideoTrack 承载；Web 端声明 flags bit 2 后改用 `remoe-video` DataChannel
-分片和 WebCodecs。标准 track 由 libdatachannel 负责 RTP、Sender Report、NACK 和 PLI。
+Android 和 Windows 弱网模式使用 RTP/SRTP VideoTrack。Web 和 Windows 默认模式声明 flags bit 2，
+使用 `remoe-video` DataChannel 分片。Web 用 WebCodecs 解码，Windows 用 oneVPL 解码。
 
 标准 VideoTrack 在 RTP 发送链末端使用有界漏桶 pacer。CBR 从 client 请求值开始，并把它作为上限；发送节奏
 默认是工作码率的 2 倍、每 2 ms 一批，首批 RTP 立即发送，批量大小随码率和间隔计算。host 根据 RTCP
-Receiver Report、NACK、连接 RTT、发送队列延迟和本机调度迟滞做 AIMD 调节：连续 3 次干净报告
-才小幅升码率，丢包或排队则立即降码率，并在必要时请求新关键帧。调度不稳时发送间隔可放宽为
-3/5 ms；高码率始终保持 2 ms，避免较长间隔形成大 UDP 突发。队列中最老数据实际等待达到 50 ms
+Receiver Report、NACK、连接 RTT、发送队列延迟和本机调度迟滞调节码率。持续拥塞时还会降低采集帧率，
+网络稳定后先恢复帧率再升码率。调度不稳时发送间隔可放宽为
+3/5 ms；高码率始终保持 2 ms，避免较长间隔形成大 UDP 突发。队列中最老数据实际等待达到 100 ms
 时跳过尚未编码的新帧，极端溢出时整批丢弃，因此不会无限积压旧画面。
-NVENC、oneVPL 和 x264 均支持运行时更新 CBR。固定质量模式不改变编码质量，仍使用 2 倍、2 ms
+NVENC、oneVPL 和 x264 均有运行时更新 CBR 的路径。驱动拒绝热调时回退到限制采集帧率。固定质量模式不改变编码质量，仍使用 2 倍、2 ms
 的平滑 pacer，但不参与 CBR 自适应；单个大帧即使超过名义队列容量也会完整接纳，发送完成前跳过
 后续采集，避免丢帧触发 PLI/IDR 循环。
 
@@ -397,7 +405,7 @@ NVENC、oneVPL 和 x264 均支持运行时更新 CBR。固定质量模式不改�
 | 12 | u32 | fps_den | 帧率分母，当前必须为 1 |
 | 16 | u32 | bitrate_bps | 网络媒体上限；CBR 时由 host 在该上限内动态选择工作码率 |
 | 20 | u32 | scale_percent | client 请求的编码分辨率百分比，10–100 |
-| 24 | u32 | flags | bit 0 = 文本剪贴板；bit 1 = Host 工作码率状态；bit 2 = WebCodecs 低延迟视频通道；bit 3 = Host 系统光标状态；bit 4 = UTF-8 实时文本输入 |
+| 24 | u32 | flags | bit 0 = 文本剪贴板；bit 1 = Host 工作码率状态；bit 2 = 低延迟视频 DataChannel；bit 3 = Host 系统光标状态；bit 4 = UTF-8 实时文本输入；bit 5 = 文件剪贴板 |
 | 28 | u32 | rate_control | 0=CBR；1=固定质量 |
 | 32 | u32 | quality | 固定质量为 1–51（小=高质量）；CBR 为 0 |
 
@@ -409,8 +417,8 @@ NVENC、oneVPL 和 x264 均支持运行时更新 CBR。固定质量模式不改�
 | 4 | u16 | version | `11` |
 | 6 | u16 | header_size | `44` |
 | 8 | u32 | codec | `AV01` 或 `H264` |
-| 12 | u32 | width | 编码宽度 |
-| 16 | u32 | height | 编码高度 |
+| 12 | u32 | width | 初始编码宽度 |
+| 16 | u32 | height | 初始编码高度 |
 | 20 | u32 | fps_num | 帧率分子 |
 | 24 | u32 | fps_den | 帧率分母，当前为 1 |
 | 28 | u32 | bitrate_bps | 回显 client 请求的网络媒体上限 |
@@ -430,8 +438,9 @@ client 完成解码队列和窗口初始化后发送此消息；host 收到后�
 
 ### StreamStatus（20 bytes，可选）
 
-Web client 通过 `ClientConfig.flags` bit 1 声明支持后，Host 在 `StreamHeader` 后发送初始状态，
-并在自适应码率变化时更新。这样性能面板可区分请求上限、Host 当前编码目标和浏览器实际接收码率。
+Web 和 Windows 弱网客户端通过 `ClientConfig.flags` bit 1 声明支持。Host 在 `StreamHeader` 后
+发送初始状态，并在实际编码目标改变时更新。驱动拒绝热调时，目标值可能保持不变，
+此时应结合 Host 日志中的 `capture cap` 判断采集帧率限制。客户端接收吞吐需单独测量。
 
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
@@ -477,11 +486,16 @@ SPS/PPS；AV1 Host 提交不带 IVF 容器的 temporal unit。视频包格式遵
 Remoe 私有的 `VideoChunkHeader`。接收端通过 RTCP PLI 请求关键帧，丢包恢复由 RTCP/NACK 和解码队列
 共同处理。
 
-Web client 额外创建无序、零重传的 `remoe-video` DataChannel，并以 flags bit 2 请求低延迟模式。
-Host 此时不把画面送入浏览器自带的 VideoTrack 播放缓冲，而是将编码帧通过下列分片直接交给
-WebCodecs；标准 VideoTrack 仍保留给 Android 和 Windows 原生 client。
+Windows 弱网客户端和 AV1 Host 通过 SDP 属性 `x-remoe-repair:1` 协商可选扩展。
+双方确认后，客户端建立无序、零重传的 `remoe-repair-v1` DataChannel。
+Host 按需发送 XOR 校验包，客户端反向发送交付速率和延迟过载信号。
+分辨率切换由新关键帧中的 AV1 序列头指示。未协商时保留标准 RTP 恢复路径和初始分辨率。
+这些扩展沿用协议 v11。
 
-### VideoChunkHeader（36 bytes + encoded payload，WebCodecs 模式）
+Web 和 Windows 默认模式额外创建无序、零重传的 `remoe-video` DataChannel，并以 flags bit 2
+请求低延迟模式。Host 将编码帧通过下列分片交给客户端重组和解码。
+
+### VideoChunkHeader（36 bytes + encoded payload，低延迟模式）
 
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
@@ -591,7 +605,9 @@ client 连接后的第一张图像强制为 IDR/key frame，并携带所需 code
 - `src/gdi_capture.*`：GDI BitBlt 显示器抓取与鼠标指针合成
 - `src/clipboard.*`：Windows UTF-16 剪贴板与 wire UTF-8 文本之间的转换和消息校验
 - `src/main.cpp`：采集/编码循环、键鼠注入与重连逻辑
-- `src/adaptive_stream_controller.*`：RTCP/RTT/发送队列驱动的 CBR AIMD 决策
+- `src/adaptive_stream_controller.*`：根据 RTCP、RTT 和发送队列调节 CBR 目标与采集帧率
+- `src/adaptive_resolution.h`：分辨率升降档与客户端 AV1 序列头跟踪
+- `src/weak_video.*`：视频包 XOR 纠错、延迟趋势估计和交付速率反馈
 - `src/video_encoder.*`：AV1 编码器抽象与 Intel oneVPL → NVIDIA NVENC 选择策略
 - `src/vpl_encoder.cpp`：Intel oneVPL D3D11/NV12 AV1 硬件编码
 - `src/nvenc_encoder.cpp`、`src/nvenc_api_loader.cpp`：NVENC AV1 回退与驱动 DLL 延迟加载
@@ -601,7 +617,7 @@ client 连接后的第一张图像强制为 IDR/key frame，并携带所需 code
 - `src/webrtc_tcp_bootstrap.*`：信令帧编解码与协商状态机（同时供 WSS adapter 和测试复用）
 - `src/webrtc_websocket_signaling.*`：libdatachannel WebSocket/WSS 信令适配层
 - `src/protocol.h`：host/client 共用的 wire protocol 定义
-- `src/client_main.cpp`：client RTP 视频帧接收、协议校验与播放线程
+- `src/client_main.cpp`：Windows 客户端 DataChannel 和 RTP 视频帧接收、协议校验与播放线程
 - `src/vpl_decoder.*`：Intel oneVPL AV1 D3D11 硬件解码
 - `src/video_window.*`：D3D11 Video Processor、flip-model 窗口呈现与客户端输入采集
 

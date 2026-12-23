@@ -227,10 +227,9 @@ libwebrtc 的原生 C++ API 存在变动，部分编码器工厂接口明确处�
 - 暂时保留当前 TCP 视频，以便分别定位控制和视频问题。
 
 > 实施状态（协议 v11）：工程最终采用 libdatachannel，并已完成 WSS 信令、STUN-only、键鼠 control
-> DataChannel，以及标准 H.264/AV1 VideoTrack。Android/Windows 使用 RTP、RTCP NACK、Sender Report
-> 和 PLI；Web 端因 Chromium VideoTrack 的播放缓冲改用无序零重传 DataChannel + WebCodecs。
-> 运行时已移除 TCP 视频及 host IP/端口参数。标准 track 已加入基于 RR/NACK、RTT 和本地发送队列的
-> 有界 pacer 与 AIMD 码率控制；完整 GCC/TWCC 拥塞控制仍属于后续工作。
+> DataChannel，以及标准 H.264/AV1 VideoTrack。Android 和 Windows 弱网模式使用 RTP、
+> RTCP NACK、Sender Report 和 PLI。Web 和 Windows 默认模式使用无序零重传视频 DataChannel。
+> Windows [IP 直连](direct-ip.md)通过 TCP/TLS 协商连接，视频仍走 WebRTC UDP。
 
 ### 阶段 2：WebRTC 视频
 
@@ -238,7 +237,7 @@ libwebrtc 的原生 C++ API 存在变动，部分编码器工厂接口明确处�
 
 - 已完成 NVENC/oneVPL 编解码适配和 D3D11 surface 管理；
 - 已接入标准 H.264/AV1 RTP packetizer、PLI、NACK 和关键帧恢复；
-- 已接入基于网络反馈的自适应 CBR；后续可升级为 GCC/TWCC 并联动帧率和分辨率。
+- RTP + CBR 路径已根据 RTCP、RTT 和发送队列调节码率及采集帧率。新版 Windows AV1 两端还可协商 XOR 纠错、延迟趋势反馈和动态分辨率。完整 GCC/TWCC 尚未集成。详见[弱网实测与优化计划](windows-client-weak-network.md)。
 
 ### 阶段 3：公网产品化
 
@@ -247,7 +246,7 @@ libwebrtc 的原生 C++ API 存在变动，部分编码器工厂接口明确处�
 - 设备配对和认证；
 - TURN 短期凭据；
 - 自动重连和网络切换；
-- 码率、帧率和分辨率自适应；
+- 改善乱序下的拥塞判断、带宽探测和清晰度恢复；
 - 指标、日志和故障诊断；
 - NAT、防火墙、丢包和高 RTT 测试。
 

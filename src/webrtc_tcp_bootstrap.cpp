@@ -209,15 +209,23 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_tcp(
         invoke_callback(state->application_callbacks.on_video_binary, std::move(value));
     };
 #if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
-    transport_callbacks.on_video_frame = [state](std::vector<std::uint8_t> value,
-                                                  std::uint64_t timestamp_us,
-                                                  bool key_frame) {
-        invoke_callback(state->application_callbacks.on_video_frame,
-                        std::move(value), timestamp_us, key_frame);
-    };
+    if (state->application_callbacks.on_video_frame) {
+        transport_callbacks.on_video_frame = [state](std::vector<std::uint8_t> value,
+                                                     std::uint64_t timestamp_us,
+                                                     bool key_frame) {
+            invoke_callback(state->application_callbacks.on_video_frame,
+                            std::move(value), timestamp_us, key_frame);
+        };
+    }
 #endif
     transport_callbacks.on_video_keyframe_requested = [state] {
         invoke_callback(state->application_callbacks.on_video_keyframe_requested);
+    };
+    transport_callbacks.on_video_feedback = [state](WebRtcTransport::VideoFeedback feedback) {
+        invoke_callback(state->application_callbacks.on_video_feedback, feedback);
+    };
+    transport_callbacks.on_video_pacing_overflow = [state] {
+        invoke_callback(state->application_callbacks.on_video_pacing_overflow);
     };
 #if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
     transport_callbacks.on_diagnostic = [state](std::string value) {

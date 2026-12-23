@@ -281,8 +281,9 @@ Pointer Lock 由一次明确的用户操作触发，因此它
 不能在异步连接完成时自动启用。Keyboard Lock 需要 Chromium 的安全上下文和脚本全屏环境。
 
 若页面报告无法协商视频 codec，先在 `chrome://gpu` 或 `edge://gpu` 检查硬件视频解码情况，并确认
-浏览器支持 WebCodecs `VideoDecoder`。Web 端直接解码低延迟 DataChannel 中的编码帧；标准 VideoTrack
-继续用于 Android 和 Windows 原生 client。
+浏览器支持 WebCodecs `VideoDecoder`。Web 和 Windows 默认模式使用低延迟视频 DataChannel。
+Android 和 Windows [弱网模式](windows-client-weak-network.md) 使用标准 VideoTrack。
+Windows AV1 两端自行协商纠错与动态分辨率，信令服务只需透传 SDP。
 
 “使用临时邀请 URL”折叠入口和原生 client 只用于兼容诊断。需要时给 Host 增加
 `--legacy-invite`，再使用它打印的完整 URL；账号管理模式默认不打印邀请。

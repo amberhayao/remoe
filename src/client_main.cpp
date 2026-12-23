@@ -1,4 +1,5 @@
 #include "client_options.h"
+#include "adaptive_resolution.h"
 #include "clipboard.h"
 #include "file_clipboard.h"
 #include "frame_age.h"
@@ -420,7 +421,8 @@ private:
 
 void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
                    PipelineState& pipeline, FrameAgeTracker& frame_age,
-                   std::atomic_bool& first_frame_presented, ClientPresentTrace& trace) {
+                   std::atomic_bool& first_frame_presented, ClientPresentTrace& trace,
+                   bool weak_network) {
     try {
         auto last_present = std::chrono::steady_clock::now();
         auto last_present_log = last_present;
@@ -461,13 +463,18 @@ void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
         std::cout << "Decoder: " << decoder->implementation_name() << '\n';
 
         EncodedFrame frame;
+        remoe::Av1SequenceTracker sequence;
         while (queue.pop(frame, *window.running_flag())) {
+            if (weak_network && frame.key_frame && sequence.changed(frame.payload)) {
+                frame.reset_decoder = true;
+                diagnostic_log().write("AV1 sequence changed; rebuilding decoder before key frame");
+            }
             if (frame.reset_decoder) {
                 diagnostic_log().write("Resetting oneVPL decoder at recovered key frame #" +
                                        std::to_string(frame.frame_number));
                 decoder.reset();
                 decoder = create_decoder();
-                std::cerr << "Decoder reset after dropping stale frames\n";
+                std::cerr << "Decoder reset at key frame\n";
             }
             const bool detailed = frame.key_frame || frame.payload.size() >= 256 * 1024 ||
                                   frame.frame_number < 3 || frame.frame_number % 120 == 0;
@@ -957,7 +964,7 @@ int run(const remoe::ClientOptions& options) {
     present_trace.mark("ready");
     std::thread decoder(decode_frames, std::ref(window), std::ref(queue),
                         std::ref(pipeline), std::ref(state->frame_age),
-                        std::ref(state->first_frame_presented), std::ref(present_trace));
+                        std::ref(state->first_frame_presented), std::ref(present_trace), weak_network);
     std::atomic_bool clock_running{true};
     std::thread clock_monitor([&] {
         int ticks = 0;

@@ -5,7 +5,9 @@
 
 int main() {
     try {
-        remoe::AdaptiveStreamController controller(20'000'000);
+        using Controller = remoe::AdaptiveStreamController;
+        using namespace std::chrono_literals;
+        Controller controller(20'000'000, 60);
         const auto initial = controller.initial_decision();
         if (initial.media_bitrate_bps != 20'000'000 ||
             initial.pacing_bitrate_bps != 40'000'000 ||
@@ -30,7 +32,7 @@ int main() {
             throw std::runtime_error("high bitrate incorrectly selected a 5 ms burst interval");
         }
 
-        remoe::AdaptiveStreamController overflow_controller(20'000'000);
+        Controller overflow_controller(20'000'000, 60);
         local.dropped_batches = 1;
         overflow_controller.observe_local(local);
         auto overflow = overflow_controller.take_decision();
@@ -43,7 +45,7 @@ int main() {
             throw std::runtime_error("repeated feedback bypassed the bitrate cooldown");
         }
 
-        remoe::AdaptiveStreamController low_rate_controller(6'000'000);
+        Controller low_rate_controller(6'000'000, 60);
         remoe::AdaptiveStreamController::LocalFeedback late_scheduler;
         late_scheduler.scheduler_lateness_ms = 4.5;
         low_rate_controller.observe_local(late_scheduler);
@@ -52,6 +54,101 @@ int main() {
             throw std::runtime_error("low bitrate did not relax an overloaded scheduler");
         }
 
+        const Controller::Clock::time_point start{};
+        Controller delay(20'000'000, 60);
+        Controller::NetworkFeedback delivery;
+        delivery.delivered_bps = 16'000'000;
+        delay.observe_network(delivery, start);
+        if (delay.take_decision()) throw std::runtime_error("idle screen capped bandwidth");
+        delivery.delay_overuse = true;
+        delay.observe_network(delivery, start + 1s);
+        const auto early = delay.take_decision();
+        if (!early || early->media_bitrate_bps != 13'600'000)
+            throw std::runtime_error("delay estimate ignored before loss");
+        Controller jitter(20'000'000, 60);
+        Controller::NetworkFeedback sample;
+        sample.round_trip_time = 20ms;
+        jitter.observe_network(sample, start);
+        sample.round_trip_time = 90ms;
+        jitter.observe_network(sample, start + 250ms);
+        if (jitter.take_decision()) throw std::runtime_error("one RTT spike reduced rate");
+        jitter.observe_network(sample, start + 500ms);
+        if (!jitter.take_decision()) throw std::runtime_error("sustained RTT ignored");
+
+        Controller burst(20'000'000, 60);
+        sample = {};
+        sample.nack_packets = 4;
+        burst.observe_network(sample, start);
+        burst.observe_network(sample, start + 300ms);
+        if (burst.take_decision()) throw std::runtime_error("old NACKs accumulated");
+        burst.observe_network(sample, start + 320ms);
+        if (!burst.take_decision()) throw std::runtime_error("split NACK burst ignored");
+
+        Controller mild(20'000'000, 60);
+        sample = {};
+        sample.receiver_report = true;
+        sample.loss_fraction = 0.025;
+        for (int i = 0; i < 3; ++i) {
+            mild.observe_network(sample, start + i * 1s);
+            const auto d = mild.take_decision();
+            if (!d || d->capture_fps != 60) throw std::runtime_error("mild loss halved capture FPS");
+        }
+
+        Controller path(20'000'000, 60);
+        sample = {};
+        sample.receiver_report = true;
+        sample.loss_fraction = 0.30;
+        for (int i = 0; i < 4; ++i) {
+            path.observe_network(sample, start + i * 1s);
+            const auto d = path.take_decision();
+            if (!d || d->capture_fps != (i == 0 ? 60u : i < 3 ? 30u : 15u) ||
+                d->media_bitrate_bps < 2'000'000 || d->force_key_frame ||
+                (i == 2 && d->media_bitrate_bps > 4'000'000))
+                throw std::runtime_error("sustained loss backoff failed");
+            if (i == 0 && path.fallback_fps(*d, 20'000'000) != 33)
+                throw std::runtime_error("driver fallback did not throttle capture");
+        }
+        sample.loss_fraction = 0;
+        auto last = path.initial_decision();
+        for (int i = 4; i <= 40; ++i) {
+            path.observe_network(sample, start + i * 1s);
+            if (const auto d = path.take_decision()) {
+                if (i < 6 || d->capture_fps > 60 || d->capture_fps > last.capture_fps * 1.25 ||
+                    d->media_bitrate_bps > 20'000'000 ||
+                    (d->media_bitrate_bps > last.media_bitrate_bps && d->capture_fps > last.capture_fps))
+                    throw std::runtime_error("unsafe recovery step");
+                last = *d;
+            }
+        }
+        if (last.capture_fps != 60 || last.media_bitrate_bps != 20'000'000)
+            throw std::runtime_error("stable path never recovered");
+
+        // Idealized one-second link model. Feed back the fraction exceeding a
+        // 4 Mbps bottleneck, then remove the limit and check convergence.
+        Controller link(20'000'000, 60);
+        auto target = link.initial_decision();
+        for (int t = 0; t < 60; ++t) {
+            const auto capacity = t < 30 ? 4'000'000.0 : 20'000'000.0;
+            sample.loss_fraction = target.media_bitrate_bps > capacity ?
+                1.0 - capacity / target.media_bitrate_bps : 0;
+            link.observe_network(sample, start + t * 1s);
+            if (const auto d = link.take_decision()) target = *d;
+            if (t >= 2 && t < 30 && target.media_bitrate_bps > 5'000'000)
+                throw std::runtime_error("failed to follow simulated bottleneck");
+        }
+        if (target.media_bitrate_bps != 20'000'000 || target.capture_fps != 60)
+            throw std::runtime_error("simulated link did not recover");
+
+        Controller slow(1'000'000, 8);
+        slow.observe_network(severe, start);
+        slow.observe_network(severe, start + 1s);
+        if (slow.take_decision()) throw std::runtime_error("low user cap exceeded");
+        Controller merged(6'000'000, 60);
+        merged.observe_local(local, start);
+        merged.observe_local({}, start + 50ms);
+        const auto recovery = merged.take_decision();
+        if (!recovery || !recovery->force_key_frame || recovery->pacing_interval != 2ms)
+            throw std::runtime_error("pacer change lost pending key frame");
         std::cout << "Adaptive stream controller test passed\n";
         return 0;
     } catch (const std::exception& error) {
