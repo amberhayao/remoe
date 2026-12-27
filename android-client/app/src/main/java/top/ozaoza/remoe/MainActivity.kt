@@ -2,6 +2,7 @@ package top.ozaoza.remoe
 
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -27,8 +28,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.edit
 import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -45,6 +46,9 @@ import top.ozaoza.remoe.binding.BindInviteParser
 import top.ozaoza.remoe.binding.BindingState
 import top.ozaoza.remoe.binding.QrScannerActivity
 import top.ozaoza.remoe.input.RemoteCursorView
+import top.ozaoza.remoe.input.RemoteKeyPanels
+import top.ozaoza.remoe.input.RemoteStatsView
+import top.ozaoza.remoe.input.RemoteToolbar
 import top.ozaoza.remoe.input.RemoteTouchController
 import top.ozaoza.remoe.input.RemoteKeyboardController
 import top.ozaoza.remoe.input.RemoteKeyboardView
@@ -55,9 +59,11 @@ import top.ozaoza.remoe.rtc.RtcSession
 import top.ozaoza.remoe.rtc.TextureViewVideoRenderer
 import top.ozaoza.remoe.signaling.InviteParser
 import top.ozaoza.remoe.protocol.VideoRateControl
+import top.ozaoza.remoe.settings.RemoteControlSettings
+import top.ozaoza.remoe.settings.RemoteOrientation
 import top.ozaoza.remoe.settings.VideoConnectionSettings
 import top.ozaoza.remoe.settings.VideoSettingsStore
-import java.util.Locale
+import top.ozaoza.remoe.settings.showControlSettings
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -93,11 +99,13 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     private lateinit var hostListView: LinearLayout
     private lateinit var controlPanel: ScrollView
     private lateinit var remoteStopButton: Button
-    private lateinit var remoteToolbar: LinearLayout
+    private lateinit var remoteToolbar: RemoteToolbar
     private lateinit var remoteMenuButton: Button
-    private lateinit var remoteActionsPanel: LinearLayout
+    private lateinit var touchModeButton: Button
     private lateinit var performanceButton: Button
-    private lateinit var performanceStatsView: TextView
+    private lateinit var performanceStatsView: RemoteStatsView
+    private lateinit var keyPanels: RemoteKeyPanels
+    private lateinit var controls: RemoteControlSettings
     private lateinit var developerPanel: LinearLayout
     private lateinit var bindingClient: AndroidBindingClient
     private lateinit var deviceIdentityStore: DeviceIdentityStore
@@ -110,8 +118,12 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     private var remoteTrack: VideoTrack? = null
     private var selectedRateControl = VideoRateControl.CBR
     private var showPerformanceStats = false
-    private var remoteMenuExpanded = false
-    private var directInput = false
+    private val closeOverlay = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            setRemoteMenuExpanded(false)
+            closeKeyPanel()
+        }
+    }
     private var remoteModeActive = false
     private var connectionPreparing = false
     private val firstSinkFrame = AtomicBoolean(false)
@@ -139,6 +151,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         deviceIdentityStore = DeviceIdentityStore(this)
         nativeSessionStore = NativeSessionStore(this)
         videoSettingsStore = VideoSettingsStore(this)
+        controls = RemoteControlSettings.load(this)
+        onBackPressedDispatcher.addCallback(this, closeOverlay)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
 
         remoteTouchLayer = RemoteKeyboardView(this).apply {
@@ -155,6 +169,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         }
         keyboardBar = createKeyboardBar()
         remoteCursor = RemoteCursorView(this).apply { visibility = View.GONE }
+        updateCursorSize()
+        keyPanels = RemoteKeyPanels(this, keyboardController, ::closeKeyPanel).apply {
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> reserveKeyboardSpace() }
+        }
 
         controlPanel = createControlPanel()
         remoteStopButton = secondaryButton("断开").apply {
@@ -173,46 +191,26 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             }
         }
         remoteMenuButton = circularIconButton("⋮", "展开远程操作").apply { isFocusable = false }
-        remoteActionsPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
+        touchModeButton = action(touchModeAction()) {
+            updateControls(controls.copy(direct = !controls.direct))
         }
-        val inputSettings = getSharedPreferences("remote_input", MODE_PRIVATE)
-        directInput = inputSettings.getBoolean("direct_touch", false)
-        addRemoteAction(keyboardButton)
-        addRemoteAction(secondaryButton(touchModeAction()).apply {
-            isFocusable = false
-            setOnClickListener {
-                directInput = !directInput
-                touchController?.setDirectInput(directInput)
-                inputSettings.edit { putBoolean("direct_touch", directInput) }
-                text = touchModeAction()
-                setRemoteMenuExpanded(false)
-            }
-        })
-        addRemoteAction(performanceButton)
-        addRemoteAction(remoteStopButton)
-        remoteToolbar = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
-            visibility = View.GONE
-            addView(remoteMenuButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-                gravity = Gravity.END
-            })
-            addView(ScrollView(context).apply {
-                addView(remoteActionsPanel)
-            }, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(6) })
-        }
-        remoteMenuButton.setOnClickListener { setRemoteMenuExpanded(!remoteMenuExpanded) }
-        performanceStatsView = textView(13f, Color.WHITE).apply {
-            typeface = Typeface.MONOSPACE
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            setBackgroundColor(Color.argb(210, 8, 11, 16))
-            visibility = View.GONE
-        }
+        remoteToolbar = RemoteToolbar(this, remoteMenuButton, listOf(
+            keyboardButton,
+            action("屏幕键盘") { openKeyPanel(shortcuts = false) },
+            action("快捷键") { openKeyPanel(shortcuts = true) },
+            touchModeButton,
+            action("旋转画面") {
+                val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                val direction = if (landscape) RemoteOrientation.PORTRAIT else RemoteOrientation.LANDSCAPE
+                updateControls(controls.copy(orientation = direction))
+            },
+            action("适应窗口") { touchController?.fitViewport() },
+            action("手势与画面") { editControls() },
+            performanceButton,
+            action("工具栏设置") { remoteToolbar.showSettings() },
+            remoteStopButton,
+        ), ::setRemoteMenuExpanded).apply { visibility = View.GONE }
+        performanceStatsView = RemoteStatsView(this).apply { visibility = View.GONE }
         renderPerformanceStats(RtcPerformanceStats())
 
         // Keep video, input and the cursor in one coordinate space above the IME toolbar.
@@ -232,6 +230,11 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             addView(controlPanel, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
+            addView(keyPanels, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM,
             ))
             addView(remoteToolbar, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -260,17 +263,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             remoteRoot.setPadding(0, 0, 0, if (imeVisible) {
                 insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             } else 0)
-            val bottomMargin = if (imeVisible) dp(48) else 0
-            val params = remoteViewport.layoutParams as FrameLayout.LayoutParams
-            if (params.bottomMargin != bottomMargin) {
-                params.bottomMargin = bottomMargin
-                remoteViewport.layoutParams = params
-                val menuParams = remoteToolbar.layoutParams as FrameLayout.LayoutParams
-                menuParams.bottomMargin = bottomMargin + dp(12)
-                remoteToolbar.layoutParams = menuParams
-            }
+            reserveKeyboardSpace()
             insets
         }
+        remoteRoot.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> performanceStatsView.place() }
         setContentView(remoteRoot)
         showStatus("登录后选择一台在线电脑")
         restoreNativeSession()
@@ -392,6 +388,29 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             addView(deviceLoginButton, matchWrap(top = 8))
             addView(bindingStatusView, matchWrap(top = 12))
             addView(textView(20f, Color.WHITE).apply {
+                text = "我的电脑"
+                typeface = Typeface.DEFAULT_BOLD
+            }, matchWrap(top = 30))
+            addView(accountActions, matchWrap(top = 8))
+            addView(hostListView, matchWrap(top = 12))
+            addView(statusView, matchWrap(top = 20))
+            addView(textView(20f, Color.WHITE).apply {
+                text = "远程操作"
+                typeface = Typeface.DEFAULT_BOLD
+            }, matchWrap(top = 30))
+            addView(textView(14f, Color.rgb(166, 183, 197)).apply {
+                text = "连接后点 ⋮ 打开操作栏。轻点定位，长按右击，双指捏合缩放。可切换触控板、选择画面方向和调节滚轮速度。"
+            }, matchWrap(top = 8))
+            addView(secondaryButton("手势与画面").apply {
+                setOnClickListener { editControls() }
+            }, matchWrap(top = 8))
+            addView(secondaryButton("工具栏设置").apply {
+                setOnClickListener { remoteToolbar.showSettings() }
+            }, matchWrap(top = 8))
+            addView(secondaryButton("性能面板设置").apply {
+                setOnClickListener { performanceStatsView.showSettings() }
+            }, matchWrap(top = 8))
+            addView(textView(20f, Color.WHITE).apply {
                 text = "视频参数"
                 typeface = Typeface.DEFAULT_BOLD
             }, matchWrap(top = 30))
@@ -399,13 +418,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
                 text = "与 Web 端一致；固定质量模式下数值越小画质越高"
             }, matchWrap(top = 4))
             addView(videoSettings, matchWrap(top = 10))
-            addView(textView(20f, Color.WHITE).apply {
-                text = "我的电脑"
-                typeface = Typeface.DEFAULT_BOLD
-            }, matchWrap(top = 30))
-            addView(accountActions, matchWrap(top = 8))
-            addView(hostListView, matchWrap(top = 12))
-            addView(statusView, matchWrap(top = 20))
             addView(secondaryButton("开发工具").apply {
                 setOnClickListener {
                     developerPanel.visibility =
@@ -822,7 +834,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             contentView = readyRenderer,
             send = { input -> session?.sendInput(input) == true },
             onPointerMoved = ::positionRemoteCursor,
-        ).apply { setDirectInput(directInput) }
+        ).apply { applyControls() }
         remoteViewport.addView(readyRenderer, 0, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -975,7 +987,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         remoteCursor.visibility = View.INVISIBLE
         touchController?.resetViewport()
         setRemoteMenuExpanded(false)
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        requestedOrientation = controls.orientation.requested
         controlPanel.visibility = View.GONE
         remoteTouchLayer.isFocusableInTouchMode = true
         remoteTouchLayer.requestFocus()
@@ -1018,9 +1030,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
 
     private fun showRemoteKeyboard() {
         if (!remoteModeActive || session == null) return
+        closeKeyPanel()
         remoteTouchLayer.requestFocus()
         remoteTouchLayer.post {
-            if (remoteModeActive && remoteTouchLayer.hasWindowFocus()) {
+            if (remoteModeActive && !keyPanels.active && remoteTouchLayer.hasWindowFocus()) {
                 getSystemService(InputMethodManager::class.java)
                     .apply {
                         restartInput(remoteTouchLayer)
@@ -1032,12 +1045,14 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
 
     private fun hideRemoteKeyboard() {
         if (!::remoteTouchLayer.isInitialized) return
+        closeKeyPanel()
         releaseKeyboardInput()
         getSystemService(InputMethodManager::class.java)
             .hideSoftInputFromWindow(remoteTouchLayer.windowToken, 0)
         keyboardVisible = false
         if (::keyboardBar.isInitialized) keyboardBar.visibility = View.GONE
         if (::keyboardButton.isInitialized) keyboardButton.text = "键盘"
+        if (::remoteViewport.isInitialized) reserveKeyboardSpace()
     }
 
     private fun releaseKeyboardInput() {
@@ -1194,35 +1209,85 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         showPerformanceStats = visible
         performanceButton.text = if (visible) "隐藏性能" else "性能"
         performanceStatsView.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) remoteToolbar.bringToFront()
         if (!visible) renderPerformanceStats(RtcPerformanceStats())
         session?.setPerformanceStatsEnabled(visible)
     }
 
-    private fun touchModeAction(): String = if (directInput) "改用触控板" else "改用直触"
-
-    private fun setRemoteMenuExpanded(expanded: Boolean) {
-        remoteMenuExpanded = expanded
-        remoteActionsPanel.visibility = if (expanded) View.VISIBLE else View.GONE
-        remoteMenuButton.text = if (expanded) "×" else "⋮"
-        remoteMenuButton.contentDescription = if (expanded) "收起远程操作" else "展开远程操作"
+    private fun action(label: String, run: () -> Unit): Button = secondaryButton(label).apply {
+        isFocusable = false
+        setOnClickListener {
+            setRemoteMenuExpanded(false)
+            run()
+        }
     }
 
-    /** Keeps every remote-session action in the expandable top-right menu. */
-    private fun addRemoteAction(button: Button) {
-        remoteActionsPanel.addView(button, LinearLayout.LayoutParams(dp(120), dp(48)).apply {
-            if (remoteActionsPanel.childCount > 0) topMargin = dp(6)
-        })
+    private fun touchModeAction() = if (controls.direct) "改用触控板" else "改用直触"
+
+    private fun editControls() = showControlSettings(this, controls, ::updateControls)
+
+    private fun updateControls(value: RemoteControlSettings) {
+        controls = value
+        controls.save(this)
+        touchModeButton.text = touchModeAction()
+        touchController?.applyControls()
+        updateCursorSize()
+        if (remoteModeActive) requestedOrientation = controls.orientation.requested
+    }
+
+    private fun RemoteTouchController.applyControls() {
+        setDirectInput(controls.direct)
+        configureGestures(controls.scrollStep, controls.classicTrackpad)
+    }
+
+    private fun updateCursorSize() {
+        remoteCursor.pivotX = dp(3).toFloat()
+        remoteCursor.pivotY = dp(2).toFloat()
+        remoteCursor.scaleX = controls.cursorPercent / 100f
+        remoteCursor.scaleY = remoteCursor.scaleX
+    }
+
+    private fun setRemoteMenuExpanded(expanded: Boolean) {
+        remoteToolbar.setExpanded(expanded)
+        remoteMenuButton.text = if (expanded) "×" else "⋮"
+        remoteMenuButton.contentDescription = if (expanded) "收起远程操作" else "展开远程操作"
+        closeOverlay.isEnabled = expanded || keyPanels.active
+    }
+
+    private fun openKeyPanel(shortcuts: Boolean) {
+        if (!remoteModeActive || session == null) return
+        hideRemoteKeyboard()
+        if (shortcuts) keyPanels.showShortcuts() else keyPanels.showKeyboard()
+        closeOverlay.isEnabled = true
+        reserveKeyboardSpace()
+    }
+
+    private fun closeKeyPanel() {
+        if (!::keyPanels.isInitialized || !keyPanels.active) return
+        keyPanels.hidePanels()
+        closeOverlay.isEnabled = false
+        reserveKeyboardSpace()
+    }
+
+    private fun reserveKeyboardSpace() {
+        val height = when {
+            keyboardVisible -> dp(48)
+            keyPanels.active -> keyPanels.height
+            else -> 0
+        }
+        val layout = remoteViewport.layoutParams as FrameLayout.LayoutParams
+        if (layout.bottomMargin == height) return
+        layout.bottomMargin = height
+        remoteViewport.layoutParams = layout
+        for (overlay in listOf(remoteToolbar, performanceStatsView)) {
+            val params = overlay.layoutParams as FrameLayout.LayoutParams
+            params.bottomMargin = height + dp(12)
+            overlay.layoutParams = params
+        }
     }
 
     private fun renderPerformanceStats(stats: RtcPerformanceStats) {
-        performanceStatsView.text = String.format(
-            Locale.US,
-            "解码 FPS   %.1f\n接收码率   %.1f Mbps\n实际网速   %.1f KB/s\n丢帧事件   %d",
-            stats.fps,
-            stats.bitrateMbps,
-            stats.dataRateKBps,
-            stats.lossEvents,
-        )
+        performanceStatsView.render(stats)
     }
 
     private fun positionRemoteCursor(x: Float, y: Float) {

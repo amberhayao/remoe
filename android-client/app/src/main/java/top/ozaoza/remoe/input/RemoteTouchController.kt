@@ -23,7 +23,7 @@ class RemoteTouchController(
         zoomViewport = ::zoomViewport,
         tapDistancePx = 18f * view.resources.displayMetrics.density,
         doubleTapDistancePx = 28f * view.resources.displayMetrics.density,
-    )
+    ).apply { configureGestures(scrollStep = 3, classicTrackpad = false) }
     private var gestureAccepted = false
     private var panBeforeTouch: ViewportTransform.Point? = null
     private var pendingLayout: OneShotPreDrawListener? = null
@@ -54,7 +54,11 @@ class RemoteTouchController(
                 val index = event.actionIndex
                 val pointerId = event.getPointerId(index)
                 val point = event.point(index)
-                if (viewport.remoteCoordinates(point) == null) {
+                // A relative trackpad can pinch or scroll from the letterbox; direct touch cannot
+                // target pixels outside the desktop.
+                val acceptsDown = if (engine.usesCustomTrackpad) viewport.hasLayout()
+                    else viewport.remoteCoordinates(point) != null
+                if (!acceptsDown) {
                     gestureAccepted = false
                     return false
                 }
@@ -104,9 +108,22 @@ class RemoteTouchController(
         gestureAccepted = false
     }
 
+    fun configureGestures(scrollStep: Int, classicTrackpad: Boolean) {
+        if (engine.configureGestures(scrollStep, classicTrackpad)) {
+            gestureAccepted = false
+            panBeforeTouch = null
+        }
+    }
+
     fun resetViewport() {
         viewport.reset()
         engine.resetPointer()
+    }
+
+    /** Fit the desktop without sending a remote move or changing the current pointer. */
+    fun fitViewport() {
+        viewport.reset()
+        engine.refreshPointer()
     }
 
     fun refreshPointerPosition() = engine.refreshPointer()

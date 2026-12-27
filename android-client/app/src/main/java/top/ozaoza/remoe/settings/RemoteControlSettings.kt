@@ -1,0 +1,140 @@
+package top.ozaoza.remoe.settings
+
+import android.app.AlertDialog
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.TextView
+import androidx.core.content.edit
+
+internal enum class RemoteOrientation(val label: String, val requested: Int) {
+    AUTO("自动", ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR),
+    LANDSCAPE("横屏", ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE),
+    PORTRAIT("竖屏", ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT),
+}
+
+internal data class RemoteControlSettings(
+    val direct: Boolean = true,
+    val scrollStep: Int = 3,
+    val classicTrackpad: Boolean = false,
+    val orientation: RemoteOrientation = RemoteOrientation.AUTO,
+    val cursorPercent: Int = 100,
+) {
+    fun save(context: Context) {
+        context.getSharedPreferences("remote_input", Context.MODE_PRIVATE).edit {
+            putBoolean("direct_touch", direct)
+            putInt("scroll_step", scrollStep)
+            putBoolean("classic_trackpad", classicTrackpad)
+            putString("orientation", orientation.name)
+            putInt("cursor_percent", cursorPercent)
+        }
+    }
+
+    companion object {
+        fun load(context: Context): RemoteControlSettings {
+            val saved = context.getSharedPreferences("remote_input", Context.MODE_PRIVATE)
+            val previous = context.getSharedPreferences("gesture_settings", Context.MODE_PRIVATE)
+            val video = context.getSharedPreferences("video_connection_settings", Context.MODE_PRIVATE)
+            return RemoteControlSettings(
+                direct = saved.getBoolean("direct_touch", previous.getBoolean("direct_input", true)),
+                scrollStep = saved.getInt("scroll_step", previous.getInt("scroll_step", 3)).coerceIn(1, 12),
+                classicTrackpad = saved.getBoolean("classic_trackpad", false),
+                orientation = RemoteOrientation.entries.firstOrNull {
+                    it.name == saved.getString("orientation", null)
+                } ?: RemoteOrientation.AUTO,
+                cursorPercent = saved.getInt("cursor_percent",
+                    video.getInt("virtual_cursor_scale_percent", 100),
+                ).coerceIn(50, 200),
+            )
+        }
+    }
+}
+
+internal fun showControlSettings(
+    context: Context,
+    current: RemoteControlSettings,
+    onSave: (RemoteControlSettings) -> Unit,
+) {
+    val gap = (16 * context.resources.displayMetrics.density).toInt()
+    val body = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(gap, 0, gap, gap)
+    }
+    fun label(value: String) = TextView(context).apply {
+        text = value
+        setPadding(0, gap / 2, 0, 0)
+        body.addView(this)
+    }
+    fun slider(minimum: Int, maximum: Int, initial: Int, format: (Int) -> String): SeekBar {
+        val readout = label(format(initial))
+        return SeekBar(context).apply {
+            min = minimum
+            max = maximum
+            progress = initial
+            contentDescription = readout.text
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                    readout.text = format(value)
+                    bar.contentDescription = readout.text
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar) = Unit
+            })
+            body.addView(this)
+        }
+    }
+    val direct = CheckBox(context).apply {
+        text = "直触模式"
+        isChecked = current.direct
+        body.addView(this)
+    }
+    label("直触：轻点定位，单指移画面，双指同向滚动。关闭后用触控板相对移动指针。")
+    val classic = CheckBox(context).apply {
+        text = "触控板使用经典双击拖拽"
+        isChecked = current.classicTrackpad
+        body.addView(this)
+    }
+    label("默认长按松开右击，长按后移动拖拽。双指捏合缩放，选择「适应窗口」复位。")
+    val wheel = slider(1, 12, current.scrollStep) { "滚轮速度  $it / 12" }
+    val cursor = slider(50, 200, current.cursorPercent) { "指针大小  $it%" }
+    label("远程画面方向（不改变电脑显示设置）")
+    val directions = RadioGroup(context).apply {
+        orientation = RadioGroup.HORIZONTAL
+        RemoteOrientation.entries.forEach { option ->
+            val item = RadioButton(context).apply {
+                id = android.view.View.generateViewId()
+                text = option.label
+                tag = option
+            }
+            addView(item, RadioGroup.LayoutParams(0, RadioGroup.LayoutParams.WRAP_CONTENT, 1f))
+            if (option == current.orientation) check(item.id)
+        }
+        body.addView(this)
+    }
+    AlertDialog.Builder(context)
+        .setTitle("手势与画面")
+        .setView(ScrollView(context).apply { addView(body) })
+        .setNegativeButton("取消", null)
+        .setNeutralButton("恢复推荐", null)
+        .setPositiveButton("应用") { _, _ ->
+            val direction = directions.findViewById<RadioButton>(directions.checkedRadioButtonId)
+            onSave(RemoteControlSettings(
+                direct.isChecked, wheel.progress, classic.isChecked,
+                direction.tag as RemoteOrientation, cursor.progress,
+            ))
+        }
+        .show().apply {
+            getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                direct.isChecked = true
+                classic.isChecked = false
+                wheel.progress = 3
+                cursor.progress = 100
+                directions.check(directions.getChildAt(0).id)
+            }
+        }
+}

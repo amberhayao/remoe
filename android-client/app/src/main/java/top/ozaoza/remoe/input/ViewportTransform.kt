@@ -5,6 +5,7 @@ import kotlin.math.max
 /** Pure viewport transform used by the Android view adapter and JVM tests. */
 class ViewportTransform(
     private val maximumScale: Float = 4f,
+    private val minimumScale: Float = 1f,
 ) {
     data class Point(val x: Float, val y: Float)
 
@@ -16,7 +17,8 @@ class ViewportTransform(
         private set
 
     init {
-        require(maximumScale > 1f)
+        require(maximumScale.isFinite() && maximumScale > 1f)
+        require(minimumScale > 0f && minimumScale <= 1f)
     }
 
     fun zoomBy(
@@ -33,7 +35,7 @@ class ViewportTransform(
             )
         ) return
         val oldScale = scale
-        val newScale = (oldScale * scaleFactor).coerceIn(1f, maximumScale)
+        val newScale = (oldScale * scaleFactor).coerceIn(minimumScale, maximumScale)
         val ratio = newScale / oldScale
         val centerX = viewportWidth / 2f
         val centerY = viewportHeight / 2f
@@ -72,14 +74,35 @@ class ViewportTransform(
         viewportHeight: Int,
     ): Point? {
         if (!validSizes(contentWidth, contentHeight, viewportWidth, viewportHeight)) return null
-        val centerX = viewportWidth / 2f
-        val centerY = viewportHeight / 2f
-        val contentX = contentWidth / 2f + (point.x - centerX - translationX) / scale
-        val contentY = contentHeight / 2f + (point.y - centerY - translationY) / scale
-        if (contentX < 0f || contentX > contentWidth - 1f ||
-            contentY < 0f || contentY > contentHeight - 1f
-        ) return null
+        val contentX = toContent(point.x, contentWidth, viewportWidth, translationX) ?: return null
+        val contentY = toContent(point.y, contentHeight, viewportHeight, translationY) ?: return null
         return Point(contentX, contentY)
+    }
+
+    internal fun mapFromContent(
+        point: Point,
+        contentWidth: Int,
+        contentHeight: Int,
+        viewportWidth: Int,
+        viewportHeight: Int,
+    ) = Point(
+        toViewport(point.x, contentWidth, viewportWidth, translationX),
+        toViewport(point.y, contentHeight, viewportHeight, translationY),
+    )
+
+    private fun toViewport(value: Float, contentSize: Int, viewportSize: Int, translation: Float): Float =
+        viewportSize / 2f + (value - contentSize / 2f) * scale + translation
+
+    private fun toContent(value: Float, contentSize: Int, viewportSize: Int, translation: Float): Float? {
+        // Check the actual drawn endpoints before inverting; a fractional scale can round an
+        // endpoint a few ulps outside the original content if the inverse is computed first.
+        val first = toViewport(0f, contentSize, viewportSize, translation)
+        val last = toViewport(contentSize - 1f, contentSize, viewportSize, translation)
+        if (value < first || value > last || !value.isFinite()) return null
+        if (value == first) return 0f
+        if (value == last) return contentSize - 1f
+        return (contentSize / 2f + (value - viewportSize / 2f - translation) / scale)
+            .coerceIn(0f, contentSize - 1f)
     }
 
     fun reset() {
@@ -95,7 +118,7 @@ class ViewportTransform(
         viewportHeight: Int,
     ) {
         if (!validSizes(contentWidth, contentHeight, viewportWidth, viewportHeight)) return
-        if (scale == 1f) {
+        if (scale <= 1f) {
             translationX = 0f
             translationY = 0f
             return

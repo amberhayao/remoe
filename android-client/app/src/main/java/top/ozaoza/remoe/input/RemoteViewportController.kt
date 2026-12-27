@@ -6,11 +6,14 @@ class RemoteViewportController(
     private val inputView: View,
     private val contentView: View,
 ) {
-    private val transform = ViewportTransform()
+    private val transform = ViewportTransform(maximumScale = 12f, minimumScale = 0.35f)
 
     // FrameLayout rounds the centered child position down when the size difference is odd.
     private val offsetX get() = contentView.left - inputView.left + (contentView.width - inputView.width) / 2f
     private val offsetY get() = contentView.top - inputView.top + (contentView.height - inputView.height) / 2f
+
+    fun hasLayout(): Boolean = contentView.width > 1 && contentView.height > 1 &&
+        inputView.width > 1 && inputView.height > 1
 
     fun panOffset() = ViewportTransform.Point(transform.translationX, transform.translationY)
 
@@ -82,17 +85,17 @@ class RemoteViewportController(
         remoteY: Int,
         onCoordinates: (Float, Float) -> Unit,
     ): Boolean {
-        if (contentView.width <= 1 || contentView.height <= 1 ||
-            inputView.width <= 1 || inputView.height <= 1
-        ) return false
+        if (!hasLayout()) return false
         val contentX = remoteX.coerceIn(0, 65_535) * (contentView.width - 1f) / 65_535f
         val contentY = remoteY.coerceIn(0, 65_535) * (contentView.height - 1f) / 65_535f
-        onCoordinates(
-            inputView.width / 2f + offsetX +
-                (contentX - contentView.width / 2f) * transform.scale + transform.translationX,
-            inputView.height / 2f + offsetY +
-                (contentY - contentView.height / 2f) * transform.scale + transform.translationY,
+        val point = transform.mapFromContent(
+            ViewportTransform.Point(contentX, contentY),
+            contentView.width,
+            contentView.height,
+            inputView.width,
+            inputView.height,
         )
+        onCoordinates(point.x + offsetX, point.y + offsetY)
         return true
     }
 

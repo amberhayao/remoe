@@ -1,20 +1,29 @@
 package top.ozaoza.remoe
 
+import android.app.AlertDialog
 import android.content.Context
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import androidx.core.view.descendants
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowAlertDialog
 import top.ozaoza.remoe.auth.DeviceIdentityStore
+import top.ozaoza.remoe.settings.RemoteControlSettings
+import top.ozaoza.remoe.settings.RemoteOrientation
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], shadows = [TouchModeMenuTest.NoDeviceIdentity::class])
@@ -27,17 +36,65 @@ class TouchModeMenuTest {
     }
 
     @Test
-    fun trackpadIsDefaultAndTheSelectedModeSurvivesActivityRecreation() {
+    fun directIsDefaultAndTheSelectedModeSurvivesActivityRecreation() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         try {
-            val action = controller.get().action("改用直触")
+            val action = controller.get().action("改用触控板")
             assertTrue(action.performClick())
-            assertEquals("改用触控板", action.text.toString())
+            assertEquals("改用直触", action.text.toString())
 
             controller.recreate()
-            assertTrue(controller.get().action("改用触控板").performClick())
+            assertTrue(controller.get().action("改用直触").performClick())
             controller.recreate()
-            controller.get().action("改用直触")
+            controller.get().action("改用触控板")
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun savedTrackpadPreferenceBeatsNewDefaultsAndLegacyKeys() {
+        val app = RuntimeEnvironment.getApplication()
+        val legacy = app.getSharedPreferences("gesture_settings", Context.MODE_PRIVATE)
+        legacy.edit().putBoolean("direct_input", false).putInt("scroll_step", 30).apply()
+        val restored = RemoteControlSettings.load(app)
+        assertFalse(restored.direct)
+        assertEquals(12, restored.scrollStep)
+        val chosen = restored.copy(
+            direct = true, classicTrackpad = true, scrollStep = 6,
+            orientation = RemoteOrientation.PORTRAIT, cursorPercent = 140,
+        )
+        chosen.save(app)
+        assertEquals(chosen, RemoteControlSettings.load(app))
+        chosen.copy(direct = false).save(app)
+        legacy.edit().clear().apply()
+        assertFalse(RemoteControlSettings.load(app).direct)
+    }
+
+    @Test
+    fun cancelledSettingsDoNotChangeTheLiveMenu() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val panel = activity.findViewById<ViewGroup>(android.R.id.content)
+                .descendants.filterIsInstance<Button>().single { it.text == "手势与画面" && it.isShown }
+            assertTrue(panel.performClick())
+            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+            val root = dialog.findViewById<ViewGroup>(android.R.id.content)
+            val direct = root.descendants.filterIsInstance<CheckBox>().single { it.text == "直触模式" }
+            assertTrue(direct.isChecked)
+            direct.performClick()
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(RemoteControlSettings.load(activity).direct)
+            assertTrue(panel.performClick())
+            val updated = ShadowAlertDialog.getLatestAlertDialog()
+            updated.findViewById<ViewGroup>(android.R.id.content).descendants.filterIsInstance<CheckBox>()
+                .single { it.text == "直触模式" }.performClick()
+            updated.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(RemoteControlSettings.load(activity).direct)
+            activity.action("改用直触")
         } finally {
             controller.pause().stop().destroy()
         }

@@ -26,7 +26,7 @@ class TouchGestureEngine(
         deltaX: Float,
         deltaY: Float,
     ) -> Unit = { _, _, _, _, _ -> },
-    private val scrollScale: Float = 3f,
+    scrollScale: Float = 3f,
     private val tapDistancePx: Float = 18f,
     private val doubleTapDistancePx: Float = 28f,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
@@ -43,8 +43,8 @@ class TouchGestureEngine(
         val secondX: Float,
         val secondY: Float,
     )
-    private enum class Mode { IDLE, SINGLE, DRAG, PAN, MULTI }
-    private enum class MultiMode { PAN, PINCH }
+    private enum class Mode { IDLE, SINGLE, HOLD, DRAG, PAN, MULTI }
+    private enum class MultiMode { PAN, PINCH, SCROLL }
 
     private var pointerCount = 0
     private var firstPointerId = -1
@@ -55,16 +55,22 @@ class TouchGestureEngine(
     private var secondPointerY = 0f
     private var directInput = false
     val inDirectMode get() = directInput
+    private var classicTrackpad = true
+    val usesCustomTrackpad get() = !directInput && !classicTrackpad
+    private var wheelScale = scrollScale
     private var pinchCandidateAt: Long? = null
     private var mode = Mode.IDLE
     private var primaryPointerId = -1
     private var startedAtMs = 0L
     private var start = Point(0f, 0f)
+    private var holdAnchor = start
     private var gestureDistance = 0f
     private var maximumPointers = 0
     private var lastTap: Tap? = null
     private var pressedButton: InputType? = null
     private var multiMode: MultiMode? = null
+    private var multiStartedAtMs = 0L
+    private var trackpadWheelSent = false
     private var multiStartCenterX = 0f
     private var multiStartCenterY = 0f
     private var lastCenterX = 0f
@@ -84,6 +90,16 @@ class TouchGestureEngine(
         require(doubleTapDistancePx > 0f)
     }
 
+    /** Returns whether the gesture profile changed and the active touch must be discarded. */
+    internal fun configureGestures(scrollStep: Int, classicTrackpad: Boolean): Boolean {
+        wheelScale = scrollStep.coerceIn(1, 12).toFloat()
+        if (this.classicTrackpad == classicTrackpad) return false
+        this.classicTrackpad = classicTrackpad
+        if (directInput) return false
+        cancel()
+        return true
+    }
+
     fun setDirectInput(enabled: Boolean) {
         if (directInput == enabled) return
         cancel()
@@ -99,7 +115,8 @@ class TouchGestureEngine(
         start = point
         maximumPointers = 1
         val previousTap = lastTap
-        if (!directInput && previousTap != null && startedAtMs - previousTap.timeMs in 0 until DOUBLE_TAP_TIMEOUT_MS &&
+        if (!directInput && classicTrackpad && previousTap != null &&
+            startedAtMs - previousTap.timeMs in 0 until DOUBLE_TAP_TIMEOUT_MS &&
             distance(previousTap.point, point) < doubleTapDistancePx
         ) {
             if (!press(InputType.MOUSE_LEFT)) return cancel()
@@ -134,7 +151,7 @@ class TouchGestureEngine(
     ) {
         setPointers(firstId, firstX, firstY, secondId, secondX, secondY, activeCount)
         if (pointerCount < 2) return
-        if (directInput && (pointerCount > 2 || mode == Mode.IDLE)) {
+        if (mode == Mode.IDLE || (directInput && pointerCount > 2)) {
             cancel()
             return
         }
@@ -143,6 +160,8 @@ class TouchGestureEngine(
         mode = Mode.MULTI
         maximumPointers = maxOf(maximumPointers, activeCount)
         multiMode = null
+        multiStartedAtMs = clockMs()
+        trackpadWheelSent = false
         pinchCandidateAt = null
         multiStartCenterX = centerX()
         multiStartCenterY = centerY()
@@ -183,6 +202,7 @@ class TouchGestureEngine(
         val previousSecondId = secondPointerId
         val previousSecondX = secondPointerX
         val previousSecondY = secondPointerY
+        val distanceBeforeMove = gestureDistance
         gestureDistance += movementDistance(
             firstId, firstX, firstY,
             previousFirstId, previousFirstX, previousFirstY,
@@ -206,6 +226,14 @@ class TouchGestureEngine(
             var deltaX = centerX - lastCenterX
             var deltaY = centerY - lastCenterY
             var scaleFactor = if (lastSpread > 0f) spread / lastSpread else 1f
+            if (multiMode == null && restingTrackpadPair(clockMs())) multiMode = MultiMode.SCROLL
+            // A clear pinch may still start after resting; once scrolling sends a tick,
+            // incidental spread changes cannot turn that scroll into a zoom.
+            if (multiMode == MultiMode.SCROLL && !trackpadWheelSent &&
+                abs(spread - lastSpread) > touchSlopPx && hypot(deltaX, deltaY) < touchSlopPx
+            ) {
+                multiMode = MultiMode.PINCH
+            }
             if (multiMode == null) {
                 val panDistance = hypot(centerX - multiStartCenterX, centerY - multiStartCenterY)
                 val pinchDistance = abs(spread - startSpread)
@@ -219,6 +247,7 @@ class TouchGestureEngine(
             when (multiMode) {
                 MultiMode.PINCH -> zoomViewport(scaleFactor, centerX, centerY, deltaX, deltaY)
                 MultiMode.PAN -> if (!panViewport(deltaX, deltaY)) scroll(deltaX, deltaY)
+                MultiMode.SCROLL -> scroll(deltaX, deltaY)
                 null -> Unit
             }
             lastCenterX = centerX
@@ -259,6 +288,21 @@ class TouchGestureEngine(
         if (directInput) {
             moveDirect(Point(currentX, currentY), Point(previousX, previousY))
         } else {
+            if (mode == Mode.SINGLE && usesCustomTrackpad &&
+                clockMs() - startedAtMs >= LONG_PRESS_MS && distanceBeforeMove <= touchSlopPx
+            ) {
+                holdAnchor = Point(previousX, previousY)
+                mode = Mode.HOLD
+            }
+            if (mode == Mode.HOLD) {
+                val dx = currentX - holdAnchor.x
+                val dy = currentY - holdAnchor.y
+                if (hypot(dx, dy) <= touchSlopPx) return
+                if (!press(InputType.MOUSE_LEFT)) return cancel()
+                mode = Mode.DRAG
+                moveRelative(dx, dy)
+                return
+            }
             moveRelative(currentX - previousX, currentY - previousY)
         }
     }
@@ -287,6 +331,10 @@ class TouchGestureEngine(
         secondY: Float = 0f,
         activeCount: Int = 1,
     ) {
+        if (mode == Mode.MULTI && multiMode == null && restingTrackpadPair(clockMs())) {
+            // A stationary held pair is not a two-finger tap, even if it never moved.
+            multiMode = MultiMode.SCROLL
+        }
         setPointers(firstId, firstX, firstY, secondId, secondX, secondY, activeCount)
         if (mode == Mode.MULTI && pointerCount > 0) {
             lastCenterX = if (pointerCount > 1) centerX() else firstPointerX
@@ -302,19 +350,31 @@ class TouchGestureEngine(
         when (mode) {
             Mode.SINGLE -> if (directInput) {
                 finishDirectTap(point, now)
-            } else if (isTap) {
+            } else if (!classicTrackpad && now - startedAtMs >= LONG_PRESS_MS) {
+                if (gestureDistance <= touchSlopPx && distance(start, point) <= touchSlopPx) {
+                    click(InputType.MOUSE_RIGHT)
+                }
+                lastTap = null
+            } else if (isTap && (classicTrackpad || distance(start, point) < tapDistancePx)) {
                 click(InputType.MOUSE_LEFT)
-                lastTap = Tap(now, start)
+                lastTap = if (classicTrackpad) Tap(now, start) else null
             } else {
+                lastTap = null
+            }
+            Mode.HOLD -> {
+                if (distance(holdAnchor, point) <= touchSlopPx) click(InputType.MOUSE_RIGHT)
                 lastTap = null
             }
             Mode.DRAG -> {
                 if (directInput && (point.x != firstPointerX || point.y != firstPointerY)) moveTo(point)
+                if (usesCustomTrackpad) moveRelative(point.x - firstPointerX, point.y - firstPointerY)
                 releaseButton()
                 lastTap = null
             }
             Mode.MULTI -> {
-                if (!directInput && isTap && maximumPointers == 2 && multiMode == null) {
+                if (!directInput && isTap && maximumPointers == 2 && multiMode == null &&
+                    !restingTrackpadPair(now)
+                ) {
                     click(InputType.MOUSE_RIGHT)
                 }
                 lastTap = null
@@ -323,6 +383,10 @@ class TouchGestureEngine(
         }
         resetGesture()
     }
+
+    private fun restingTrackpadPair(now: Long): Boolean =
+        usesCustomTrackpad && pointerCount == 2 && maximumPointers == 2 &&
+            now - multiStartedAtMs >= WHEEL_HOLD_MS
 
     private fun moveDirectPair(x: Float, y: Float, spread: Float) {
         val dx = x - lastCenterX
@@ -362,10 +426,10 @@ class TouchGestureEngine(
 
     private fun scroll(dx: Float, dy: Float) {
         horizontalWheelRemainder = sendWheel(
-            InputType.MOUSE_HORIZONTAL_WHEEL, horizontalWheelRemainder + dx * scrollScale,
+            InputType.MOUSE_HORIZONTAL_WHEEL, horizontalWheelRemainder + dx * wheelScale,
         )
         verticalWheelRemainder = sendWheel(
-            InputType.MOUSE_WHEEL, verticalWheelRemainder + dy * scrollScale,
+            InputType.MOUSE_WHEEL, verticalWheelRemainder + dy * wheelScale,
         )
     }
 
@@ -468,7 +532,9 @@ class TouchGestureEngine(
         val step = if (directInput) WHEEL_DELTA else 1
         val amount = accumulated.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()) / step * step
         if (amount == 0) return accumulated
-        emit(RemoteInputEvent(type, value1 = amount))
+        if (emit(RemoteInputEvent(type, value1 = amount)) && multiMode == MultiMode.SCROLL) {
+            trackpadWheelSent = true
+        }
         return accumulated - amount
     }
 
@@ -480,6 +546,9 @@ class TouchGestureEngine(
         gestureDistance = 0f
         maximumPointers = 0
         multiMode = null
+        multiStartedAtMs = 0L
+        trackpadWheelSent = false
+        pinchCandidateAt = null
         multiStartCenterX = 0f
         multiStartCenterY = 0f
         lastCenterX = 0f
@@ -557,6 +626,7 @@ class TouchGestureEngine(
 
     private companion object {
         const val LONG_PRESS_MS = 480L
+        const val WHEEL_HOLD_MS = 300L
         const val PINCH_PROBE_MS = 50L
         const val WHEEL_DELTA = 120
         const val TAP_TIMEOUT_MS = 500L
