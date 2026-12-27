@@ -107,16 +107,6 @@ bool send_clipboard_text(remoe::WebRtcTransport& transport, std::string_view tex
     return transport.send_binary(message);
 }
 
-bool send_stream_status(remoe::WebRtcTransport& transport,
-                        std::uint32_t media_bitrate_bps,
-                        std::uint64_t pacing_bitrate_bps) {
-    remoe::protocol::StreamStatus status;
-    status.media_bitrate_bps = media_bitrate_bps;
-    status.pacing_bitrate_bps = pacing_bitrate_bps;
-    return transport.send_binary(std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(&status), sizeof(status)));
-}
-
 std::optional<remoe::protocol::CursorState> query_cursor_state(
     std::int32_t output_left, std::int32_t output_top,
     std::uint32_t output_width, std::uint32_t output_height) {
@@ -1356,7 +1346,8 @@ int run(const Options& options) {
         file_clipboard_enabled = (request.flags & remoe::protocol::kClientClipboardFile) != 0;
         remoe::log_file_clipboard(file_clipboard_log, file_clipboard_enabled ? "session_enabled" : "session_disabled");
         text_input_enabled = (request.flags & remoe::protocol::kClientTextInput) != 0;
-        const bool stream_status_enabled =
+        const bool stream_status_v12 = control_channel->has_stream_status_v12();
+        const bool stream_status_enabled = stream_status_v12 ||
             (request.flags & remoe::protocol::kClientStreamStatus) != 0;
         const bool cursor_state_enabled =
             (request.flags & remoe::protocol::kClientCursorState) != 0;
@@ -1446,7 +1437,7 @@ int run(const Options& options) {
             continue;
         }
         if (stream_status_enabled &&
-            !send_stream_status(*control_channel,
+            !control_channel->send_stream_status(
                 settings.rate_control == remoe::protocol::VideoRateControl::Cbr
                     ? working_bitrate_bps : 0,
                 pacing_bitrate_bps)) {
@@ -1610,6 +1601,10 @@ int run(const Options& options) {
             std::chrono::microseconds(1'000'000 / settings.fps);
         auto next_frame = Clock::now();
         auto next_adaptive_update = Clock::now() + std::chrono::milliseconds(250);
+        auto next_encode_report = next_frame + std::chrono::seconds(1);
+        std::uint64_t encode_elapsed_us = 0;
+        std::uint32_t encode_samples = 0;
+        std::uint32_t reported_encode_time_us = 0;
         remoe::MediaRecovery media_recovery;
         bool media_rebuild_pending = false;
         const auto media_failed = [&](const char* stage, const std::exception& error) {
@@ -1658,6 +1653,21 @@ int run(const Options& options) {
             // otherwise the next burst of desktop updates is sent without any
             // pacing while the loop tries to catch up with the old schedule.
             const auto now = Clock::now();
+            if (stream_status_v12 && now >= next_encode_report) {
+                next_encode_report = now + std::chrono::seconds(1);
+                reported_encode_time_us = encode_samples ? static_cast<std::uint32_t>((std::min)(
+                    encode_elapsed_us / encode_samples,
+                    std::uint64_t{(std::numeric_limits<std::uint32_t>::max)()})) : 0;
+                encode_elapsed_us = 0;
+                encode_samples = 0;
+                if (!control_channel->send_stream_status(
+                        settings.rate_control == remoe::protocol::VideoRateControl::Cbr
+                            ? working_bitrate_bps : 0,
+                        pacing_bitrate_bps, reported_encode_time_us)) {
+                    session_running = false;
+                    break;
+                }
+            }
             if (now >= next_adaptive_update) {
                 next_adaptive_update = now + std::chrono::milliseconds(250);
                 if (auto controller = current_adaptive_controller()) {
@@ -1711,8 +1721,8 @@ int run(const Options& options) {
                                   << capture_fps << " fps; pacer " << pacing_bitrate_bps / 1'000'000.0
                                   << " Mbps (" << decision->reason << ")\n";
                         if (stream_status_enabled && old_bitrate != working_bitrate_bps &&
-                            !send_stream_status(*control_channel, working_bitrate_bps,
-                                                pacing_bitrate_bps)) {
+                            !control_channel->send_stream_status(working_bitrate_bps,
+                                                                 pacing_bitrate_bps, reported_encode_time_us)) {
                             session_running = false;
                             break;
                         }
@@ -1816,6 +1826,7 @@ int run(const Options& options) {
             const bool force_key_frame =
                 first_input || key_frame_requested.exchange(false);
             first_input = false;
+            const auto before_encode = stream_status_v12 ? Clock::now() : Clock::time_point{};
 #if defined(REMOE_X264_HOST)
             packets = encoder->encode(
                 std::span<const std::uint8_t>(
@@ -1825,6 +1836,13 @@ int run(const Options& options) {
 #else
             packets = encoder->encode(force_key_frame);
 #endif
+            if (stream_status_v12) {
+                // Time the encoder call only; never include capture or pacing.
+                const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                    Clock::now() - before_encode).count();
+                encode_elapsed_us += static_cast<std::uint64_t>(elapsed > 0 ? elapsed : 1);
+                ++encode_samples;
+            }
             } catch (const std::exception& error) {
                 media_failed("capture/encode", error);
                 continue;

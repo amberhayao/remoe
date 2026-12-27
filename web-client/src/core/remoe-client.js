@@ -19,6 +19,8 @@ import {
   encodeClipboardText,
   encodeSignal,
   encodeStreamReady,
+  hasStreamStatusV12,
+  withStreamStatusV12,
 } from './protocol.js';
 
 import { FILE_MAGIC, FileClipboardReceiver, decodeFileMessage, sendClipboardFile } from './file-clipboard.js';
@@ -108,6 +110,8 @@ export class RemoeBrowserClient {
   #signalBuffer = new SignalFrameBuffer();
   #pendingCandidates = [];
   #remoteDescription = false;
+  #offeredStreamStatusV12 = false;
+  #streamStatusV12Agreed = false;
   #controlOpen = false;
   #videoTrackReady = false;
   #videoDataOpen = false;
@@ -157,7 +161,9 @@ export class RemoeBrowserClient {
     const original = await this.#peer.createOffer();
     const offer = { type: original.type, sdp: withOpusBitrate(original.sdp, this.#settings.audioBitrateKbps ?? 96) };
     await this.#peer.setLocalDescription(offer);
-    this.#sendSignal(SIGNAL_TYPE.description, offer.sdp, offer.type);
+    const signaledSdp = withStreamStatusV12(offer.sdp);
+    this.#offeredStreamStatusV12 = hasStreamStatusV12(signaledSdp);
+    this.#sendSignal(SIGNAL_TYPE.description, signaledSdp, offer.type);
   }
 
   stop() {
@@ -315,8 +321,11 @@ export class RemoeBrowserClient {
         if (audioBitrateBps > validateOpusBitrate(this.#settings.audioBitrateKbps ?? 96))
           throw new Error("Host 回答的 Opus 码率超过客户端请求值");
         await this.#peer.setRemoteDescription({ type: frame.metadata, sdp: frame.value });
+        this.#streamStatusV12Agreed = frame.metadata === 'answer' &&
+          this.#offeredStreamStatusV12 && hasStreamStatusV12(frame.value);
         this.#events.onAudioBitrate?.(audioBitrateBps);
         this.#remoteDescription = true;
+        this.#maybeStartStream();
         for (const candidate of this.#pendingCandidates) await this.#peer.addIceCandidate(candidate);
         this.#pendingCandidates = [];
       } else if (frame.type === SIGNAL_TYPE.candidate) {
@@ -349,7 +358,7 @@ export class RemoeBrowserClient {
   }
 
   #maybeStartStream() {
-    if (!this.#bootstrapComplete || !this.#videoTrackReady ||
+    if (!this.#remoteDescription || !this.#bootstrapComplete || !this.#videoTrackReady ||
         !this.#videoDataOpen || this.#streamStarted) return;
     this.#streamStarted = true;
     this.#control.send(encodeClientConfig(this.#settings));
@@ -410,7 +419,13 @@ export class RemoeBrowserClient {
       return;
     }
     if (magic === MAGIC.streamStatus) {
-      this.#events.onStreamStatus?.(decodeStreamStatus(bytes));
+      let status;
+      try {
+        status = decodeStreamStatus(bytes, this.#streamStatusV12Agreed);
+      } catch {
+        return; // Optional telemetry must not tear down a video session.
+      }
+      this.#events.onStreamStatus?.(status);
       return;
     }
     if (magic === MAGIC.cursorState) {

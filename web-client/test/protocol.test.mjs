@@ -8,6 +8,8 @@ import {
   VideoFrameAssembler,
   decodeStreamHeader,
   decodeStreamStatus,
+  hasStreamStatusV12,
+  withStreamStatusV12,
   decodeClockSyncResponse,
   decodeClipboardText,
   decodeCursorState,
@@ -138,7 +140,40 @@ test('decodes Host working and pacing bitrates', () => {
     headerSize: 20,
     mediaBitrateBps: 17_000_000,
     pacingBitrateBps: 34_000_000,
+    encodeTimeUs: null,
   });
+});
+
+test('decodes historical and negotiated StreamStatus but rejects mismatched frames', () => {
+  const status = Uint8Array.of(
+    0x52, 0x4d, 0x53, 0x54, 11, 0, 24, 0, 4, 3, 2, 1,
+    8, 7, 6, 5, 4, 3, 2, 0, 0xd2, 0x04, 0, 0,
+  );
+  assert.equal(decodeStreamStatus(status).encodeTimeUs, 1234);
+  status[4] = 12;
+  assert.throws(() => decodeStreamStatus(status));
+  assert.equal(decodeStreamStatus(status, true).encodeTimeUs, 1234);
+  status.fill(0, 20);
+  assert.equal(decodeStreamStatus(status, true).encodeTimeUs, null);
+  status[6] = 20;
+  assert.throws(() => decodeStreamStatus(status, true));
+  assert.throws(() => decodeStreamStatus(status.slice(0, 20), true));
+  status[4] = 11;
+  assert.throws(() => decodeStreamStatus(status.slice(0, 19), true));
+});
+
+test('advertises StreamStatus only at session level, leaving media SDP intact', () => {
+  for (const eol of ['\r\n', '\n']) {
+    const session = ['v=0', 'a=x-remoe-repair:1', ''].join(eol);
+    const media = ['m=audio 9 UDP/TLS/RTP/SAVPF 111', 'a=rtpmap:111 opus/48000/2',
+      'a=fmtp:111 maxaveragebitrate=96000', ''].join(eol);
+    const attribute = `a=x-remoe-stream-status:12${eol}`;
+    assert.equal(withStreamStatusV12(session + media), session + attribute + media);
+    assert.equal(withStreamStatusV12(session + attribute + media), session + attribute + media);
+    assert.equal(hasStreamStatusV12(session + attribute + media), true);
+    assert.equal(hasStreamStatusV12(session + media + attribute), false);
+    assert.equal(hasStreamStatusV12(session + 'a=x-remoe-stream-status:120' + eol + media), false);
+  }
 });
 
 test('decodes Host system cursor feedback', () => {

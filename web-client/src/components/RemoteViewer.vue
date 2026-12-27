@@ -7,6 +7,7 @@ interface PerformanceStats {
   requestedBitrateMbps: number;
   hostBitrateMbps: number | null;
   pacingBitrateMbps: number | null;
+  hostEncodeMs: number | null;
   bitrateMbps: number;
   dataRateKBps: number;
   lostPackets: number;
@@ -201,6 +202,8 @@ defineExpose({
         <div><dt>抖动缓冲</dt><dd>{{ performanceStats.jitterBufferMs.toFixed(1) }} ms</dd></div>
         <div><dt>缓冲目标</dt><dd>{{ performanceStats.jitterTargetMs.toFixed(1) }} ms</dd></div>
         <div><dt>缓冲下限</dt><dd>{{ performanceStats.jitterMinimumMs.toFixed(1) }} ms</dd></div>
+        <div><dt>Host 编码耗时</dt><dd>{{ performanceStats.hostEncodeMs == null
+          ? '—' : `${performanceStats.hostEncodeMs.toFixed(2)} ms` }}</dd></div>
         <div><dt>解码耗时</dt><dd>{{ performanceStats.decodeMs.toFixed(1) }} ms</dd></div>
         <div><dt>接收到解码</dt><dd>{{ performanceStats.processingMs.toFixed(1) }} ms</dd></div>
         <div><dt>本周期丢包</dt><dd>{{ performanceStats.lostPackets }}</dd></div>

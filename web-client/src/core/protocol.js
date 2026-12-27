@@ -1,4 +1,6 @@
 export const PROTOCOL_VERSION = 11;
+const STREAM_STATUS_V12 = 12;
+const STREAM_STATUS_ATTRIBUTE = `a=x-remoe-stream-status:${STREAM_STATUS_V12}`;
 
 export const MAGIC = Object.freeze({
   clientConfig: 0x46434d52,
@@ -173,9 +175,26 @@ export function decodeStreamHeader(value) {
   return result;
 }
 
-export function decodeStreamStatus(value) {
+// Advertise in the signaled SDP only, preserving local WebRTC media and Opus negotiation.
+export function withStreamStatusV12(sdp) {
+  const media = sdp.search(/^m=/m);
+  if (media === -1 || hasStreamStatusV12(sdp)) return sdp;
+  const eol = sdp.includes("\r\n") ? "\r\n" : "\n";
+  return sdp.slice(0, media) + STREAM_STATUS_ATTRIBUTE + eol + sdp.slice(media);
+}
+
+export function hasStreamStatusV12(sdp) {
+  for (const line of sdp.split(/\r?\n/)) {
+    if (line.startsWith("m=")) return false;
+    if (line === STREAM_STATUS_ATTRIBUTE) return true;
+  }
+  return false;
+}
+
+export function decodeStreamStatus(value, v12Agreed = false) {
   const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
-  if (bytes.byteLength !== 20) throw new Error('Host 返回的 StreamStatus 长度错误');
+  const extended = bytes.byteLength === 24;
+  if (!extended && bytes.byteLength !== 20) throw new Error('Host 返回的 StreamStatus 长度错误');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const pacingBitrate = view.getBigUint64(12, true);
   const result = {
@@ -184,9 +203,12 @@ export function decodeStreamStatus(value) {
     headerSize: view.getUint16(6, true),
     mediaBitrateBps: view.getUint32(8, true),
     pacingBitrateBps: Number(pacingBitrate),
+    // The historical custom v11/24 form appended the same field. Zero means no sample.
+    encodeTimeUs: extended ? view.getUint32(20, true) || null : null,
   };
-  if (result.magic !== MAGIC.streamStatus || result.version !== PROTOCOL_VERSION ||
-      result.headerSize !== 20 || result.mediaBitrateBps > 1_000_000_000 ||
+  if (result.magic !== MAGIC.streamStatus || result.headerSize !== bytes.byteLength ||
+      (result.version !== PROTOCOL_VERSION && !(extended && v12Agreed && result.version === STREAM_STATUS_V12)) ||
+      result.mediaBitrateBps > 1_000_000_000 ||
       pacingBitrate > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new Error('Host 返回了无效或不受支持的 StreamStatus');
   }

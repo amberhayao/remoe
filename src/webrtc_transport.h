@@ -186,11 +186,15 @@ public:
     // internally for SCTP backpressure; that is still considered success.
     [[nodiscard]] bool send_text(std::string_view message) noexcept;
     [[nodiscard]] bool send_binary(std::span<const std::uint8_t> message) noexcept;
+    [[nodiscard]] bool send_stream_status(std::uint32_t media_bitrate_bps,
+                                          std::uint64_t pacing_bitrate_bps,
+                                          std::uint32_t encode_time_us = 0) noexcept;
     [[nodiscard]] bool send_video_binary(std::span<const std::uint8_t> message) noexcept;
     [[nodiscard]] bool send_audio_frame(std::span<const std::uint8_t> packet,
                                          std::uint64_t timestamp_us) noexcept;
     [[nodiscard]] bool is_audio_open() const noexcept;
     [[nodiscard]] bool has_video_repair() const noexcept;
+    [[nodiscard]] bool has_stream_status_v12() const noexcept;
     // Selected maxaveragebitrate from SDP (0 if no accepted Opus track).
     [[nodiscard]] std::uint32_t audio_bitrate_bps() const noexcept;
     // Sends one complete encoded access unit through the configured RTP

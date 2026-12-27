@@ -410,15 +410,22 @@ void VideoWindow::refresh_title() noexcept {
                        host_target_changed_ ? L"" : L" (adaptation unconfirmed)");
         }
     }
-    wchar_t title[256]{};
-    swprintf_s(title, L"remoe client%ls | %lsAV1 %.2f Mbps | Network %.2f MB/s | Age +%.1f ms",
+    wchar_t encode[48]{};
+    if (const auto us = host_encode_time_us_.load())
+        swprintf_s(encode, L" | Host encode %.2f ms", us / 1000.0);
+    wchar_t title[320]{};
+    swprintf_s(title, L"remoe client%ls | %lsAV1 %.2f Mbps | Network %.2f MB/s | Age +%.1f ms%ls",
                mode, weak_network_ ? L"Received " : L"", video_mbps_.load(),
-               network_mb_per_second_.load(), frame_age_ms_.load());
+               network_mb_per_second_.load(), frame_age_ms_.load(), encode);
     SetWindowTextW(window_, title);
 }
 
 void VideoWindow::update_frame_age(double age_ms) noexcept {
     frame_age_ms_ = (std::max)(age_ms, 0.0);
+}
+
+void VideoWindow::update_host_encode_time(std::uint32_t encode_time_us) noexcept {
+    host_encode_time_us_ = encode_time_us;
 }
 
 void VideoWindow::update_weak_network_status(bool rtp_received, std::uint32_t host_target_bps,
