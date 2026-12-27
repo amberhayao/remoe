@@ -1,5 +1,6 @@
 #include "clipboard.h"
 
+#include "clipboard_privacy.h"
 #include "protocol.h"
 
 #include <Windows.h>
@@ -18,6 +19,36 @@ bool open_clipboard_with_retry() {
     return false;
 }
 
+// See Microsoft Win32 "Cloud Clipboard and Clipboard History Formats".
+// The legacy viewer marker is also used by applications such as KeePass.
+bool opened_clipboard_allows_text_sync() {
+    const clipboard_detail::PrivacyFormats formats{
+        RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"),
+        RegisterClipboardFormatW(L"Clipboard Viewer Ignore"),
+        RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"),
+        RegisterClipboardFormatW(L"CanUploadToCloudClipboard"),
+    };
+    return clipboard_detail::allows_text_sync(formats,
+        [](UINT previous) -> std::optional<UINT> {
+            SetLastError(ERROR_SUCCESS);
+            const UINT next = EnumClipboardFormats(previous);
+            if (!next && GetLastError() != ERROR_SUCCESS) return std::nullopt;
+            return next;
+        },
+        [](UINT format) -> std::optional<std::uint32_t> {
+            const HGLOBAL data = GetClipboardData(format);
+            // GlobalAlloc can round the allocation up; only the first DWORD is meaningful.
+            if (!data || GlobalSize(data) < sizeof(DWORD)) return std::nullopt;
+            const void* bytes = GlobalLock(data);
+            if (!bytes) return std::nullopt;
+            DWORD value = 0;
+            std::memcpy(&value, bytes, sizeof(value));
+            SetLastError(ERROR_SUCCESS);
+            if (!GlobalUnlock(data) && GetLastError() != ERROR_SUCCESS) return std::nullopt;
+            return static_cast<std::uint32_t>(value);
+        });
+}
+
 } // namespace
 
 std::optional<std::string> read_clipboard_text() {
@@ -27,6 +58,7 @@ std::optional<std::string> read_clipboard_text() {
     struct ClipboardCloser {
         ~ClipboardCloser() { CloseClipboard(); }
     } closer;
+    if (!opened_clipboard_allows_text_sync()) return std::nullopt;
     HANDLE data = GetClipboardData(CF_UNICODETEXT);
     if (!data) return std::nullopt;
     const auto* text = static_cast<const wchar_t*>(GlobalLock(data));
