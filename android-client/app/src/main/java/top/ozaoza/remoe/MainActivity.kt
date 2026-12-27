@@ -117,6 +117,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var scaleInput: EditText
     private lateinit var qualityInput: EditText
     private lateinit var rateControlButton: Button
+    private lateinit var weakNetworkCheck: CheckBox
+    private lateinit var dynamicResolutionCheck: CheckBox
     private lateinit var statusView: TextView
     private lateinit var diagnosticsView: TextView
     private lateinit var connectButton: Button
@@ -405,6 +407,7 @@ class MainActivity : ComponentActivity() {
                 renderRateControl()
             }
         }
+        val networkChoices = buildNetworkChoices()
         renderRateControl()
         statusView = textView(15f, Color.WHITE).apply { typeface = Typeface.DEFAULT_BOLD }
         diagnosticsView = textView(11f, Color.rgb(205, 214, 228)).apply {
@@ -459,6 +462,7 @@ class MainActivity : ComponentActivity() {
             addView(primaryVideoSettings, matchWrap())
             addView(qualityVideoSettings, matchWrap(top = 8))
             addView(receiveAudioCheck, matchWrap(top = 4))
+            addView(networkChoices, matchWrap(top = 8))
             addView(secondaryButton("").also(sessionSettings::attach), matchWrap(top = 8))
         }
         val actions = LinearLayout(this).apply {
@@ -998,6 +1002,8 @@ class MainActivity : ComponentActivity() {
         sessionVideoSettings = videoSettings
         val config = videoSettings.toClientConfig()
         val videoCodecPreference = sessionSettings.load().videoCodecPreference
+        val weakNetwork = videoSettingsStore.weakNetwork
+        val dynamicResolution = videoSettingsStore.dynamicResolution
         videoSettingsStore.save(videoSettings)
         diagnosticsView.text = "log: ${app.diagnosticLog.path()}"
         updateConnectionControls(busy = true)
@@ -1023,6 +1029,8 @@ class MainActivity : ComponentActivity() {
                             audioBitrateKbps = videoSettings.audioBitrateKbps,
                             receiveAudio = receiveAudio,
                             videoCodecPreference = videoCodecPreference,
+                            weakNetwork = weakNetwork,
+                            dynamicResolution = dynamicResolution,
                             diagnostics = app.diagnosticLog,
                             observer = sessionObserver(generation),
                         )
@@ -1697,11 +1705,35 @@ class MainActivity : ComponentActivity() {
             marginStart = dp(start)
         }
 
+    private fun buildNetworkChoices(): LinearLayout {
+        fun choice(label: String, saved: Boolean, save: (Boolean) -> Unit) = CheckBox(this).apply {
+            text = label
+            isChecked = saved
+            setTextColor(Color.rgb(225, 232, 240))
+            setOnCheckedChangeListener { _, checked -> save(checked) }
+        }
+        weakNetworkCheck = choice("弱网优先", videoSettingsStore.weakNetwork) {
+            videoSettingsStore.weakNetwork = it
+        }
+        dynamicResolutionCheck = choice("动态分辨率（AV1）", videoSettingsStore.dynamicResolution) {
+            videoSettingsStore.dynamicResolution = it
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(weakNetworkCheck, weightedColumn())
+            addView(dynamicResolutionCheck, weightedColumn(start = 8))
+        }
+    }
+
     private fun renderRateControl() {
         val fixedQuality = selectedRateControl == VideoRateControl.FIXED_QUALITY
         rateControlButton.text = if (fixedQuality) "固定质量" else "CBR"
         qualityInput.isEnabled = fixedQuality
         qualityInput.alpha = if (fixedQuality) 1f else 0.45f
+        for (choice in listOf(weakNetworkCheck, dynamicResolutionCheck)) {
+            choice.isEnabled = !fixedQuality
+            choice.alpha = if (fixedQuality) 0.45f else 1f
+        }
     }
 
     private fun setPerformanceStatsVisible(visible: Boolean) {

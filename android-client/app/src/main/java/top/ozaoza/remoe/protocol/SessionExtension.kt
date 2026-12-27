@@ -4,7 +4,9 @@ package top.ozaoza.remoe.protocol
 internal enum class SessionExtension(private val key: String) {
     TEXT_EDITS("x-remoe-text-edits"),
     CLIPBOARD_HISTORY("x-remoe-clipboard-history"),
-    DISPLAYS("x-remoe-displays");
+    DISPLAYS("x-remoe-displays"),
+    WEAK_NETWORK("x-remoe-weak-network"),
+    ADAPTIVE_RESOLUTION("x-remoe-adaptive-resolution");
 
     private val prefix = "a=$key:"
     private val attribute = "${prefix}1"

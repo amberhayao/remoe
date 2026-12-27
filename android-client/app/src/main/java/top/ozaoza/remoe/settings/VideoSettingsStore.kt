@@ -34,6 +34,14 @@ data class VideoConnectionSettings(
 class VideoSettingsStore(context: Context) {
     private val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
 
+    var weakNetwork: Boolean
+        get() = preferences.getBoolean("weak_network", false)
+        set(value) { preferences.edit().putBoolean("weak_network", value).apply() }
+
+    var dynamicResolution: Boolean
+        get() = preferences.getBoolean("dynamic_resolution", false)
+        set(value) { preferences.edit().putBoolean("dynamic_resolution", value).apply() }
+
     fun load(): VideoConnectionSettings = runCatching {
         VideoConnectionSettings(
             fps = preferences.getInt(KEY_FPS, 60),

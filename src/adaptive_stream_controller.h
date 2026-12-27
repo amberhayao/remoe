@@ -38,7 +38,10 @@ public:
         std::uint64_t dropped_batches = 0;
     };
 
-    AdaptiveStreamController(std::uint32_t maximum_bitrate_bps, std::uint32_t maximum_fps);
+    enum class Policy { Standard, WeakNetwork };
+
+    AdaptiveStreamController(std::uint32_t maximum_bitrate_bps, std::uint32_t maximum_fps,
+                             Policy policy = Policy::Standard);
 
     [[nodiscard]] Decision initial_decision() const;
     void observe_network(const NetworkFeedback& feedback, Clock::time_point now = Clock::now());
@@ -56,6 +59,7 @@ private:
     [[nodiscard]] std::chrono::milliseconds pacing_interval_locked() const;
 
     mutable std::mutex mutex_;
+    const Policy policy_;
     const std::uint32_t maximum_bitrate_bps_;
     const std::uint32_t maximum_fps_;
     const std::uint32_t minimum_bitrate_bps_;

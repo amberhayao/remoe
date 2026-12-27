@@ -63,6 +63,8 @@ class RtcSession(
     private val audioBitrateKbps: Int = 96,
     private val receiveAudio: Boolean = false,
     private val videoCodecPreference: VideoCodecPreference = VideoCodecPreference.AUTOMATIC,
+    private val weakNetwork: Boolean = false,
+    private val dynamicResolution: Boolean = false,
 ) {
     interface Observer {
         fun onStatus(message: String)
@@ -420,6 +422,10 @@ class RtcSession(
                         add(SessionExtension.TEXT_EDITS)
                         if (clipboardTextEnabled) add(SessionExtension.CLIPBOARD_HISTORY)
                         add(SessionExtension.DISPLAYS)
+                        addAll(videoAdaptationExtensions(
+                            clientConfig.rateControl, weakNetwork, dynamicResolution,
+                            video.payloads.any { it.codec == VideoCodec.AV1 },
+                        ))
                     }
                     val signaledSdp = SessionExtension.offer(StreamStatusCodec.advertiseInSdp(video.signaledSdp), enabled)
                     offeredExtensions = enabled.intersect(SessionExtension.advertised(signaledSdp))
@@ -786,7 +792,8 @@ class RtcSession(
         if (stopped) return
         remoteSdpObserver = null
         streamStatusV12Agreed = streamStatusV12
-        agreedExtensions = extensions
+        agreedExtensions = if (videoCodec == VideoCodec.AV1) extensions
+            else extensions - SessionExtension.ADAPTIVE_RESOLUTION
         negotiatedVideoCodec = videoCodec
         remoteDescriptionSet = true
         val candidates = pendingCandidates.toList()

@@ -1,4 +1,5 @@
 #include "adaptive_stream_controller.h"
+#include "session_extension.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -65,6 +66,52 @@ int main() {
         const auto early = delay.take_decision();
         if (!early || early->media_bitrate_bps != 13'600'000)
             throw std::runtime_error("delay estimate ignored before loss");
+        using Policy = Controller::Policy;
+        for (const bool queue : {false, true}) {
+            Controller weak(20'000'000, 60, Policy::WeakNetwork);
+            weak.observe_network(delivery, start);
+            if (weak.take_decision()) throw std::runtime_error("weak mode used the delivery estimate");
+            auto loss = delivery;
+            loss.loss_fraction = 0.08;
+            weak.observe_network(loss, start);
+            const auto decision = weak.take_decision();
+            if (!decision || decision->media_bitrate_bps != 17'000'000)
+                throw std::runtime_error("weak mode did not use receiver loss");
+            Controller::NetworkFeedback clean;
+            clean.receiver_report = true;
+            weak.observe_network(clean, start + 4s);
+            weak.observe_network(clean, start + 5s);
+            if (queue) {
+                Controller::LocalFeedback queued;
+                queued.queue_delay_ms = 40.0;
+                weak.observe_local(queued, start + 5s + 50ms);
+                weak.observe_local({}, start + 5s + 100ms);
+            } else {
+                Controller::NetworkFeedback nack;
+                nack.nack_packets = 1;
+                weak.observe_network(nack, start + 5s + 50ms);
+            }
+            weak.observe_network(clean, start + 6s);
+            weak.observe_network(clean, start + 7s);
+            if (weak.take_decision()) throw std::runtime_error("weak mode restored rate across recent pressure");
+            weak.observe_network(clean, start + 8s);
+            if (const auto recovered = weak.take_decision(); !recovered || recovered->media_bitrate_bps <= 17'000'000)
+                throw std::runtime_error("weak mode did not recover after three new clean reports");
+        }
+
+        using Extension = remoe::SessionExtension;
+        constexpr Extension handlers[]{Extension::WeakNetwork, Extension::AdaptiveResolution};
+        const std::string weak_offer[]{"x-remoe-weak-network:1"};
+        const std::string resize_offer[]{"x-remoe-adaptive-resolution:1"};
+        const std::string both[]{weak_offer[0], resize_offer[0]};
+        const std::string conflict[]{weak_offer[0], "x-remoe-weak-network:2", resize_offer[0]};
+        if (remoe::accepted_control_extensions(weak_offer, handlers) != static_cast<unsigned>(Extension::WeakNetwork) ||
+            remoe::accepted_control_extensions(resize_offer, handlers) != static_cast<unsigned>(Extension::AdaptiveResolution) ||
+            remoe::accepted_control_extensions(both, handlers) != (16u | 32u) ||
+            remoe::accepted_control_extensions(conflict, handlers) != static_cast<unsigned>(Extension::AdaptiveResolution) ||
+            remoe::accepted_control_extensions({}, handlers) || remoe::accepted_control_extensions(both, {}))
+            throw std::runtime_error("video adaptation options were not negotiated independently");
+
         Controller jitter(20'000'000, 60);
         Controller::NetworkFeedback sample;
         sample.round_trip_time = 20ms;

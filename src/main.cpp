@@ -1192,6 +1192,7 @@ int run(const Options& options) {
         remoe::WebRtcTransport::Callbacks control_callbacks;
         control_callbacks.allow_system_audio_send = options.send_system_audio;
         control_callbacks.control_extensions.push_back(remoe::SessionExtension::TextEdits);
+        control_callbacks.control_extensions.push_back(remoe::SessionExtension::WeakNetwork);
         // An Android peer must know which v11 file protocol this host understands
         // before it sets the existing FCLP flag. This does not opt a client in.
         control_callbacks.control_extensions.push_back(remoe::SessionExtension::FileClipboard);
@@ -1199,6 +1200,7 @@ int run(const Options& options) {
             control_callbacks.control_extensions.push_back(remoe::SessionExtension::ClipboardHistory);
         }
 #if !defined(REMOE_GDI_CAPTURE_HOST)
+        control_callbacks.control_extensions.push_back(remoe::SessionExtension::AdaptiveResolution);
         if (!display_locked) {
             control_callbacks.control_extensions.push_back(remoe::SessionExtension::Displays);
         }
@@ -1625,8 +1627,11 @@ int run(const Options& options) {
         std::chrono::milliseconds pacing_interval{2};
         if (!low_latency_video &&
             settings.rate_control == remoe::protocol::VideoRateControl::Cbr) {
+            using Policy = remoe::AdaptiveStreamController::Policy;
+            const auto policy = control_channel->supports_extension(remoe::SessionExtension::WeakNetwork)
+                ? Policy::WeakNetwork : Policy::Standard;
             auto controller = std::make_shared<remoe::AdaptiveStreamController>(
-                settings.bitrate_bps, settings.fps);
+                settings.bitrate_bps, settings.fps, policy);
             const auto initial = controller->initial_decision();
             working_bitrate_bps = initial.media_bitrate_bps;
             pacing_bitrate_bps = initial.pacing_bitrate_bps;
@@ -1664,6 +1669,9 @@ int run(const Options& options) {
 #if !defined(REMOE_GDI_CAPTURE_HOST)
         remoe::ResolutionLadder resolution({encoded_width, encoded_height}, settings.bitrate_bps);
         auto resolution_budget = settings.bitrate_bps;
+        const bool adaptive_rtp_size = !low_latency_video && video_codec == remoe::VideoCodec::AV1 &&
+            settings.rate_control == remoe::protocol::VideoRateControl::Cbr &&
+            control_channel->supports_extension(remoe::SessionExtension::AdaptiveResolution);
 #endif
 
         const auto create_session_encoder = [&](std::uint32_t width, std::uint32_t height) {
@@ -2461,22 +2469,55 @@ int run(const Options& options) {
 #endif
                     }
 #if !defined(REMOE_GDI_CAPTURE_HOST)
-                    // Only a peer that acknowledged the repair extension can
-                    // reset its AV1 decoder at an in-session sequence change.
-                    if (!encoder_recovery.needs_key_frame() &&
-                        video_codec == remoe::VideoCodec::AV1 && control_channel->has_video_repair()) {
-                        if (const auto size = resolution.poll(resolution_budget, now)) {
+                    // The native decoder uses the repair path. A standard RTP
+                    // peer can instead opt in to in-band AV1 sequence changes.
+                    const bool native_resize = video_codec == remoe::VideoCodec::AV1 && control_channel->has_video_repair();
+                    const bool rtp_resize = adaptive_rtp_size && !native_resize && !pending_display &&
+                        !capture_recovery.recovering() && pacing.queued_packets == 0;
+                    if (!encoder_recovery.needs_key_frame() && (native_resize || rtp_resize)) {
+                        const auto resize_budget = native_resize ? resolution_budget : working_bitrate_bps;
+                        if (const auto size = resolution.poll(resize_budget, now)) {
                             try {
                                 std::lock_guard lock(input_mutex);
                                 auto candidate = remoe::try_encoder_backends(encoder->backend(), [&](auto backend) {
                                     return create_replacement_encoder(backend, capture->device(), size->width, size->height);
                                 }, report_encoder_fallback);
                                 capture->use_device(candidate->device());
+                                std::vector<remoe::EncodedVideoFrame> first_packets;
+                                auto timestamp = std::uint64_t{0};
+                                if (rtp_resize) {
+                                    // Reopen duplication to get an initial frame even on a static desktop.
+                                    // Keep the old encoder if capture or the new AV1 sequence is not ready.
+                                    capture->release_duplication();
+                                    if (capture->acquire_frame(candidate->input_texture(), size->width, size->height,
+                                            std::chrono::milliseconds(200)) != remoe::CaptureResult::Frame) {
+                                        candidate->discard_input();
+                                        throw std::runtime_error("adaptive resize did not produce a first frame");
+                                    }
+                                    timestamp = static_cast<std::uint64_t>(std::chrono::duration_cast<
+                                        std::chrono::microseconds>(Clock::now() - epoch).count());
+                                    first_packets = candidate->encode(true);
+                                    if (first_packets.empty() || !first_packets.front().key_frame ||
+                                            remoe::av1_sequence_header(first_packets.front().data).empty()) {
+                                        throw std::runtime_error("adaptive resize did not produce an AV1 sequence with a key frame");
+                                    }
+                                }
                                 encoder.swap(candidate);
                                 encoded_width = size->width;
                                 encoded_height = size->height;
                                 resolution.applied();
-                                key_frame_requested = true;
+                                if (rtp_resize) {
+                                    first_input = false;
+                                    for (const auto& packet : first_packets) {
+                                        if (send_packet(*control_channel, packet, timestamp) != VideoSendResult::Sent) {
+                                            session_running = false;
+                                            break;
+                                        }
+                                    }
+                                    if (!session_running) break;
+                                } else {
+                                    key_frame_requested = true;
+                                }
                                 std::cout << "Adaptive AV1 resolution: " << encoded_width
                                           << 'x' << encoded_height << '\n';
                             } catch (const std::exception& error) {

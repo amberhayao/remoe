@@ -21,8 +21,8 @@ std::uint32_t scaled_bitrate(std::uint32_t bitrate, double factor) {
 } // namespace
 
 AdaptiveStreamController::AdaptiveStreamController(std::uint32_t maximum_bitrate_bps,
-                                                   std::uint32_t maximum_fps)
-    : maximum_bitrate_bps_(maximum_bitrate_bps), maximum_fps_(maximum_fps),
+                                                   std::uint32_t maximum_fps, Policy policy)
+    : policy_(policy), maximum_bitrate_bps_(maximum_bitrate_bps), maximum_fps_(maximum_fps),
       minimum_bitrate_bps_((std::min)(maximum_bitrate_bps, kAbsoluteMinimumBitrate)),
       current_bitrate_bps_(maximum_bitrate_bps), capture_fps_(maximum_fps) {}
 
@@ -45,6 +45,7 @@ void AdaptiveStreamController::observe_network(const NetworkFeedback& feedback,
     // Several small RTCP NACKs can describe the same burst as one large
     // compound report. Count in a short window, not per callback.
     if (feedback.nack_packets) {
+        if (policy_ == Policy::WeakNetwork) clean_reports_ = 0;
         if (!nack_packets_ || now - nack_window_start_ >= 250ms) {
             nack_window_start_ = now;
             nack_packets_ = 0;
@@ -65,7 +66,7 @@ void AdaptiveStreamController::observe_network(const NetworkFeedback& feedback,
         high_rtt_samples_ = inflated ? high_rtt_samples_ + 1 : 0;
     }
 
-    if (feedback.delay_overuse && feedback.delivered_bps) {
+    if (policy_ != Policy::WeakNetwork && feedback.delay_overuse && feedback.delivered_bps) {
         // Delay growth precedes loss. Use the delivery estimate only on
         // overuse: an idle desktop must not cap the next burst of motion.
         const double ratio = static_cast<double>(feedback.delivered_bps) / current_bitrate_bps_;
@@ -106,6 +107,7 @@ void AdaptiveStreamController::observe_local(const LocalFeedback& feedback,
     const auto previous_interval = pacing_interval_locked();
     queue_delay_ms_ = (std::max)(0.0, feedback.queue_delay_ms);
     scheduler_lateness_ms_ = (std::max)(0.0, feedback.scheduler_lateness_ms);
+    if (policy_ == Policy::WeakNetwork && queue_delay_ms_ >= 40.0) clean_reports_ = 0;
     if (feedback.dropped_batches > previous_dropped_batches_) {
         previous_dropped_batches_ = feedback.dropped_batches;
         reduce_locked(now, 0.85, true, "bounded pacer queue dropped a video frame");
