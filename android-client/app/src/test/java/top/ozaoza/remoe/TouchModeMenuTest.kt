@@ -101,6 +101,52 @@ class TouchModeMenuTest {
     }
 
     @Test
+    fun freePanIsOptInAndRecommendedSettingsRestoreTheDefault() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            var activity = controller.get()
+            fun openSettings(): AlertDialog {
+                val panel = activity.findViewById<ViewGroup>(android.R.id.content)
+                    .descendants.filterIsInstance<Button>().single { it.text == "手势与画面" && it.isShown }
+                assertTrue(panel.performClick())
+                return ShadowAlertDialog.getLatestAlertDialog()
+            }
+            fun AlertDialog.freePan() = findViewById<ViewGroup>(android.R.id.content)
+                .descendants.filterIsInstance<CheckBox>().single { it.text == "直触可自由平移画面" }
+
+            openSettings().apply {
+                assertFalse(freePan().isChecked)
+                freePan().performClick()
+                getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(RemoteControlSettings.load(activity).freePan)
+
+            openSettings().apply {
+                assertFalse(freePan().isChecked)
+                freePan().performClick()
+                getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(RemoteControlSettings.load(activity).freePan)
+
+            controller.recreate()
+            activity = controller.get()
+            openSettings().apply {
+                assertTrue(freePan().isChecked)
+                getButton(AlertDialog.BUTTON_NEUTRAL).performClick()
+                assertFalse(freePan().isChecked)
+                assertTrue(RemoteControlSettings.load(activity).freePan)
+                getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(RemoteControlSettings.load(activity).freePan)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
     fun temporaryInviteIsSeparateFromDiagnosticsAndClearedOnCollapse() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         try {

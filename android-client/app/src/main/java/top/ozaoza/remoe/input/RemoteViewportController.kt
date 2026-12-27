@@ -17,6 +17,14 @@ class RemoteViewportController(
 
     fun panOffset() = ViewportTransform.Point(transform.translationX, transform.translationY)
 
+    internal fun setFreePan(enabled: Boolean): Boolean {
+        val margin = if (enabled) 48f * inputView.resources.displayMetrics.density else null
+        if (transform.freePanMarginPx == margin) return false
+        transform.freePanMarginPx = margin
+        onLayoutChanged()
+        return true
+    }
+
     fun restorePan(offset: ViewportTransform.Point): Boolean =
         panBy(offset.x - transform.translationX, offset.y - transform.translationY)
 

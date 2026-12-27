@@ -24,6 +24,7 @@ internal data class RemoteControlSettings(
     val classicTrackpad: Boolean = false,
     val orientation: RemoteOrientation = RemoteOrientation.AUTO,
     val cursorPercent: Int = 100,
+    val freePan: Boolean = false,
 ) {
     fun save(context: Context) {
         context.getSharedPreferences("remote_input", Context.MODE_PRIVATE).edit {
@@ -32,6 +33,7 @@ internal data class RemoteControlSettings(
             putBoolean("classic_trackpad", classicTrackpad)
             putString("orientation", orientation.name)
             putInt("cursor_percent", cursorPercent)
+            putBoolean("free_pan", freePan)
         }
     }
 
@@ -50,6 +52,7 @@ internal data class RemoteControlSettings(
                 cursorPercent = saved.getInt("cursor_percent",
                     video.getInt("virtual_cursor_scale_percent", 100),
                 ).coerceIn(50, 200),
+                freePan = saved.getBoolean("free_pan", false),
             )
         }
     }
@@ -100,6 +103,12 @@ internal fun showControlSettings(
         body.addView(this)
     }
     label("默认长按松开右击，长按后移动拖拽。双指捏合缩放，选择「适应窗口」复位。")
+    val freePan = CheckBox(context).apply {
+        text = "直触可自由平移画面"
+        isChecked = current.freePan
+        body.addView(this)
+    }
+    label("缩小或适应窗口时也能拖动画面，始终保留可拖回的可见部分。")
     val wheel = slider(1, 12, current.scrollStep) { "滚轮速度  $it / 12" }
     val cursor = slider(50, 200, current.cursorPercent) { "指针大小  $it%" }
     label("远程画面方向（不改变电脑显示设置）")
@@ -124,14 +133,19 @@ internal fun showControlSettings(
         .setPositiveButton("应用") { _, _ ->
             val direction = directions.findViewById<RadioButton>(directions.checkedRadioButtonId)
             onSave(RemoteControlSettings(
-                direct.isChecked, wheel.progress, classic.isChecked,
-                direction.tag as RemoteOrientation, cursor.progress,
+                direct = direct.isChecked,
+                scrollStep = wheel.progress,
+                classicTrackpad = classic.isChecked,
+                orientation = direction.tag as RemoteOrientation,
+                cursorPercent = cursor.progress,
+                freePan = freePan.isChecked,
             ))
         }
         .show().apply {
             getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
                 direct.isChecked = true
                 classic.isChecked = false
+                freePan.isChecked = false
                 wheel.progress = 3
                 cursor.progress = 100
                 directions.check(directions.getChildAt(0).id)

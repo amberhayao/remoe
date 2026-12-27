@@ -95,11 +95,18 @@ class RemoteTouchController(
         return true
     }
 
-    fun setDirectInput(enabled: Boolean) {
-        if (engine.inDirectMode == enabled) return
-        gestureAccepted = false
-        panBeforeTouch = null
-        engine.setDirectInput(enabled)
+    fun setDirectInput(enabled: Boolean, freePan: Boolean = false) {
+        val modeChanged = engine.inDirectMode != enabled
+        if (modeChanged) {
+            gestureAccepted = false
+            panBeforeTouch = null
+            engine.setDirectInput(enabled)
+        }
+        // Keep trackpad pan/scroll routing unchanged, even if direct-touch free pan is saved.
+        if (viewport.setFreePan(enabled && freePan)) {
+            if (!modeChanged) cancel()
+            engine.refreshPointer()
+        }
     }
 
     fun cancel() {

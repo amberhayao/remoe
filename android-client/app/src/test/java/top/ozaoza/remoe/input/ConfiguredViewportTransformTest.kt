@@ -3,6 +3,7 @@ package top.ozaoza.remoe.input
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConfiguredViewportTransformTest {
@@ -39,6 +40,42 @@ class ConfiguredViewportTransformTest {
         assertEquals(0f, transform.translationX, 0f)
         assertEquals(0f, transform.translationY, 0f)
         assertEquals(point(120f, 90f), transform.mapToContent(center, 240, 180, 301, 241))
+    }
+
+    @Test
+    fun freePanKeepsAMarginAtFitAndBelowFitThenReturnsToCenteredBounds() {
+        transform.freePanMarginPx = 48f
+        assertTrue(transform.panBy(1e5f, -1e5f, 240, 180, 301, 241))
+        assertEquals(222.5f, transform.translationX, 0.001f)
+        assertEquals(-162.5f, transform.translationY, 0.001f)
+
+        transform.zoomBy(0.01f, point(150.5f, 120.5f), point(0f, 0f), 240, 180, 301, 241)
+        assertEquals(0.35f, transform.scale, 0f)
+        assertTrue(transform.panBy(-1e5f, 1e5f, 240, 180, 301, 241))
+        assertEquals(-144.5f, transform.translationX, 0.001f)
+        assertEquals(104f, transform.translationY, 0.001f)
+
+        transform.freePanMarginPx = null
+        transform.clamp(240, 180, 301, 241)
+        assertEquals(0.35f, transform.scale, 0f)
+        assertEquals(0f, transform.translationX, 0f)
+        assertEquals(0f, transform.translationY, 0f)
+        assertFalse(transform.panBy(5f, 7f, 240, 180, 301, 241))
+    }
+
+    @Test
+    fun disablingFreePanAtHighZoomRestoresEdgeAlignmentWithoutResettingZoom() {
+        transform.freePanMarginPx = 48f
+        transform.zoomBy(2f, point(150.5f, 120.5f), point(0f, 0f), 240, 180, 301, 241)
+        assertTrue(transform.panBy(1e5f, -1e5f, 240, 180, 301, 241))
+        assertEquals(342.5f, transform.translationX, 0.001f)
+        assertEquals(-252.5f, transform.translationY, 0.001f)
+
+        transform.freePanMarginPx = null
+        transform.clamp(240, 180, 301, 241)
+        assertEquals(2f, transform.scale, 0f)
+        assertEquals(89.5f, transform.translationX, 0.001f)
+        assertEquals(-59.5f, transform.translationY, 0.001f)
     }
 
     private fun point(x: Float, y: Float) = ViewportTransform.Point(x, y)

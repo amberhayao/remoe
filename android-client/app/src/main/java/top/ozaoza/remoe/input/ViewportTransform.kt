@@ -15,6 +15,7 @@ class ViewportTransform(
         private set
     var translationY: Float = 0f
         private set
+    internal var freePanMarginPx: Float? = null
 
     init {
         require(maximumScale.isFinite() && maximumScale > 1f)
@@ -57,7 +58,9 @@ class ViewportTransform(
         viewportWidth: Int,
         viewportHeight: Int,
     ): Boolean {
-        if (scale <= 1f || !validSizes(contentWidth, contentHeight, viewportWidth, viewportHeight)) {
+        if ((freePanMarginPx == null && scale <= 1f) ||
+            !validSizes(contentWidth, contentHeight, viewportWidth, viewportHeight)
+        ) {
             return false
         }
         translationX += deltaX
@@ -118,15 +121,22 @@ class ViewportTransform(
         viewportHeight: Int,
     ) {
         if (!validSizes(contentWidth, contentHeight, viewportWidth, viewportHeight)) return
-        if (scale <= 1f) {
+        val margin = freePanMarginPx
+        if (margin == null && scale <= 1f) {
             translationX = 0f
             translationY = 0f
             return
         }
-        val maxX = max(0f, (contentWidth * scale - viewportWidth) / 2f)
-        val maxY = max(0f, (contentHeight * scale - viewportHeight) / 2f)
+        val maxX = panLimit(contentWidth * scale, viewportWidth.toFloat(), margin)
+        val maxY = panLimit(contentHeight * scale, viewportHeight.toFloat(), margin)
         translationX = translationX.coerceIn(-maxX, maxX)
         translationY = translationY.coerceIn(-maxY, maxY)
+    }
+
+    private fun panLimit(drawn: Float, frame: Float, margin: Float?): Float {
+        if (margin == null) return max(0f, (drawn - frame) / 2f)
+        // Clamp by visible overlap, not by edge alignment. A very thin picture stays visible.
+        return (drawn + frame) / 2f - minOf(margin, drawn, frame)
     }
 
     private fun validSizes(

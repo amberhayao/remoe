@@ -62,6 +62,77 @@ class RemoteTouchFitTest {
         assertTrue(fixture.events.isEmpty())
     }
 
+    @Test
+    fun freePanMovesTheFittedDesktopAndOnlyRealTapsSendInput() = withController { fixture ->
+        fun swipe() {
+            assertTrue(fixture.send(MotionEvent.ACTION_DOWN, 150f to 120f))
+            assertTrue(fixture.send(MotionEvent.ACTION_MOVE, 700f to 120f))
+            assertTrue(fixture.send(MotionEvent.ACTION_UP, 700f to 120f))
+        }
+
+        fixture.controller.setDirectInput(true)
+        swipe()
+        assertEquals(0f, fixture.content.translationX, 0f)
+        assertTrue(fixture.events.isEmpty())
+
+        fixture.controller.setDirectInput(true, freePan = true)
+        fixture.draws.clear()
+        swipe()
+        val margin = (48f * fixture.content.resources.displayMetrics.density).coerceAtMost(240f)
+        val translation = (301f + 240f) / 2f - margin
+        assertEquals(translation, fixture.content.translationX, 0.001f)
+        assertEquals(1f, fixture.content.scaleX, 0f)
+        assertEquals(149.5f + translation, fixture.draws.last().first, 0.01f)
+        assertTrue(fixture.events.isEmpty())
+
+        // The shifted desktop owns its visible pixels, but the new black area is not clickable.
+        assertFalse(fixture.send(MotionEvent.ACTION_DOWN, 12f to 120f))
+        assertFalse(fixture.send(MotionEvent.ACTION_UP, 12f to 120f))
+        assertTrue(fixture.events.isEmpty())
+        val videoLeft = 30f + translation
+        assertTrue(fixture.send(MotionEvent.ACTION_DOWN, videoLeft to 30f))
+        assertTrue(fixture.send(MotionEvent.ACTION_UP, videoLeft to 30f))
+        val move = fixture.events.single { it.type == InputType.MOUSE_MOVE }
+        assertEquals(0, move.value1)
+        assertEquals(0, move.value2)
+        assertEquals(listOf(InputType.MOUSE_MOVE, InputType.MOUSE_LEFT, InputType.MOUSE_LEFT),
+            fixture.events.map { it.type })
+
+        fixture.events.clear()
+        fixture.draws.clear()
+        fixture.controller.setDirectInput(true, freePan = false)
+        assertEquals(0f, fixture.content.translationX, 0f)
+        assertEquals(30f to 30f, fixture.draws.single())
+        assertTrue(fixture.events.isEmpty())
+    }
+
+    @Test
+    fun aSecondFingerRestoresThePreGestureOffsetAndTrackpadStillScrollsAtFit() = withController { fixture ->
+        fixture.controller.setDirectInput(true, freePan = true)
+        assertTrue(fixture.send(MotionEvent.ACTION_DOWN, 120f to 100f))
+        assertTrue(fixture.send(MotionEvent.ACTION_MOVE, 180f to 100f))
+        assertEquals(60f, fixture.content.translationX, 0.001f)
+        assertTrue(fixture.send(secondFingerDown, 180f to 100f, 220f to 100f))
+        assertEquals(0f, fixture.content.translationX, 0f)
+        assertTrue(fixture.send(MotionEvent.ACTION_CANCEL, 180f to 100f, 220f to 100f))
+        assertTrue(fixture.events.isEmpty())
+
+        assertTrue(fixture.send(MotionEvent.ACTION_DOWN, 120f to 100f))
+        assertTrue(fixture.send(MotionEvent.ACTION_MOVE, 180f to 100f))
+        assertTrue(fixture.send(MotionEvent.ACTION_UP, 180f to 100f))
+        assertEquals(60f, fixture.content.translationX, 0.001f)
+        fixture.controller.setDirectInput(false, freePan = true)
+        assertEquals(0f, fixture.content.translationX, 0f)
+        assertTrue(fixture.events.isEmpty())
+
+        assertTrue(fixture.send(MotionEvent.ACTION_DOWN, 110f to 80f))
+        assertTrue(fixture.send(secondFingerDown, 110f to 80f, 190f to 80f))
+        assertTrue(fixture.send(MotionEvent.ACTION_MOVE, 110f to 150f, 190f to 150f))
+        assertTrue(fixture.send(MotionEvent.ACTION_CANCEL, 110f to 150f, 190f to 150f))
+        assertEquals(0f, fixture.content.translationY, 0f)
+        assertEquals(InputType.MOUSE_WHEEL, fixture.events.single().type)
+    }
+
     private fun withController(action: (Fixture) -> Unit) {
         val fixture = Fixture()
         try {

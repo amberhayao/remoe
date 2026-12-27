@@ -1500,7 +1500,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun RemoteTouchController.applyControls() {
-        setDirectInput(controls.direct)
+        setDirectInput(controls.direct, freePan = controls.freePan)
         configureGestures(controls.scrollStep, controls.classicTrackpad)
     }
 
