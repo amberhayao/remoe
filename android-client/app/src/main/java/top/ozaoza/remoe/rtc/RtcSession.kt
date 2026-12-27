@@ -26,7 +26,10 @@ import top.ozaoza.remoe.protocol.ClientConfigCodec
 import top.ozaoza.remoe.protocol.ClipboardCodec
 import top.ozaoza.remoe.protocol.ClipboardText
 import top.ozaoza.remoe.protocol.InputEventCodec
+import top.ozaoza.remoe.protocol.DisplayCatalog
+import top.ozaoza.remoe.protocol.DisplayMode
 import top.ozaoza.remoe.protocol.InputType
+import top.ozaoza.remoe.protocol.SessionDisplayCodec
 import top.ozaoza.remoe.protocol.Protocol
 import top.ozaoza.remoe.protocol.RemoteInputEvent
 import top.ozaoza.remoe.protocol.SignalFrame
@@ -65,11 +68,15 @@ class RtcSession(
         fun onDiagnostics(summary: String)
         fun onError(message: String, cause: SessionEnd)
         fun onClipboardChanged() = Unit
+        fun onDisplayCatalog(catalog: DisplayCatalog) = Unit
     }
 
     internal val clipboard = SessionClipboard()
     internal val hostClipboardHistory = HostClipboardHistory()
     private var pendingClipboardHistoryUnsubscribe: Int? = null
+    private val sessionDisplays = SessionDisplayState()
+    private var displayToken = 0
+    private var displayResumeToken = 0
     private val clipboardTextEnabled = clientConfig.flags and Protocol.CLIENT_FLAG_CLIPBOARD_TEXT != 0
     private val signalBuffer = SignalFrameBuffer()
     private val pendingCandidates = mutableListOf<IceCandidate>()
@@ -142,6 +149,7 @@ class RtcSession(
     @Synchronized
     fun sendInput(event: RemoteInputEvent): Boolean {
         if (stopped || !bootstrapComplete || streamHeader == null) return false
+        if (sessionDisplays.pointerPaused && event.type != InputType.KEYBOARD) return false
         if (event.type == InputType.MOUSE_MOVE) {
             // Pointer moves are absolute, so only the newest unsent position matters.
             pendingMove = event
@@ -151,6 +159,36 @@ class RtcSession(
         // Preserve ordering for button and wheel input, especially drag release.
         if (!flushPendingMove(force = true)) return false
         return sendInputNow(event)
+    }
+
+    @Synchronized
+    internal fun displayCatalog() = sessionDisplays.catalog
+
+    @Synchronized
+    internal fun requestDisplay(op: Int, a: Int = 0, b: Int = 0): Boolean {
+        if (stopped || streamHeader == null || !supportsExtension(top.ozaoza.remoe.protocol.SessionExtension.DISPLAYS) || sessionDisplays.pending != 0) return false
+        val catalog = sessionDisplays.catalog
+        if (op != SessionDisplayCodec.LIST && (catalog == null || catalog.locked || sessionDisplays.awaitingFrame != null)) return false
+        if (op == SessionDisplayCodec.SELECT && catalog?.targets?.none { it.id == a } != false) return false
+        if (op == SessionDisplayCodec.OPEN_VIRTUAL && catalog?.canOpenVirtual != true) return false
+        if (op == SessionDisplayCodec.RESIZE_VIRTUAL && catalog?.modes?.contains(DisplayMode(a, b)) != true) return false
+        if (op != SessionDisplayCodec.LIST) pendingMove = null
+        val token = ++displayToken
+        if (!sendControl(SessionDisplayCodec.request(op, token, a, b))) return false
+        sessionDisplays.requested(token, op)
+        return true
+    }
+
+    @Synchronized
+    internal fun decodedDisplayFrame(width: Int, height: Int): Int? = sessionDisplays.decoded(DisplayMode(width, height))
+
+    @Synchronized
+    internal fun displayFramePresented(generation: Int): Boolean {
+        if (stopped || sessionDisplays.awaitingFrame?.generation != generation) return false
+        val token = ++displayToken
+        if (!sendControl(SessionDisplayCodec.request(SessionDisplayCodec.RESUME, token, generation))) return false
+        displayResumeToken = token
+        return true
     }
 
     @Synchronized
@@ -482,6 +520,24 @@ class RtcSession(
                 if (supportsExtension(SessionExtension.CLIPBOARD_HISTORY) && clipboard.isAvailable() &&
                     hostClipboardHistory.receive(bytes)
                 ) observer.onClipboardChanged()
+                return
+            }
+            if (magic == SessionDisplayCodec.MAGIC) {
+                if (streamHeader != null && supportsExtension(top.ozaoza.remoe.protocol.SessionExtension.DISPLAYS)) {
+                    SessionDisplayCodec.resumed(bytes)?.let { (token, generation) ->
+                        if (token == displayResumeToken) sessionDisplays.presented(generation)
+                        return
+                    }
+                    val catalog = SessionDisplayCodec.catalog(bytes) ?: return
+                    val previousGeneration = sessionDisplays.catalog?.generation ?: 0
+                    if (sessionDisplays.receive(catalog)) {
+                        if (sessionDisplays.pointerPaused) pendingMove = null
+                        if (catalog.generation > previousGeneration) {
+                            sendControl(SessionDisplayCodec.request(SessionDisplayCodec.ARM, ++displayToken, catalog.generation))
+                        }
+                        observer.onDisplayCatalog(catalog)
+                    }
+                }
                 return
             }
             if (magic == Protocol.CLIPBOARD_MAGIC) {

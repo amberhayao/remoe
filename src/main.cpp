@@ -5,6 +5,7 @@
 #include "dd_capture_recovery.h"
 #include "desktop_capture.h"
 #include "host_display_panel.h"
+#include "managed_virtual_display.h"
 #include "video_encoder.h"
 #endif
 #include "adaptive_stream_controller.h"
@@ -24,6 +25,7 @@
 #include "input_desktop_thread.h"
 #include "host_recovery.h"
 #include "physical_display.h"
+#include "session_displays.h"
 
 #include <Windows.h>
 #include <netfw.h>
@@ -160,6 +162,8 @@ struct Options {
     std::optional<std::uint32_t> output;
     std::optional<std::uint32_t> physical_display;
     std::wstring panel_display_monitor_path;
+    bool manage_vdd = false;
+    std::wstring vdd_device;
     // Zero means the operator did not configure a server-side limit.
     std::uint32_t max_fps = 0;
     std::uint32_t max_bitrate_mbps = 0;
@@ -550,6 +554,8 @@ void print_help() {
         "Usage: " << executable << " [options]\n"
         "  --output <index>   Legacy backend-specific desktop output index (default: 0)\n"
         "  --list-displays    List active physical displays and exit; read-only, use alone\n"
+        "  --manage-vdd       DD automatic mode: manage the already installed virtual adapter\n"
+        "  --vdd-device <id>  Full Windows PnP instance ID of that virtual adapter\n"
         "  --display <index>  Select a physical display from that list instead of --output\n"
         "                     List again after a display topology change\n"
 #if !defined(REMOE_X264_HOST)
@@ -591,6 +597,7 @@ Options parse_options(int argc, char** argv) {
             continue;
         }
         if (arg == "--display-panel") continue; // Consumed by the startup UI.
+        if (arg == "--manage-vdd") { options.manage_vdd = true; continue; }
         if (arg == "--direct") { options.direct = true; continue; }
         if (arg == "--clipboard-history") { options.clipboard_history = true; continue; }
         if (arg == "--repair") {
@@ -609,6 +616,7 @@ Options parse_options(int argc, char** argv) {
         const std::string_view value(argv[++i]);
         if (arg == "--output") options.output = parse_u32(value, arg, 0, 63);
         else if (arg == "--display") options.physical_display = remoe::parse_physical_display_index(value);
+        else if (arg == "--vdd-device") options.vdd_device.assign(value.begin(), value.end());
         else if (arg == "--max-fps" || arg == "--fps") {
             options.max_fps = parse_u32(value, arg, 1, 240);
         } else if (arg == "--max-bitrate" || arg == "--bitrate") {
@@ -618,6 +626,16 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--port") options.port = static_cast<std::uint16_t>(parse_u32(value, arg, 1, 65535));
         else if (arg == "--direct-key-file") options.direct_key_file = value;
         else throw std::runtime_error("unknown option: " + std::string(arg));
+    }
+    if (options.manage_vdd != !options.vdd_device.empty() ||
+        (options.manage_vdd && !remoe::virtual_display_instance(options.vdd_device))) {
+        throw std::runtime_error("--manage-vdd requires --vdd-device with a full ROOT/SWD device instance ID");
+    }
+#if defined(REMOE_X264_HOST)
+    if (options.manage_vdd) throw std::runtime_error("--manage-vdd requires the Desktop Duplication host");
+#endif
+    if (options.manage_vdd && (options.output || options.physical_display || options.check_encoder)) {
+        throw std::runtime_error("--manage-vdd requires automatic display selection without --check-encoder");
     }
     if (options.output && options.physical_display) {
         throw std::runtime_error("--display cannot be combined with --output");
@@ -892,24 +910,48 @@ int run(const Options& options) {
 #if defined(REMOE_X264_HOST)
     std::cout << "remoe_host_x264 " << REMOE_VERSION << " (protocol v"
               << remoe::protocol::kVersion << ")\n";
-    remoe::GdiCapture capture(output, std::move(physical_monitor_path));
+    remoe::GdiCapture initial_capture(output, physical_monitor_path);
+    auto* capture = &initial_capture;
 #else
     std::cout << "remoe_host " << REMOE_VERSION << " (protocol v"
               << remoe::protocol::kVersion << ")\n";
-    remoe::DesktopCapture capture(output, std::move(physical_monitor_path));
+    const bool display_locked = options.output.has_value() || options.physical_display.has_value() ||
+                                !options.panel_display_monitor_path.empty();
+    const std::wstring vdd_instance = options.manage_vdd && !display_locked && is_process_elevated()
+        ? options.vdd_device : std::wstring{};
+    remoe::ManagedVirtualDisplay headless_vdd(vdd_instance);
+    std::unique_ptr<remoe::DesktopCapture> initial_capture;
+    try {
+        initial_capture = std::make_unique<remoe::DesktopCapture>(output, physical_monitor_path);
+    } catch (const std::exception&) {
+        if (!headless_vdd.available() || !remoe::enumerate_physical_displays().empty() || !headless_vdd.enable()) throw;
+        const auto deadline = Clock::now() + std::chrono::seconds(4);
+        while (g_running && Clock::now() < deadline) {
+            if (const auto target = headless_vdd.active()) {
+                initial_capture = std::make_unique<remoe::DesktopCapture>(output, target->monitor_path, vdd_instance);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!initial_capture) throw;
+    }
+    if (options.manage_vdd && !headless_vdd.available()) {
+        std::cerr << "Virtual display management unavailable: specify an installed indirect display adapter and run with existing permission.\n";
+    }
+    auto* capture = initial_capture.get();
 #endif
     if (options.check_encoder) {
-        const std::uint32_t width = scaled_dimension(capture.width(), 100);
-        const std::uint32_t height = scaled_dimension(capture.height(), 100);
+        const std::uint32_t width = scaled_dimension(capture->width(), 100);
+        const std::uint32_t height = scaled_dimension(capture->height(), 100);
 #if defined(REMOE_X264_HOST)
         auto encoder = remoe::create_x264_h264_encoder(width, height, 30, 8'000'000);
-        if (capture.acquire_frame(std::chrono::milliseconds(250)) != remoe::CaptureResult::Frame) {
+        if (capture->acquire_frame(std::chrono::milliseconds(250)) != remoe::CaptureResult::Frame) {
             throw std::runtime_error("GDI desktop capture failed during H.264 check");
         }
         auto frames = encoder->encode(
             std::span<const std::uint8_t>(
-                capture.pixels(), static_cast<std::size_t>(capture.stride()) * capture.height()),
-            capture.width(), capture.height(), capture.stride(), true);
+                capture->pixels(), static_cast<std::size_t>(capture->stride()) * capture->height()),
+            capture->width(), capture->height(), capture->stride(), true);
         if (frames.empty()) frames = encoder->drain();
         if (frames.empty() || frames.front().data.empty()) {
             throw std::runtime_error("x264 produced no H.264 test frame");
@@ -923,12 +965,12 @@ int run(const Options& options) {
         return 0;
 #else
         auto encoder = remoe::create_preferred_av1_encoder(
-            capture.device(), width, height, 60, 20'000'000);
-        capture.use_device(encoder->device());
+            capture->device(), width, height, 60, 20'000'000);
+        capture->use_device(encoder->device());
         auto result = remoe::CaptureResult::NoFrame;
         for (int attempt = 0; attempt < 10; ++attempt) {
             ID3D11Texture2D* texture = encoder->input_texture();
-            result = capture.acquire_frame(texture, width, height, std::chrono::milliseconds(250));
+            result = capture->acquire_frame(texture, width, height, std::chrono::milliseconds(250));
             if (result != remoe::CaptureResult::Frame) {
                 encoder->discard_input();
                 continue;
@@ -987,10 +1029,10 @@ int run(const Options& options) {
         }
     }
     std::cout << (options.physical_display ? "Physical display " : "Display output ")
-              << options.physical_display.value_or(output) << ": " << capture.width() << 'x'
-              << capture.height();
+              << options.physical_display.value_or(output) << ": " << capture->width() << 'x'
+              << capture->height();
 #if defined(REMOE_X264_HOST)
-    std::wcout << L" (GDI " << capture.device_name() << L")";
+    std::wcout << L" (GDI " << capture->device_name() << L")";
 #endif
     std::cout << "\nClient FPS limit: ";
     if (options.max_fps) std::cout << options.max_fps;
@@ -1039,6 +1081,19 @@ int run(const Options& options) {
         std::atomic<DWORD> clipboard_sequence{GetClipboardSequenceNumber()};
         std::atomic_uint32_t outbound_clipboard_sequence{0};
         std::mutex input_mutex;
+#if !defined(REMOE_X264_HOST)
+        namespace displays = remoe::display_session;
+        remoe::ManagedVirtualDisplay session_vdd(vdd_instance);
+        std::unique_ptr<remoe::DesktopCapture> selected_capture;
+        std::optional<displays::Request> display_request; // input_mutex
+        std::uint32_t display_generation = 0;            // input_mutex
+        bool display_input_paused = false;               // input_mutex
+        bool display_frame_armed = false;                 // input_mutex
+        bool display_frame_sent = false;                 // input_mutex
+        std::uint32_t display_resume_token = 0;          // input_mutex
+        bool display_target_missing = false;              // input_mutex
+        bool display_controls_ready = false;             // input_mutex
+#endif
         std::unordered_set<std::uint32_t> pressed_keys;
         std::unordered_set<remoe::protocol::InputType> pressed_buttons;
         bool injection_warning_shown = false;
@@ -1068,6 +1123,15 @@ int run(const Options& options) {
         } handshake;
 
         remoe::WebRtcTransport::Callbacks control_callbacks;
+        control_callbacks.control_extensions.push_back(remoe::SessionExtension::TextEdits);
+        if (clipboard_history_available) {
+            control_callbacks.control_extensions.push_back(remoe::SessionExtension::ClipboardHistory);
+        }
+#if !defined(REMOE_X264_HOST)
+        if (!display_locked) {
+            control_callbacks.control_extensions.push_back(remoe::SessionExtension::Displays);
+        }
+#endif
         control_callbacks.on_local_candidate = [](auto candidate) {
             if (candidate.candidate.find(" typ srflx ") != std::string::npos) {
                 std::cout << "WebRTC STUN reflexive candidate gathered\n";
@@ -1185,6 +1249,23 @@ int run(const Options& options) {
                             clipboard_history_subscription.compare_exchange_strong(id, 0);
                         }
                     }
+                    return;
+                }
+                if (remoe::display_session::matches(message)) {
+#if !defined(REMOE_X264_HOST)
+                    const auto* transport = active_transport.load();
+                    const auto command = displays::decode_request(message);
+                    if (!display_controls_ready || !transport || !command ||
+                        !transport->supports_extension(remoe::SessionExtension::Displays)) return;
+                    if (command->op == displays::Op::Arm) {
+                        if (command->a == display_generation && display_generation) display_frame_armed = true;
+                    } else if (command->op == displays::Op::Resume) {
+                        if (command->a == display_generation && display_frame_armed) display_resume_token = command->token;
+                    } else if (!display_request) {
+                        display_request = command;
+                        if (!display_locked && command->op != displays::Op::List) display_input_paused = true;
+                    }
+#endif
                     return;
                 }
                 if (magic == remoe::protocol::kTextInputMagic) {
@@ -1338,11 +1419,15 @@ int run(const Options& options) {
             }
             if (event.type != remoe::protocol::InputType::MouseMove &&
                 event.type != remoe::protocol::InputType::MouseMoveRelative) text_edit_chain.invalidate();
+#if !defined(REMOE_X264_HOST)
+            if (valid_header && (display_input_paused || display_target_missing) &&
+                event.type != remoe::protocol::InputType::Keyboard) return;
+#endif
             bool valid_input = valid_header;
             if (valid_header) input_thread.run([&](remoe::InputDesktopThread::State desktop) {
                 if (!desktop.available) return;
-                valid_input = inject_input_event(event, capture.left(), capture.top(), capture.width(),
-                                                capture.height(), pressed_keys, pressed_buttons,
+                valid_input = inject_input_event(event, capture->left(), capture->top(), capture->width(),
+                                                capture->height(), pressed_keys, pressed_buttons,
                                                 injection_warning_shown);
             });
             if (!valid_input) {
@@ -1463,7 +1548,7 @@ int run(const Options& options) {
 #if defined(REMOE_X264_HOST)
         // Cursor-aware clients draw the pointer from Host feedback. Keep GDI
         // compositing only for older/native clients that do not request it.
-        capture.set_cursor_compositing_enabled(!cursor_state_enabled);
+        capture->set_cursor_compositing_enabled(!cursor_state_enabled);
 #endif
         {
             std::lock_guard lock(adaptive_controller_mutex);
@@ -1504,8 +1589,8 @@ int run(const Options& options) {
                       << settings.bitrate_bps / 1'000'000.0 << " Mbps\n";
         }
 
-        auto encoded_width = scaled_dimension(capture.width(), settings.scale_percent);
-        auto encoded_height = scaled_dimension(capture.height(), settings.scale_percent);
+        auto encoded_width = scaled_dimension(capture->width(), settings.scale_percent);
+        auto encoded_height = scaled_dimension(capture->height(), settings.scale_percent);
 #if !defined(REMOE_X264_HOST)
         remoe::ResolutionLadder resolution({encoded_width, encoded_height}, settings.bitrate_bps);
         auto resolution_budget = settings.bitrate_bps;
@@ -1516,10 +1601,10 @@ int run(const Options& options) {
             encoded_width, encoded_height, settings.fps, working_bitrate_bps);
 #else
         auto encoder = remoe::create_preferred_av1_encoder(
-            capture.device(), encoded_width, encoded_height,
+            capture->device(), encoded_width, encoded_height,
             settings.fps, working_bitrate_bps,
             settings.rate_control, settings.quality);
-        capture.use_device(encoder->device());
+        capture->use_device(encoder->device());
 #endif
         std::cout << "Client requested: " << settings.fps << " fps, ";
         if (settings.rate_control == remoe::protocol::VideoRateControl::FixedQuality) {
@@ -1749,7 +1834,317 @@ int run(const Options& options) {
                          retry ? "rebuilding media in existing WebRTC session" : "retry budget exhausted; closing client session only");
             if (!retry) session_running = false;
         };
+#if !defined(REMOE_X264_HOST)
+        const bool display_enabled = control_channel->supports_extension(remoe::SessionExtension::Displays);
+        struct DisplayChoice { remoe::PhysicalDisplay target; bool virtual_display; std::uint32_t id = 0; };
+        std::uint32_t next_display_id = 1;
+        std::vector<DisplayChoice> display_choices;
+        std::wstring selected_monitor;
+        bool selected_virtual = false;
+        std::vector<remoe::EncodedVideoFrame> display_key_frame;
+        auto next_display_check = Clock::now();
+        std::optional<displays::Request> pending_display;
+        Clock::time_point display_deadline{};
+        Clock::time_point display_frame_deadline{};
+        Clock::time_point display_frame_retry{};
+        bool enabling_virtual = false;
+
+        const auto same_display = [](const std::wstring& a, const std::wstring& b) {
+            return remoe::display_detail::same_display_name(a.c_str(), b.c_str());
+        };
+        const auto publish_displays = [&](std::uint32_t token, displays::Result result) {
+            std::vector<displays::Target> rows;
+            std::vector<displays::Mode> modes;
+            std::uint16_t flags = display_locked ? displays::locked : 0;
+            std::uint32_t active = 0;
+            try {
+                display_choices.clear();
+                for (auto& target : remoe::enumerate_physical_displays())
+                    display_choices.push_back({std::move(target), false});
+                if (auto target = session_vdd.active()) display_choices.push_back({std::move(*target), true});
+                const auto source = capture->source_name();
+                std::vector<DisplayChoice> published;
+                for (const auto& choice : display_choices) {
+                    if (rows.size() >= displays::max_rows) break;
+                    DEVMODEW mode{};
+                    mode.dmSize = sizeof(mode);
+                    if (!EnumDisplaySettingsW(choice.target.source_name.c_str(), ENUM_CURRENT_SETTINGS, &mode)) continue;
+                    const displays::Mode size{mode.dmPelsWidth, mode.dmPelsHeight};
+                    if (!displays::valid_mode(size)) continue;
+                    if (std::any_of(published.begin(), published.end(), [&](const auto& entry) {
+                            return same_display(entry.target.source_name, choice.target.source_name);
+                        })) continue;
+                    const auto id = next_display_id++;
+                    published.push_back({choice.target, choice.virtual_display, id});
+                    rows.push_back({id, size, choice.virtual_display});
+                    if (same_display(choice.target.source_name, source)) {
+                        active = id;
+                        if (selected_monitor.empty() && !display_locked) {
+                            selected_monitor = choice.target.monitor_path;
+                            selected_virtual = choice.virtual_display;
+                        }
+                        if (choice.virtual_display && !display_locked && session_vdd.available()) {
+                            modes = remoe::ManagedVirtualDisplay::modes(choice.target);
+                            if (!modes.empty()) flags |= displays::can_resize_virtual;
+                        }
+                    }
+                }
+                display_choices.swap(published);
+                if (!display_locked && session_vdd.available()) flags |= displays::can_open_virtual;
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "Could not enumerate session displays: %s\n", error.what());
+                display_choices.clear();
+                rows.clear();
+                modes.clear();
+                active = 0;
+                flags = display_locked ? displays::locked : 0;
+                if (result == displays::Result::Ok && !display_generation) result = displays::Result::Unavailable;
+            }
+            const auto bytes = displays::encode_catalog(token, active, display_generation, result, flags,
+                {encoded_width, encoded_height}, rows, modes);
+            if (!control_channel->send_binary(bytes)) session_running = false;
+        };
+
+        const auto move_display = [&](const DisplayChoice& choice, bool restore_same_source = false,
+                                      std::optional<displays::Mode> expected_mode = std::nullopt) {
+            // Build both resources before committing. A stale monitor path is
+            // resolved again inside DesktopCapture, never reinterpreted as an output index.
+            const auto old_source = capture->source_name();
+            if (!restore_same_source && same_display(old_source, choice.target.source_name)) return false;
+            if (capture != initial_capture.get() && same_display(initial_capture->source_name(), choice.target.source_name))
+                initial_capture->release_duplication();
+            auto staged = std::make_unique<remoe::DesktopCapture>(0, choice.target.monitor_path,
+                choice.virtual_display ? session_vdd.instance() : std::wstring{});
+            auto* candidate_capture = staged.get();
+            if (expected_mode && *expected_mode != displays::Mode{candidate_capture->width(), candidate_capture->height()})
+                throw std::runtime_error("virtual display mode did not settle to the requested size");
+            const auto width = scaled_dimension(candidate_capture->width(), settings.scale_percent);
+            const auto height = scaled_dimension(candidate_capture->height(), settings.scale_percent);
+            auto candidate = remoe::create_preferred_av1_encoder(candidate_capture->device(), width, height,
+                settings.fps, working_bitrate_bps, settings.rate_control, settings.quality);
+            candidate_capture->use_device(candidate->device());
+            if (candidate_capture->acquire_frame(candidate->input_texture(), width, height, std::chrono::milliseconds(200))
+                    != remoe::CaptureResult::Frame) {
+                candidate->discard_input();
+                throw std::runtime_error("selected display did not produce a first frame");
+            }
+            auto packets = candidate->encode(true);
+            if (packets.empty() || !packets.front().key_frame)
+                throw std::runtime_error("selected display did not produce a key frame");
+
+            std::lock_guard lock(input_mutex);
+            input_thread.run([&](remoe::InputDesktopThread::State desktop) {
+                if (desktop.available) release_remote_inputs(pressed_keys, pressed_buttons);
+            });
+            text_edit_chain.invalidate();
+            encoder.swap(candidate);
+            candidate.reset();
+            selected_capture = std::move(staged);
+            capture = candidate_capture;
+            selected_monitor = choice.target.monitor_path;
+            selected_virtual = choice.virtual_display;
+            encoded_width = width;
+            encoded_height = height;
+            resolution = remoe::ResolutionLadder({width, height}, settings.bitrate_bps);
+            display_key_frame = std::move(packets);
+            ++display_generation;
+            display_frame_armed = false;
+            display_frame_deadline = Clock::now() + std::chrono::seconds(12);
+            display_frame_retry = {};
+            display_frame_sent = false;
+            display_resume_token = 0;
+            display_input_paused = true;
+            display_target_missing = false;
+            capture_recovery = {};
+            media_rebuild_pending = false;
+            last_cursor_state.reset();
+            return true;
+        };
+
+        if (display_enabled) {
+            {
+                std::lock_guard lock(input_mutex);
+                display_controls_ready = true;
+            }
+            publish_displays(0, displays::Result::Ok);
+        }
+#endif
         while (g_running && session_running && control_channel->is_open()) {
+#if !defined(REMOE_X264_HOST)
+            if (display_enabled) {
+                const auto now = Clock::now();
+                if (!pending_display) {
+                    std::lock_guard lock(input_mutex);
+                    pending_display = std::exchange(display_request, {});
+                    if (pending_display) display_deadline = now + std::chrono::seconds(4);
+                }
+                // If the selected monitor has disappeared, try a still-active
+                // physical target instead of interpreting the old source name as a new monitor.
+                if (!pending_display && !selected_monitor.empty() && !display_locked && now >= next_display_check) {
+                    next_display_check = now + std::chrono::seconds(1);
+                    try {
+                        const auto physical = remoe::enumerate_physical_displays();
+                        const auto vdd = selected_virtual ? session_vdd.active() : std::nullopt;
+                        const bool attached = selected_virtual ? vdd && same_display(vdd->monitor_path, selected_monitor) :
+                            std::any_of(physical.begin(), physical.end(), [&](const auto& target) {
+                                return same_display(target.monitor_path, selected_monitor);
+                            });
+                        {
+                            std::lock_guard lock(input_mutex);
+                            display_target_missing = !attached;
+                        }
+                        if (!attached && physical.empty() && session_vdd.available()) {
+                            pending_display = displays::Request{displays::Op::OpenVirtual, 0, 0, 0};
+                            display_deadline = now + std::chrono::seconds(4);
+                        }
+                        if (!attached && !physical.empty() && control_channel->video_pacing_statistics().queued_packets == 0) {
+                            capture->release_duplication();
+                            for (const auto& target : physical) {
+                                try {
+                                    if (move_display({target, false}, true)) {
+                                        publish_displays(0, displays::Result::Ok);
+                                        break;
+                                    }
+                                } catch (const std::exception& error) {
+                                    std::fprintf(stderr, "Could not recover on another display: %s\n", error.what());
+                                }
+                            }
+                        }
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "Could not refresh display topology: %s\n", error.what());
+                    }
+                }
+
+                if (pending_display) {
+                    const auto command = *pending_display;
+                    bool finished = true;
+                    bool changed = false;
+                    auto result = displays::Result::Ok;
+                    try {
+                        if (command.op == displays::Op::List) {
+                            // Refresh inventory without changing the media target.
+                        } else if (display_locked) {
+                            result = displays::Result::Unavailable;
+                        } else if (now >= display_deadline) {
+                            result = displays::Result::Failed;
+                            if (enabling_virtual) session_vdd.restore();
+                        } else if (control_channel->video_pacing_statistics().queued_packets != 0 ||
+                                   (low_latency_video && control_channel->video_buffered_amount() != 0)) {
+                            // Do not add more old-target frames while waiting for the queue to drain.
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                            continue;
+                        } else if (command.op == displays::Op::Select) {
+                            const auto choice = std::find_if(display_choices.begin(), display_choices.end(),
+                                [&](const auto& target) { return target.id == command.a; });
+                            if (choice == display_choices.end()) result = displays::Result::Unavailable;
+                            else changed = move_display(*choice);
+                        } else if (command.op == displays::Op::OpenVirtual) {
+                            if (const auto target = session_vdd.active()) {
+                                if (!session_vdd.available()) result = displays::Result::Unavailable;
+                                else changed = move_display({*target, true}, display_target_missing);
+                            } else if (enabling_virtual) {
+                                finished = false;
+                            } else if (!session_vdd.available()) {
+                                result = displays::Result::Unavailable;
+                            } else if (session_vdd.enable()) {
+                                enabling_virtual = true;
+                                finished = false;
+                            } else {
+                                result = displays::Result::Failed;
+                            }
+                        } else if (command.op == displays::Op::ResizeVirtual) {
+                            const auto target = session_vdd.active();
+                            if (!target || !same_display(capture->source_name(), target->source_name)) {
+                                result = displays::Result::Unavailable;
+                            } else {
+                                const displays::Mode previous{capture->width(), capture->height()};
+                                const displays::Mode requested{command.a, command.b};
+                                if (requested != previous) {
+                                    capture->release_duplication();
+                                    if (!session_vdd.resize(requested)) {
+                                        result = displays::Result::Unavailable;
+                                    } else {
+                                        try {
+                                            changed = move_display({*target, true}, true, requested);
+                                        } catch (const std::exception&) {
+                                            try {
+                                                if (!session_vdd.resize(previous)) throw std::runtime_error("virtual mode rollback failed");
+                                                std::lock_guard lock(input_mutex);
+                                                capture->reset_device();
+                                                capture->use_device(encoder->device());
+                                            } catch (const std::exception& error) {
+                                                media_failed("restore virtual capture", error);
+                                                session_running = false;
+                                            }
+                                            throw;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (const std::exception& error) {
+                        result = displays::Result::Failed;
+                        if (enabling_virtual) session_vdd.restore();
+                        std::fprintf(stderr, "Display request failed: %s\n", error.what());
+                    }
+                    if (finished) {
+                        pending_display.reset();
+                        enabling_virtual = false;
+                        if (!changed) {
+                            std::lock_guard lock(input_mutex);
+                            if (!display_request && display_key_frame.empty())
+                                display_input_paused = false;
+                        }
+                        publish_displays(command.token, result);
+                    }
+                }
+
+                if (!display_key_frame.empty()) {
+                    bool armed;
+                    std::uint32_t resumed = 0;
+                    {
+                        std::lock_guard lock(input_mutex);
+                        armed = display_frame_armed;
+                        if (display_frame_sent && display_resume_token && !display_request) {
+                            resumed = display_resume_token;
+                            display_input_paused = false;
+                        }
+                    }
+                    if (resumed) {
+                        display_key_frame.clear();
+                        if (!control_channel->send_binary(displays::encode_resumed(resumed, display_generation)))
+                            session_running = false;
+                    } else if (now >= display_frame_deadline) {
+                        std::fprintf(stderr, "Peer did not present the new display.\n");
+                        session_running = false;
+                        break;
+                    } else {
+                        if (armed && now >= display_frame_retry) {
+                            const auto timestamp = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - epoch).count());
+                            bool sent = true;
+                            for (const auto& packet : display_key_frame) {
+                                const auto result = low_latency_video
+                                    ? send_webcodecs_packet(*control_channel, packet, frame_number++, timestamp, low_latency_buffer_limit)
+                                    : send_packet(*control_channel, packet, timestamp);
+                                if (result == VideoSendResult::Failed) session_running = false;
+                                if (result != VideoSendResult::Sent) sent = false;
+                            }
+                            if (sent) {
+                                std::lock_guard lock(input_mutex);
+                                display_frame_sent = true;
+                            }
+                            display_frame_retry = now + std::chrono::milliseconds(500);
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        continue;
+                    }
+                }
+                if (display_target_missing) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                    continue;
+                }
+            }
+#endif
             if (media_rebuild_pending) {
                 if (!media_recovery.ready(Clock::now())) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1760,15 +2155,15 @@ int run(const Options& options) {
                     // Release the old encoder before replacing its D3D device.
                     std::lock_guard lock(input_mutex);
                     encoder.reset();
-                    capture.reset_device();
+                    capture->reset_device();
 #if defined(REMOE_X264_HOST)
                     encoder = remoe::create_x264_h264_encoder(
                         encoded_width, encoded_height, settings.fps, working_bitrate_bps);
 #else
                     encoder = remoe::create_preferred_av1_encoder(
-                        capture.device(), encoded_width, encoded_height, settings.fps,
+                        capture->device(), encoded_width, encoded_height, settings.fps,
                         working_bitrate_bps, settings.rate_control, settings.quality);
-                    capture.use_device(encoder->device());
+                    capture->use_device(encoder->device());
 #endif
                     first_input = true;
                     key_frame_requested = true;
@@ -1867,9 +2262,9 @@ int run(const Options& options) {
                             try {
                                 std::lock_guard lock(input_mutex);
                                 auto candidate = remoe::create_preferred_av1_encoder(
-                                    capture.device(), size->width, size->height, settings.fps,
+                                    capture->device(), size->width, size->height, settings.fps,
                                     working_bitrate_bps, settings.rate_control, settings.quality);
-                                capture.use_device(candidate->device());
+                                capture->use_device(candidate->device());
                                 encoder.swap(candidate);
                                 encoded_width = size->width;
                                 encoded_height = size->height;
@@ -1882,7 +2277,7 @@ int run(const Options& options) {
                                 std::cerr << "Adaptive resize disabled: " << error.what() << '\n';
                                 try {
                                     std::lock_guard lock(input_mutex);
-                                    capture.use_device(encoder->device());
+                                    capture->use_device(encoder->device());
                                 } catch (const std::exception& restore_error) {
                                     media_failed("restore capture device", restore_error);
                                     continue;
@@ -1904,7 +2299,7 @@ int run(const Options& options) {
                 std::optional<remoe::protocol::CursorState> cursor_state;
                 input_thread.run([&](remoe::InputDesktopThread::State desktop) {
                     if (desktop.available) cursor_state = query_cursor_state(
-                        capture.left(), capture.top(), capture.width(), capture.height());
+                        capture->left(), capture->top(), capture->width(), capture->height());
                 });
                 const bool changed = cursor_state &&
                     (refresh_requested || !last_cursor_state ||
@@ -1945,10 +2340,10 @@ int run(const Options& options) {
             std::int64_t timestamp = 0;
             try {
 #if defined(REMOE_X264_HOST)
-            const auto result = capture.acquire_frame(std::chrono::milliseconds(100));
+            const auto result = capture->acquire_frame(std::chrono::milliseconds(100));
 #else
             ID3D11Texture2D* texture = encoder->input_texture();
-            const auto result = capture.acquire_frame(texture, encoded_width, encoded_height,
+            const auto result = capture->acquire_frame(texture, encoded_width, encoded_height,
                                                       std::chrono::milliseconds(100));
 #endif
             if (result != remoe::CaptureResult::Frame) {
@@ -1965,7 +2360,7 @@ int run(const Options& options) {
                 }
                 if (capture_recovery.observe(result, Clock::now()) ==
                     remoe::DdCaptureRecovery::Action::RecreateDuplication) {
-                    capture.release_duplication();
+                    capture->release_duplication();
                 }
 #endif
                 continue;
@@ -1973,7 +2368,7 @@ int run(const Options& options) {
 #if defined(REMOE_X264_HOST)
             capture_unavailable = false;
 #endif
-            if (capture.take_recovered()) key_frame_requested = true;
+            if (capture->take_recovered()) key_frame_requested = true;
             // Timestamp the completed capture, before encoding and RTP pacing,
             // so WebRTC's captureTime-based telemetry covers the entire media
             // pipeline instead of starting after the encoder has finished.
@@ -1987,9 +2382,9 @@ int run(const Options& options) {
 #if defined(REMOE_X264_HOST)
             packets = encoder->encode(
                 std::span<const std::uint8_t>(
-                    capture.pixels(),
-                    static_cast<std::size_t>(capture.stride()) * capture.height()),
-                capture.width(), capture.height(), capture.stride(), force_key_frame);
+                    capture->pixels(),
+                    static_cast<std::size_t>(capture->stride()) * capture->height()),
+                capture->width(), capture->height(), capture->stride(), force_key_frame);
 #else
             packets = encoder->encode(force_key_frame);
 #endif
@@ -2052,6 +2447,15 @@ int run(const Options& options) {
         catch (const std::exception& error) {
             std::fprintf(stderr, "Discarding failed encoder drain after disconnect: %s\n", error.what());
         }
+#if !defined(REMOE_X264_HOST)
+        // In-session selection is never inherited by a new (including legacy) peer.
+        if (selected_capture) {
+            encoder.reset();
+            selected_capture.reset();
+        }
+        capture = initial_capture.get();
+        session_vdd.restore();
+#endif
         std::cout << "Client disconnected\n";
     }
     return 0;

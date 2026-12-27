@@ -15,11 +15,14 @@ namespace remoe {
 
 class DesktopCapture {
 public:
-    explicit DesktopCapture(std::uint32_t output_index, std::wstring physical_monitor_path = {});
+    explicit DesktopCapture(std::uint32_t output_index, std::wstring monitor_path = {},
+                            std::wstring virtual_instance = {});
 
     DesktopCapture(const DesktopCapture&) = delete;
     DesktopCapture& operator=(const DesktopCapture&) = delete;
 
+    [[nodiscard]] std::wstring source_name() const;
+    void release_duplication();
     [[nodiscard]] ID3D11Device* device() const noexcept { return device_.Get(); }
     [[nodiscard]] ID3D11DeviceContext* context() const noexcept { return context_.Get(); }
     [[nodiscard]] std::uint32_t width() const noexcept { return width_; }
@@ -70,6 +73,7 @@ private:
 
     std::uint32_t output_index_ = 0;
     std::wstring physical_monitor_path_;
+    std::wstring virtual_instance_;
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
     std::int32_t left_ = 0;

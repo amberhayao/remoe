@@ -28,8 +28,10 @@ void check_hr(HRESULT hr, const char* operation) {
 
 } // namespace
 
-DesktopCapture::DesktopCapture(std::uint32_t output_index, std::wstring physical_monitor_path)
-    : output_index_(output_index), physical_monitor_path_(std::move(physical_monitor_path)) {
+DesktopCapture::DesktopCapture(std::uint32_t output_index, std::wstring monitor_path,
+                               std::wstring virtual_instance)
+    : output_index_(output_index), physical_monitor_path_(std::move(monitor_path)),
+      virtual_instance_(std::move(virtual_instance)) {
     initialize_device();
     create_duplication();
 }
@@ -48,7 +50,8 @@ void DesktopCapture::initialize_device() {
     check_hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
 
     const std::wstring physical_source = physical_monitor_path_.empty() ? std::wstring{} :
-        resolve_physical_display_source(physical_monitor_path_);
+        (virtual_instance_.empty() ? resolve_physical_display_source(physical_monitor_path_) :
+         resolve_virtual_display_source(physical_monitor_path_, virtual_instance_));
     std::uint32_t remaining = output_index_;
     for (UINT adapter_index = 0;; ++adapter_index) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
@@ -98,6 +101,16 @@ void DesktopCapture::initialize_device() {
     top_ = output_desc.DesktopCoordinates.top;
     width_ = static_cast<std::uint32_t>(output_desc.DesktopCoordinates.right - output_desc.DesktopCoordinates.left);
     height_ = static_cast<std::uint32_t>(output_desc.DesktopCoordinates.bottom - output_desc.DesktopCoordinates.top);
+}
+
+std::wstring DesktopCapture::source_name() const {
+    DXGI_OUTPUT_DESC description{};
+    if (!output_ || FAILED(output_->GetDesc(&description))) return {};
+    return description.DeviceName;
+}
+
+void DesktopCapture::release_duplication() {
+    desktop_thread_.run([&](InputDesktopThread::State) { duplication_.Reset(); });
 }
 
 void DesktopCapture::reset_device() {

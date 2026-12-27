@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -25,6 +26,15 @@ struct PhysicalDisplay {
 // Resolve again after a reset so output renumbering cannot silently select a
 // different panel. A disconnected target is an error, never a fallback.
 [[nodiscard]] std::wstring resolve_physical_display_source(const std::wstring& monitor_path);
+
+// Only the explicitly configured software adapter can be managed as VDD.
+[[nodiscard]] bool virtual_display_instance(std::wstring_view instance);
+[[nodiscard]] bool virtual_display_manageable(const std::wstring& instance);
+[[nodiscard]] bool enable_virtual_display(const std::wstring& instance, bool& changed);
+[[nodiscard]] bool disable_virtual_display(const std::wstring& instance);
+[[nodiscard]] std::optional<PhysicalDisplay> find_virtual_display(const std::wstring& instance);
+[[nodiscard]] std::wstring resolve_virtual_display_source(const std::wstring& monitor_path,
+                                                          const std::wstring& instance);
 
 namespace display_detail {
 [[nodiscard]] bool is_active_physical_path(const DISPLAYCONFIG_PATH_INFO& path) noexcept;

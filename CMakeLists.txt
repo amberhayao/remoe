@@ -203,7 +203,7 @@ add_library(remoe_physical_display STATIC src/physical_display.cpp)
 target_include_directories(remoe_physical_display PUBLIC src)
 target_compile_definitions(remoe_physical_display PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 target_compile_options(remoe_physical_display PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
-target_link_libraries(remoe_physical_display PRIVATE user32)
+target_link_libraries(remoe_physical_display PRIVATE user32 cfgmgr32 setupapi)
 
 add_executable(remoe_host
     src/host_display_panel.cpp
@@ -508,6 +508,10 @@ if(BUILD_TESTING)
     target_compile_options(remoe_capture_failure_contract_test PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
     add_test(NAME capture_failure_contract COMMAND remoe_capture_failure_contract_test)
+
+    add_executable(remoe_session_display_test tests/session_display_test.cpp)
+    target_include_directories(remoe_session_display_test PRIVATE src)
+    add_test(NAME session_display COMMAND remoe_session_display_test)
 
     add_executable(remoe_physical_display_test tests/physical_display_test.cpp)
     target_compile_definitions(remoe_physical_display_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)

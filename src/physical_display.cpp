@@ -1,5 +1,12 @@
 #include "physical_display.h"
 
+#include <initguid.h>
+#include <cfgmgr32.h>
+#include <devguid.h>
+#include <devpkey.h>
+#include <cfg.h>
+#include <setupapi.h>
+
 #include <algorithm>
 #include <charconv>
 #include <stdexcept>
@@ -133,6 +140,131 @@ const PhysicalDisplay& display_detail::find_physical_display(std::span<const Phy
 std::wstring resolve_physical_display_source(const std::wstring& monitor_path) {
     const auto displays = enumerate_physical_displays();
     return display_detail::find_physical_display(displays, monitor_path).source_name;
+}
+
+namespace {
+
+struct DeviceInfoSet {
+    HDEVINFO handle;
+    ~DeviceInfoSet() { if (handle != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(handle); }
+};
+
+std::optional<DEVINST> find_virtual_adapter(const std::wstring& instance) {
+    if (!virtual_display_instance(instance)) return std::nullopt;
+    DEVINST device{};
+    if (CM_Locate_DevNodeW(&device, const_cast<wchar_t*>(instance.c_str()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
+        return std::nullopt;
+    DEVPROPTYPE type{};
+    GUID device_class{};
+    ULONG size = sizeof(device_class);
+    if (CM_Get_DevNode_PropertyW(device, &DEVPKEY_Device_ClassGuid, &type,
+            reinterpret_cast<BYTE*>(&device_class), &size, 0) != CR_SUCCESS ||
+        type != DEVPROP_TYPE_GUID || device_class != GUID_DEVCLASS_DISPLAY) return std::nullopt;
+    // The disabled adapter has no active CCD path yet. Require a software
+    // UMDF display devnode before enabling it; CCD must independently confirm
+    // the indirect-wired path before we can change modes or select it.
+    wchar_t service[128]{};
+    size = sizeof(service) - sizeof(wchar_t);
+    if (CM_Get_DevNode_PropertyW(device, &DEVPKEY_Device_Service, &type,
+            reinterpret_cast<BYTE*>(service), &size, 0) != CR_SUCCESS ||
+        type != DEVPROP_TYPE_STRING || !display_detail::same_display_name(service, L"WUDFRd")) return std::nullopt;
+    return device;
+}
+
+bool adapter_matches(const wchar_t* interface_path, const std::wstring& instance) {
+    DeviceInfoSet devices{SetupDiCreateDeviceInfoList(nullptr, nullptr)};
+    if (devices.handle == INVALID_HANDLE_VALUE) return false;
+    SP_DEVICE_INTERFACE_DATA interface_data{};
+    interface_data.cbSize = sizeof(interface_data);
+    if (!SetupDiOpenDeviceInterfaceW(devices.handle, interface_path, 0, &interface_data)) return false;
+    DWORD size = 0;
+    SetupDiGetDeviceInterfaceDetailW(devices.handle, &interface_data, nullptr, 0, &size, nullptr);
+    if (size < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) return false;
+    std::vector<std::uint8_t> storage(size);
+    auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(storage.data());
+    detail->cbSize = sizeof(*detail);
+    SP_DEVINFO_DATA device{};
+    device.cbSize = sizeof(device);
+    if (!SetupDiGetDeviceInterfaceDetailW(devices.handle, &interface_data, detail, size, nullptr, &device)) return false;
+    wchar_t id[MAX_DEVICE_ID_LEN]{};
+    return CM_Get_Device_IDW(device.DevInst, id, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS &&
+        display_detail::same_display_name(id, instance.c_str());
+}
+
+} // namespace
+
+bool virtual_display_instance(std::wstring_view instance) {
+    const auto separator = instance.find(L'\\');
+    if (separator == std::wstring_view::npos || instance.size() >= MAX_DEVICE_ID_LEN) return false;
+    const auto second = instance.find(L'\\', separator + 1);
+    return second != std::wstring_view::npos && second > separator + 1 && second + 1 < instance.size() &&
+        instance.find(L'\\', second + 1) == std::wstring_view::npos &&
+        ((separator == 4 && CompareStringOrdinal(instance.data(), 4, L"ROOT", 4, TRUE) == CSTR_EQUAL) ||
+         (separator == 3 && CompareStringOrdinal(instance.data(), 3, L"SWD", 3, TRUE) == CSTR_EQUAL));
+}
+
+bool virtual_display_manageable(const std::wstring& instance) {
+    const auto device = find_virtual_adapter(instance);
+    ULONG status = 0, problem = 0;
+    if (!device || CM_Get_DevNode_Status(&status, &problem, *device, 0) != CR_SUCCESS) return false;
+    if (!(status & DN_STARTED)) return problem == CM_PROB_DISABLED;
+    try { return find_virtual_display(instance).has_value(); }
+    catch (const std::exception&) { return false; }
+}
+
+bool enable_virtual_display(const std::wstring& instance, bool& changed) {
+    changed = false;
+    const auto device = find_virtual_adapter(instance);
+    if (!device) return false;
+    ULONG status = 0, problem = 0;
+    if (CM_Get_DevNode_Status(&status, &problem, *device, 0) != CR_SUCCESS) return false;
+    if (status & DN_STARTED) return true;
+    changed = problem == CM_PROB_DISABLED && CM_Enable_DevNode(*device, 0) == CR_SUCCESS;
+    return changed;
+}
+
+bool disable_virtual_display(const std::wstring& instance) {
+    const auto device = find_virtual_adapter(instance);
+    return device && CM_Disable_DevNode(*device, 0) == CR_SUCCESS;
+}
+
+std::optional<PhysicalDisplay> find_virtual_display(const std::wstring& instance) {
+    if (instance.empty()) return std::nullopt;
+    // A monitor on a similarly named adapter is not proof of ownership.
+    const auto paths = query_active_display_paths();
+    for (const auto& path : paths) {
+        if (!(path.flags & DISPLAYCONFIG_PATH_ACTIVE) || !path.targetInfo.targetAvailable ||
+            path.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED) continue;
+        DISPLAYCONFIG_ADAPTER_NAME adapter{};
+        adapter.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, sizeof(adapter), path.targetInfo.adapterId, 0};
+        if (DisplayConfigGetDeviceInfo(&adapter.header) != ERROR_SUCCESS ||
+            !adapter_matches(adapter.adapterDevicePath, instance)) continue;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
+        target.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(target), path.targetInfo.adapterId, path.targetInfo.id};
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source), path.sourceInfo.adapterId, path.sourceInfo.id};
+        if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS && target.monitorDevicePath[0] &&
+            DisplayConfigGetDeviceInfo(&source.header) == ERROR_SUCCESS && source.viewGdiDeviceName[0]) {
+            // Never resize a cloned source: changing its mode can affect a
+            // second monitor even if our own target was correctly identified.
+            for (const auto& other : paths) {
+                if (&other == &path) continue;
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
+                name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(name), other.sourceInfo.adapterId, other.sourceInfo.id};
+                if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS ||
+                    display_detail::same_display_name(source.viewGdiDeviceName, name.viewGdiDeviceName)) return std::nullopt;
+            }
+            return PhysicalDisplay{target.monitorDevicePath, source.viewGdiDeviceName, target.monitorFriendlyDeviceName};
+        }
+    }
+    return std::nullopt;
+}
+
+std::wstring resolve_virtual_display_source(const std::wstring& monitor_path, const std::wstring& instance) {
+    const auto display = find_virtual_display(instance);
+    if (!display || !display_detail::same_display_name(display->monitor_path.c_str(), monitor_path.c_str()))
+        throw std::runtime_error("selected virtual display is no longer active");
+    return display->source_name;
 }
 
 } // namespace remoe

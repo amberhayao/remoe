@@ -77,6 +77,8 @@ import top.ozaoza.remoe.signaling.InviteParser
 import top.ozaoza.remoe.protocol.InputType as RemoteInputType
 import top.ozaoza.remoe.protocol.RemoteInputEvent
 import top.ozaoza.remoe.protocol.SessionExtension
+import top.ozaoza.remoe.protocol.DisplayCatalog
+import top.ozaoza.remoe.protocol.SessionDisplayCodec
 import top.ozaoza.remoe.protocol.StreamHeader
 import top.ozaoza.remoe.protocol.VideoRateControl
 import top.ozaoza.remoe.settings.RemoteControlSettings
@@ -124,6 +126,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var remoteStopButton: Button
     private lateinit var remoteToolbar: RemoteToolbar
     private lateinit var remoteMenuButton: Button
+    private lateinit var displayButton: Button
+    private var displayPicker: AlertDialog? = null
+    private var autoVirtualRequested = false
+    private var renderedDisplayGeneration = 0
     private lateinit var touchModeButton: Button
     private lateinit var performanceButton: Button
     private lateinit var performanceStatsView: RemoteStatsView
@@ -255,6 +261,7 @@ class MainActivity : ComponentActivity() {
         touchModeButton = action(touchModeAction()) {
             updateControls(controls.copy(direct = !controls.direct))
         }
+        displayButton = action("屏幕") { showDisplayPicker() }.apply { visibility = View.GONE }
         remoteToolbar = RemoteToolbar(this, remoteMenuButton, listOf(
             keyboardButton,
             action("屏幕键盘") { openKeyPanel(shortcuts = false) },
@@ -283,6 +290,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             },
+            displayButton,
         ), ::setRemoteMenuExpanded).apply { visibility = View.GONE }
         performanceStatsView = RemoteStatsView(this).apply { visibility = View.GONE }
         renderPerformanceStats(RtcPerformanceStats())
@@ -1084,6 +1092,21 @@ class MainActivity : ComponentActivity() {
             })
             setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
             setMirror(false)
+            onDisplayFramePresented = displayPresented@ { displayGeneration ->
+                if (!sessionPolicy.isCurrent(generation) || renderedDisplayGeneration == displayGeneration) return@displayPresented
+                val active = session ?: return@displayPresented
+                touchController?.cancel()
+                touchController?.resetViewport()
+                // TextureView may deliver its update before the new fit layout has run.
+                remoteViewport.post {
+                    if (session === active && sessionPolicy.isCurrent(generation) && active.displayFramePresented(displayGeneration)) {
+                        renderedDisplayGeneration = displayGeneration
+                        clearPresentedDisplay(displayGeneration)
+                        touchController?.refreshPointerPosition()
+                        showStatus("已切换屏幕")
+                    }
+                }
+            }
         }
         renderer = readyRenderer
         touchController = RemoteTouchController(
@@ -1102,6 +1125,11 @@ class MainActivity : ComponentActivity() {
     private fun releaseRemoteRenderer() {
         cancelFirstFrameCheck()
         streamHeader = null
+        displayPicker?.dismiss()
+        displayPicker = null
+        displayButton.visibility = View.GONE
+        autoVirtualRequested = false
+        renderedDisplayGeneration = 0
         touchController?.dispose()
         touchController = null
         renderer?.let { readyRenderer ->
@@ -1125,7 +1153,7 @@ class MainActivity : ComponentActivity() {
                         app.diagnosticLog.append("renderer",
                             "first sink frame=${frame.buffer.width}x${frame.buffer.height} rotation=${frame.rotation}")
                     }
-                    currentRenderer.onFrame(frame)
+                    currentRenderer.onDisplayFrame(frame, session?.decodedDisplayFrame(frame.rotatedWidth, frame.rotatedHeight))
                 }
             }
             remoteTrack = track
@@ -1159,6 +1187,22 @@ class MainActivity : ComponentActivity() {
 
         override fun onPerformanceStats(stats: RtcPerformanceStats) = postSessionUi(generation) {
             renderPerformanceStats(stats)
+        }
+
+        override fun onDisplayCatalog(catalog: DisplayCatalog) = postSessionUi(generation) {
+            displayButton.visibility = View.VISIBLE
+            if (catalog.result != 0) showStatus("无法更改屏幕；请刷新清单后重试")
+            if (catalog.generation != renderedDisplayGeneration) {
+                touchController?.cancel()
+                remoteTouchLayer.breakTextMirror()
+            }
+            val autoOpen = getPreferences(MODE_PRIVATE).getBoolean("auto_virtual_display", false)
+            if (autoOpen && !autoVirtualRequested && catalog.canOpenVirtual &&
+                catalog.targets.any { !it.virtual } && catalog.targets.none { it.id == catalog.active && it.virtual }
+            ) {
+                autoVirtualRequested = true
+                sendDisplayRequest(SessionDisplayCodec.OPEN_VIRTUAL)
+            }
         }
 
         override fun onClipboardChanged() = postSessionUi(generation) {
@@ -1624,6 +1668,64 @@ class MainActivity : ComponentActivity() {
         if (visible) remoteToolbar.bringToFront()
         if (!visible) renderPerformanceStats(RtcPerformanceStats())
         session?.setPerformanceStatsEnabled(visible)
+    }
+
+    private fun sendDisplayRequest(op: Int, a: Int = 0, b: Int = 0) {
+        touchController?.cancel()
+        if (session?.requestDisplay(op, a, b) != true) {
+            showStatus("屏幕操作不可用或正在切换")
+        } else {
+            showStatus("正在处理屏幕请求…")
+        }
+    }
+
+    private fun showDisplayPicker() {
+        val active = session ?: return
+        val catalog = active.displayCatalog() ?: return
+        hideRemoteKeyboard()
+        val labels = mutableListOf<String>()
+        val handlers = mutableListOf<() -> Unit>()
+        fun item(label: String, action: () -> Unit) {
+            labels.add(label)
+            handlers.add(action)
+        }
+        if (!catalog.locked) {
+            catalog.targets.forEachIndexed { index, target ->
+                val name = if (target.virtual) "虚拟屏" else "实体屏 ${index + 1}"
+                val current = if (catalog.active == target.id) "（当前）" else ""
+                item("$name · ${target.mode.width}×${target.mode.height}$current") {
+                    if (catalog.active != target.id) sendDisplayRequest(SessionDisplayCodec.SELECT, target.id)
+                }
+            }
+            if (catalog.canOpenVirtual && catalog.targets.none { it.virtual }) {
+                item("请求虚拟屏") { sendDisplayRequest(SessionDisplayCodec.OPEN_VIRTUAL) }
+            }
+            if (catalog.modes.isNotEmpty()) {
+                item("虚拟屏分辨率") {
+                    displayPicker = AlertDialog.Builder(this).setTitle("虚拟屏分辨率")
+                        .setItems(catalog.modes.map { "${it.width}×${it.height}" }.toTypedArray()) { _, index ->
+                            if (session === active) {
+                                val mode = catalog.modes[index]
+                                sendDisplayRequest(SessionDisplayCodec.RESIZE_VIRTUAL, mode.width, mode.height)
+                            }
+                        }.setNegativeButton("关闭", null).show()
+                }
+            }
+            val prefs = getPreferences(MODE_PRIVATE)
+            val autoOpen = prefs.getBoolean("auto_virtual_display", false)
+            if (catalog.canOpenVirtual || autoOpen) {
+                item(if (autoOpen) "关闭自动请求虚拟屏" else "连接后自动请求虚拟屏") {
+                    prefs.edit().putBoolean("auto_virtual_display", !autoOpen).apply()
+                }
+            }
+            item("刷新清单") {
+                if (!active.requestDisplay(SessionDisplayCodec.LIST)) showStatus("无法刷新屏幕清单")
+            }
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("远程屏幕").setNegativeButton("关闭", null)
+        if (catalog.locked) dialog.setMessage("主机已固定目标，不能在会话内切换屏幕。")
+        else dialog.setItems(labels.toTypedArray()) { _, index -> if (session === active) handlers[index]() }
+        displayPicker = dialog.show()
     }
 
     private fun action(label: String, run: () -> Unit): Button = secondaryButton(label).apply {
