@@ -9,6 +9,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -16,6 +17,8 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import top.ozaoza.remoe.protocol.InputType
+import top.ozaoza.remoe.protocol.Protocol
 import top.ozaoza.remoe.protocol.RemoteInputEvent
 
 @RunWith(RobolectricTestRunner::class)
@@ -44,13 +47,60 @@ class RemoteViewportLayoutTest {
         viewport.assertViewport(width = 160, translationX = 90f)
     }
 
-    private fun withViewport(inputFirst: Boolean = false, test: (Viewport) -> Unit) {
+    @Test
+    fun directTouchUsesTheActualLeftEdgeOfOddWidthLayout() = withViewport(zoomed = false) { viewport ->
+        viewport.relayout(width = 301, contentWidth = 240)
+        viewport.controller.setDirectInput(true)
+
+        assertFalse(viewport.dispatch(MotionEvent.ACTION_DOWN, 29f to 30f))
+        assertFalse(viewport.dispatch(MotionEvent.ACTION_UP, 29f to 30f))
+        viewport.assertNoRemoteInput()
+
+        assertTrue(viewport.dispatch(MotionEvent.ACTION_DOWN, 30f to 30f))
+        assertTrue(viewport.dispatch(MotionEvent.ACTION_UP, 30f to 30f))
+        viewport.assertClickAtTopLeft(30f, 30f)
+    }
+
+    @Test
+    fun directTouchDoesNotClickAfterContentChangesDuringThePress() = withViewport(zoomed = false) { viewport ->
+        viewport.controller.setDirectInput(true)
+        assertTrue(viewport.dispatch(MotionEvent.ACTION_DOWN, 150f to 120f))
+        viewport.relayout(width = 300, contentWidth = 200)
+        viewport.dispatch(MotionEvent.ACTION_UP, 150f to 120f)
+
+        viewport.assertNoRemoteInput()
+    }
+
+    @Test
+    fun addingASecondFingerRestoresTheViewportBeforeTheSingleFingerPan() = withViewport { viewport ->
+        viewport.controller.setDirectInput(true)
+        assertTrue(viewport.dispatch(MotionEvent.ACTION_DOWN, 150f to 120f))
+        assertTrue(viewport.dispatch(MotionEvent.ACTION_MOVE, 120f to 120f))
+        assertTrue(viewport.dispatch(MotionEvent.ACTION_UP, 120f to 120f))
+        viewport.assertViewport(width = 300, translationX = 60f)
+
+        assertTrue(viewport.dispatch(MotionEvent.ACTION_DOWN, 120f to 120f))
+        assertTrue(viewport.dispatch(MotionEvent.ACTION_MOVE, 200f to 120f))
+        viewport.assertViewport(width = 300, translationX = 90f)
+        assertTrue(viewport.dispatch(SECOND_POINTER_DOWN, 200f to 120f, 250f to 120f))
+        assertTrue(viewport.dispatch(MotionEvent.ACTION_CANCEL, 200f to 120f, 250f to 120f))
+
+        viewport.assertViewport(width = 300, translationX = 60f)
+    }
+
+    private fun withViewport(
+        inputFirst: Boolean = false,
+        zoomed: Boolean = true,
+        test: (Viewport) -> Unit,
+    ) {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
         val viewport = Viewport(activity.get(), inputFirst)
         try {
             viewport.relayout(width = 300, contentWidth = 240)
-            viewport.zoomAndPan()
-            viewport.assertViewport(width = 300, translationX = 90f)
+            if (zoomed) {
+                viewport.zoomAndPan()
+                viewport.assertViewport(width = 300, translationX = 90f)
+            }
             viewport.clearPointerDraws()
             test(viewport)
         } finally {
@@ -118,37 +168,64 @@ class RemoteViewportLayoutTest {
             movedFirst: Pair<Float, Float>,
             movedSecond: Pair<Float, Float>,
         ) {
-            val downTime = SystemClock.uptimeMillis()
-            var eventTime = downTime
-            fun dispatch(action: Int, vararg points: Pair<Float, Float>) {
-                val properties = Array(points.size) { index ->
-                    MotionEvent.PointerProperties().apply {
-                        id = index
-                        toolType = MotionEvent.TOOL_TYPE_FINGER
-                    }
-                }
-                val coordinates = Array(points.size) { index ->
-                    MotionEvent.PointerCoords().apply {
-                        x = points[index].first
-                        y = points[index].second
-                        pressure = 1f
-                        size = 1f
-                    }
-                }
-                val event = MotionEvent.obtain(
-                    downTime, eventTime++, action, points.size, properties, coordinates,
-                    0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0,
-                )
-                try {
-                    assertTrue(controller.onTouch(input, event))
-                } finally {
-                    event.recycle()
+            assertTrue(dispatch(MotionEvent.ACTION_DOWN, first))
+            assertTrue(dispatch(SECOND_POINTER_DOWN, first, second))
+            assertTrue(dispatch(MotionEvent.ACTION_MOVE, movedFirst, movedSecond))
+            assertTrue(dispatch(MotionEvent.ACTION_CANCEL, movedFirst, movedSecond))
+        }
+
+        fun assertNoRemoteInput() = assertTrue(sent.isEmpty())
+
+        fun assertClickAtTopLeft(x: Float, y: Float) {
+            assertEquals(
+                listOf(
+                    RemoteInputEvent(InputType.MOUSE_MOVE, value1 = 0, value2 = 0),
+                    RemoteInputEvent(InputType.MOUSE_LEFT),
+                    RemoteInputEvent(InputType.MOUSE_LEFT, flags = Protocol.INPUT_FLAG_RELEASE),
+                ),
+                sent,
+            )
+            val (pointerX, pointerY) = pointerDraws.last()
+            assertEquals(x, pointerX, 0.01f)
+            assertEquals(y, pointerY, 0.01f)
+        }
+
+        private var downTime = 0L
+        private var eventTime = 0L
+
+        fun dispatch(action: Int, vararg points: Pair<Float, Float>): Boolean {
+            if (action == MotionEvent.ACTION_DOWN) {
+                downTime = SystemClock.uptimeMillis()
+                eventTime = downTime
+            }
+            val properties = Array(points.size) { index ->
+                MotionEvent.PointerProperties().apply {
+                    id = index
+                    toolType = MotionEvent.TOOL_TYPE_FINGER
                 }
             }
-            dispatch(MotionEvent.ACTION_DOWN, first)
-            dispatch(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), first, second)
-            dispatch(MotionEvent.ACTION_MOVE, movedFirst, movedSecond)
-            dispatch(MotionEvent.ACTION_CANCEL, movedFirst, movedSecond)
+            val coordinates = Array(points.size) { index ->
+                MotionEvent.PointerCoords().apply {
+                    x = points[index].first
+                    y = points[index].second
+                    pressure = 1f
+                    size = 1f
+                }
+            }
+            val event = MotionEvent.obtain(
+                downTime, eventTime++, action, points.size, properties, coordinates,
+                0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0,
+            )
+            try {
+                return controller.onTouch(input, event)
+            } finally {
+                event.recycle()
+            }
         }
+    }
+
+    private companion object {
+        val SECOND_POINTER_DOWN = MotionEvent.ACTION_POINTER_DOWN or
+            (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
     }
 }

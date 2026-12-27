@@ -28,6 +28,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.edit
 import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -110,6 +111,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     private var selectedRateControl = VideoRateControl.CBR
     private var showPerformanceStats = false
     private var remoteMenuExpanded = false
+    private var directInput = false
     private var remoteModeActive = false
     private var connectionPreparing = false
     private val firstSinkFrame = AtomicBoolean(false)
@@ -175,7 +177,19 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
         }
+        val inputSettings = getSharedPreferences("remote_input", MODE_PRIVATE)
+        directInput = inputSettings.getBoolean("direct_touch", false)
         addRemoteAction(keyboardButton)
+        addRemoteAction(secondaryButton(touchModeAction()).apply {
+            isFocusable = false
+            setOnClickListener {
+                directInput = !directInput
+                touchController?.setDirectInput(directInput)
+                inputSettings.edit { putBoolean("direct_touch", directInput) }
+                text = touchModeAction()
+                setRemoteMenuExpanded(false)
+            }
+        })
         addRemoteAction(performanceButton)
         addRemoteAction(remoteStopButton)
         remoteToolbar = LinearLayout(this).apply {
@@ -185,7 +199,9 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             addView(remoteMenuButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
                 gravity = Gravity.END
             })
-            addView(remoteActionsPanel, LinearLayout.LayoutParams(
+            addView(ScrollView(context).apply {
+                addView(remoteActionsPanel)
+            }, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(6) })
@@ -249,6 +265,9 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             if (params.bottomMargin != bottomMargin) {
                 params.bottomMargin = bottomMargin
                 remoteViewport.layoutParams = params
+                val menuParams = remoteToolbar.layoutParams as FrameLayout.LayoutParams
+                menuParams.bottomMargin = bottomMargin + dp(12)
+                remoteToolbar.layoutParams = menuParams
             }
             insets
         }
@@ -803,7 +822,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             contentView = readyRenderer,
             send = { input -> session?.sendInput(input) == true },
             onPointerMoved = ::positionRemoteCursor,
-        )
+        ).apply { setDirectInput(directInput) }
         remoteViewport.addView(readyRenderer, 0, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -1178,6 +1197,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         if (!visible) renderPerformanceStats(RtcPerformanceStats())
         session?.setPerformanceStatsEnabled(visible)
     }
+
+    private fun touchModeAction(): String = if (directInput) "改用触控板" else "改用直触"
 
     private fun setRemoteMenuExpanded(expanded: Boolean) {
         remoteMenuExpanded = expanded

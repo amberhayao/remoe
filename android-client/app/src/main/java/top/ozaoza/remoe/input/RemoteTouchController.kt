@@ -17,6 +17,7 @@ class RemoteTouchController(
         touchSlopPx = ViewConfiguration.get(view.context).scaledTouchSlop.toFloat(),
         emit = send,
         relativeCoordinates = viewport::moveRemotePointer,
+        absoluteCoordinates = viewport::remoteCoordinates,
         onPointerMoved = ::positionPointer,
         panViewport = ::panViewport,
         zoomViewport = ::zoomViewport,
@@ -24,8 +25,13 @@ class RemoteTouchController(
         doubleTapDistancePx = 28f * view.resources.displayMetrics.density,
     )
     private var gestureAccepted = false
+    private var panBeforeTouch: ViewportTransform.Point? = null
     private var pendingLayout: OneShotPreDrawListener? = null
-    private val layoutChangeListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+    private val layoutChangeListener = View.OnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+        if (engine.inDirectMode && (l != oldL || t != oldT || r != oldR || b != oldB)) {
+            // Do not turn a press from the previous geometry into a click on a different target.
+            cancel()
+        }
         // The other layer may still have its previous size in this callback.
         pendingLayout?.removeListener()
         pendingLayout = OneShotPreDrawListener.add(view) {
@@ -53,12 +59,16 @@ class RemoteTouchController(
                     return false
                 }
                 gestureAccepted = true
+                panBeforeTouch = if (engine.inDirectMode) viewport.panOffset() else null
                 engine.down(pointerId, point)
             }
             else -> if (!gestureAccepted) return false
         }
         when (event.actionMasked) {
             MotionEvent.ACTION_POINTER_DOWN -> {
+                // The first finger can briefly pan before a second one joins a pinch.
+                panBeforeTouch?.let { if (viewport.restorePan(it)) engine.refreshPointer() }
+                panBeforeTouch = null
                 pointerDown(event)
             }
             MotionEvent.ACTION_MOVE -> move(event)
@@ -71,6 +81,7 @@ class RemoteTouchController(
                     event.getPointerId(index),
                     event.point(index),
                 )
+                panBeforeTouch = null
                 touchedView.performClick()
                 gestureAccepted = false
             }
@@ -80,8 +91,16 @@ class RemoteTouchController(
         return true
     }
 
+    fun setDirectInput(enabled: Boolean) {
+        if (engine.inDirectMode == enabled) return
+        gestureAccepted = false
+        panBeforeTouch = null
+        engine.setDirectInput(enabled)
+    }
+
     fun cancel() {
         engine.cancel()
+        panBeforeTouch = null
         gestureAccepted = false
     }
 

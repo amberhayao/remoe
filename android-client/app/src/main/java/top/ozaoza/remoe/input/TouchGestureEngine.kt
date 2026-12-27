@@ -6,7 +6,7 @@ import top.ozaoza.remoe.protocol.InputType
 import top.ozaoza.remoe.protocol.Protocol
 import top.ozaoza.remoe.protocol.RemoteInputEvent
 
-/** Converts Android touch gestures into the Web client's trackpad-style pointer controls. */
+/** Trackpad by default; direct touch reuses the same remote pointer and button state. */
 class TouchGestureEngine(
     private val touchSlopPx: Float,
     private val emit: (RemoteInputEvent) -> Boolean,
@@ -30,6 +30,7 @@ class TouchGestureEngine(
     private val tapDistancePx: Float = 18f,
     private val doubleTapDistancePx: Float = 28f,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val absoluteCoordinates: (Point) -> Pair<Int, Int>? = { null },
 ) {
     data class Point(val x: Float, val y: Float)
 
@@ -42,7 +43,7 @@ class TouchGestureEngine(
         val secondX: Float,
         val secondY: Float,
     )
-    private enum class Mode { IDLE, SINGLE, DRAG, MULTI }
+    private enum class Mode { IDLE, SINGLE, DRAG, PAN, MULTI }
     private enum class MultiMode { PAN, PINCH }
 
     private var pointerCount = 0
@@ -52,6 +53,9 @@ class TouchGestureEngine(
     private var secondPointerId = -1
     private var secondPointerX = 0f
     private var secondPointerY = 0f
+    private var directInput = false
+    val inDirectMode get() = directInput
+    private var pinchCandidateAt: Long? = null
     private var mode = Mode.IDLE
     private var primaryPointerId = -1
     private var startedAtMs = 0L
@@ -59,7 +63,7 @@ class TouchGestureEngine(
     private var gestureDistance = 0f
     private var maximumPointers = 0
     private var lastTap: Tap? = null
-    private var leftPressed = false
+    private var pressedButton: InputType? = null
     private var multiMode: MultiMode? = null
     private var multiStartCenterX = 0f
     private var multiStartCenterY = 0f
@@ -80,19 +84,25 @@ class TouchGestureEngine(
         require(doubleTapDistancePx > 0f)
     }
 
+    fun setDirectInput(enabled: Boolean) {
+        if (directInput == enabled) return
+        cancel()
+        directInput = enabled
+    }
+
     fun down(pointerId: Int, point: Point) {
-        releaseLeft()
         resetGesture()
+        if (!releaseButton()) return
         setPointers(pointerId, point.x, point.y)
         primaryPointerId = pointerId
         startedAtMs = clockMs()
         start = point
         maximumPointers = 1
         val previousTap = lastTap
-        if (previousTap != null && startedAtMs - previousTap.timeMs in 0 until DOUBLE_TAP_TIMEOUT_MS &&
+        if (!directInput && previousTap != null && startedAtMs - previousTap.timeMs in 0 until DOUBLE_TAP_TIMEOUT_MS &&
             distance(previousTap.point, point) < doubleTapDistancePx
         ) {
-            pressLeft()
+            if (!press(InputType.MOUSE_LEFT)) return cancel()
             mode = Mode.DRAG
             lastTap = null
         } else {
@@ -124,11 +134,16 @@ class TouchGestureEngine(
     ) {
         setPointers(firstId, firstX, firstY, secondId, secondX, secondY, activeCount)
         if (pointerCount < 2) return
-        releaseLeft()
+        if (directInput && (pointerCount > 2 || mode == Mode.IDLE)) {
+            cancel()
+            return
+        }
+        if (!releaseButton()) return cancel()
         lastTap = null
         mode = Mode.MULTI
         maximumPointers = maxOf(maximumPointers, activeCount)
         multiMode = null
+        pinchCandidateAt = null
         multiStartCenterX = centerX()
         multiStartCenterY = centerY()
         lastCenterX = multiStartCenterX
@@ -187,6 +202,7 @@ class TouchGestureEngine(
             val centerX = centerX()
             val centerY = centerY()
             val spread = spread()
+            if (directInput) return moveDirectPair(centerX, centerY, spread)
             var deltaX = centerX - lastCenterX
             var deltaY = centerY - lastCenterY
             var scaleFactor = if (lastSpread > 0f) spread / lastSpread else 1f
@@ -202,16 +218,7 @@ class TouchGestureEngine(
             }
             when (multiMode) {
                 MultiMode.PINCH -> zoomViewport(scaleFactor, centerX, centerY, deltaX, deltaY)
-                MultiMode.PAN -> if (!panViewport(deltaX, deltaY)) {
-                    horizontalWheelRemainder = sendWheel(
-                        InputType.MOUSE_HORIZONTAL_WHEEL,
-                        horizontalWheelRemainder + deltaX * scrollScale,
-                    )
-                    verticalWheelRemainder = sendWheel(
-                        InputType.MOUSE_WHEEL,
-                        verticalWheelRemainder + deltaY * scrollScale,
-                    )
-                }
+                MultiMode.PAN -> if (!panViewport(deltaX, deltaY)) scroll(deltaX, deltaY)
                 null -> Unit
             }
             lastCenterX = centerX
@@ -249,7 +256,11 @@ class TouchGestureEngine(
                 previousY = currentY
             }
         }
-        moveRelative(currentX - previousX, currentY - previousY)
+        if (directInput) {
+            moveDirect(Point(currentX, currentY), Point(previousX, previousY))
+        } else {
+            moveRelative(currentX - previousX, currentY - previousY)
+        }
     }
 
     fun pointerUp(pointerId: Int, remainingPointers: Map<Int, Point>) {
@@ -289,29 +300,120 @@ class TouchGestureEngine(
         val isTap = now - startedAtMs in 0 until TAP_TIMEOUT_MS &&
             gestureDistance < tapDistancePx
         when (mode) {
-            Mode.SINGLE -> if (isTap) {
+            Mode.SINGLE -> if (directInput) {
+                finishDirectTap(point, now)
+            } else if (isTap) {
                 click(InputType.MOUSE_LEFT)
                 lastTap = Tap(now, start)
             } else {
                 lastTap = null
             }
             Mode.DRAG -> {
-                releaseLeft()
+                if (directInput && (point.x != firstPointerX || point.y != firstPointerY)) moveTo(point)
+                releaseButton()
                 lastTap = null
             }
             Mode.MULTI -> {
-                if (isTap && maximumPointers == 2 && multiMode == null) {
+                if (!directInput && isTap && maximumPointers == 2 && multiMode == null) {
                     click(InputType.MOUSE_RIGHT)
                 }
                 lastTap = null
             }
-            Mode.IDLE -> Unit
+            Mode.IDLE, Mode.PAN -> Unit
         }
         resetGesture()
     }
 
+    private fun moveDirectPair(x: Float, y: Float, spread: Float) {
+        val dx = x - lastCenterX
+        val dy = y - lastCenterY
+        val previousSpread = lastSpread
+        lastCenterX = x
+        lastCenterY = y
+        lastSpread = spread
+
+        val deciding = multiMode == null
+        if (deciding) {
+            val travel = hypot(x - multiStartCenterX, y - multiStartCenterY)
+            val change = abs(spread - startSpread)
+            if (maxOf(travel, change) < touchSlopPx) return
+            // Staggered finger movement can briefly make a scroll look like a pinch.
+            val candidate = pinchCandidateAt
+            if (candidate == null && change > travel && change <= 2f * travel) {
+                pinchCandidateAt = clockMs()
+                return
+            }
+            if (candidate != null && maxOf(change, travel) <= 2f * minOf(change, travel) &&
+                clockMs() - candidate < PINCH_PROBE_MS
+            ) return
+            if (change <= travel) {
+                multiMode = MultiMode.PAN
+                return // Start accumulating wheel deltas here, not at finger landing.
+            }
+            multiMode = MultiMode.PINCH
+        }
+        if (multiMode == MultiMode.PINCH) {
+            val base = if (deciding) startSpread else previousSpread
+            if (base > 0f) zoomViewport(spread / base, multiStartCenterX, multiStartCenterY, 0f, 0f)
+        } else if (moveTo(Point(x, y))) {
+            scroll(dx, dy)
+        }
+    }
+
+    private fun scroll(dx: Float, dy: Float) {
+        horizontalWheelRemainder = sendWheel(
+            InputType.MOUSE_HORIZONTAL_WHEEL, horizontalWheelRemainder + dx * scrollScale,
+        )
+        verticalWheelRemainder = sendWheel(
+            InputType.MOUSE_WHEEL, verticalWheelRemainder + dy * scrollScale,
+        )
+    }
+
+    private fun moveDirect(point: Point, previous: Point) {
+        if (mode == Mode.SINGLE) {
+            if (distance(start, point) <= touchSlopPx) return
+            lastTap = null
+            if (clockMs() - startedAtMs < LONG_PRESS_MS) {
+                // A normal swipe only moves the picture, even when it is already at an edge.
+                mode = Mode.PAN
+                panViewport(point.x - start.x, point.y - start.y)
+                return
+            }
+            // Start dragging the item under the initial press, not the one under the moved finger.
+            if (!moveTo(start)) return cancel()
+            if (!press(InputType.MOUSE_LEFT)) return cancel()
+            mode = Mode.DRAG
+        }
+        if (mode == Mode.DRAG) moveTo(point)
+        if (mode == Mode.PAN) panViewport(point.x - previous.x, point.y - previous.y)
+    }
+
+    private fun finishDirectTap(point: Point, now: Long) {
+        val previous = lastTap
+        lastTap = null
+        if (distance(start, point) > touchSlopPx) return
+        val held = now - startedAtMs >= LONG_PRESS_MS
+        // Reuse the first tap location so finger jitter does not turn a double-click into two singles.
+        val repeat = previous?.takeIf {
+            !held && now - it.timeMs in 0 until DOUBLE_TAP_TIMEOUT_MS &&
+                distance(it.point, start) <= touchSlopPx
+        }
+        if (!moveTo(repeat?.point ?: start)) return
+        click(if (held) InputType.MOUSE_RIGHT else InputType.MOUSE_LEFT)
+        if (!held && repeat == null) lastTap = Tap(now, start)
+    }
+
+    private fun moveTo(point: Point): Boolean {
+        val (x, y) = absoluteCoordinates(point) ?: return false
+        if (!emit(RemoteInputEvent(InputType.MOUSE_MOVE, value1 = x, value2 = y))) return false
+        mouseX = x
+        mouseY = y
+        onPointerMoved(x, y)
+        return true
+    }
+
     fun cancel() {
-        releaseLeft()
+        releaseButton()
         lastTap = null
         resetGesture()
     }
@@ -329,21 +431,24 @@ class TouchGestureEngine(
         onPointerMoved(mouseX, mouseY)
     }
 
-    private fun pressLeft() {
-        if (leftPressed) return
-        emit(RemoteInputEvent(InputType.MOUSE_LEFT))
-        leftPressed = true
+    private fun press(type: InputType): Boolean {
+        if (pressedButton != null || !emit(RemoteInputEvent(type))) return false
+        pressedButton = type
+        return true
     }
 
-    private fun releaseLeft() {
-        if (!leftPressed) return
-        emit(RemoteInputEvent(InputType.MOUSE_LEFT, flags = Protocol.INPUT_FLAG_RELEASE))
-        leftPressed = false
+    private fun releaseButton(): Boolean {
+        val type = pressedButton ?: return true
+        val release = RemoteInputEvent(type, flags = Protocol.INPUT_FLAG_RELEASE)
+        // A failed flush of the final pointer move can reject the release itself. Retry once,
+        // then keep it pending for cancellation or the next gesture in this session.
+        if (!emit(release) && !emit(release)) return false
+        pressedButton = null
+        return true
     }
 
     private fun click(type: InputType) {
-        emit(RemoteInputEvent(type))
-        emit(RemoteInputEvent(type, flags = Protocol.INPUT_FLAG_RELEASE))
+        if (press(type)) releaseButton()
     }
 
     private fun moveRelative(deltaX: Float, deltaY: Float) {
@@ -359,9 +464,10 @@ class TouchGestureEngine(
     }
 
     private fun sendWheel(type: InputType, accumulated: Float): Float {
-        val integral = accumulated.toInt()
-        if (integral == 0) return accumulated
-        val amount = integral.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+        // Direct touch sends whole Windows wheel detents, retaining sub-detent motion.
+        val step = if (directInput) WHEEL_DELTA else 1
+        val amount = accumulated.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()) / step * step
+        if (amount == 0) return accumulated
         emit(RemoteInputEvent(type, value1 = amount))
         return accumulated - amount
     }
@@ -450,6 +556,9 @@ class TouchGestureEngine(
         hypot(secondPointerX - firstPointerX, secondPointerY - firstPointerY)
 
     private companion object {
+        const val LONG_PRESS_MS = 480L
+        const val PINCH_PROBE_MS = 50L
+        const val WHEEL_DELTA = 120
         const val TAP_TIMEOUT_MS = 500L
         const val DOUBLE_TAP_TIMEOUT_MS = 350L
     }

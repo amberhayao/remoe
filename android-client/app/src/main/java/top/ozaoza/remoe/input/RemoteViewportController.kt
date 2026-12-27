@@ -8,6 +8,15 @@ class RemoteViewportController(
 ) {
     private val transform = ViewportTransform()
 
+    // FrameLayout rounds the centered child position down when the size difference is odd.
+    private val offsetX get() = contentView.left - inputView.left + (contentView.width - inputView.width) / 2f
+    private val offsetY get() = contentView.top - inputView.top + (contentView.height - inputView.height) / 2f
+
+    fun panOffset() = ViewportTransform.Point(transform.translationX, transform.translationY)
+
+    fun restorePan(offset: ViewportTransform.Point): Boolean =
+        panBy(offset.x - transform.translationX, offset.y - transform.translationY)
+
     fun zoomBy(
         scaleFactor: Float,
         focusX: Float,
@@ -17,7 +26,7 @@ class RemoteViewportController(
     ) {
         transform.zoomBy(
             scaleFactor,
-            ViewportTransform.Point(focusX, focusY),
+            ViewportTransform.Point(focusX - offsetX, focusY - offsetY),
             ViewportTransform.Point(focusDeltaX, focusDeltaY),
             contentView.width,
             contentView.height,
@@ -42,7 +51,7 @@ class RemoteViewportController(
 
     fun remoteCoordinates(point: TouchGestureEngine.Point): Pair<Int, Int>? {
         val mapped = transform.mapToContent(
-            ViewportTransform.Point(point.x, point.y),
+            ViewportTransform.Point(point.x - offsetX, point.y - offsetY),
             contentView.width,
             contentView.height,
             inputView.width,
@@ -79,9 +88,9 @@ class RemoteViewportController(
         val contentX = remoteX.coerceIn(0, 65_535) * (contentView.width - 1f) / 65_535f
         val contentY = remoteY.coerceIn(0, 65_535) * (contentView.height - 1f) / 65_535f
         onCoordinates(
-            inputView.width / 2f +
+            inputView.width / 2f + offsetX +
                 (contentX - contentView.width / 2f) * transform.scale + transform.translationX,
-            inputView.height / 2f +
+            inputView.height / 2f + offsetY +
                 (contentY - contentView.height / 2f) * transform.scale + transform.translationY,
         )
         return true
