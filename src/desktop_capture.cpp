@@ -29,9 +29,9 @@ void check_hr(HRESULT hr, const char* operation) {
 } // namespace
 
 DesktopCapture::DesktopCapture(std::uint32_t output_index, std::wstring monitor_path,
-                               std::wstring virtual_instance)
+                               std::wstring virtual_instance, DesktopPolicy desktop_policy)
     : output_index_(output_index), physical_monitor_path_(std::move(monitor_path)),
-      virtual_instance_(std::move(virtual_instance)) {
+      virtual_instance_(std::move(virtual_instance)), desktop_policy_(desktop_policy) {
     initialize_device();
     create_duplication();
 }
@@ -122,7 +122,7 @@ void DesktopCapture::release_duplication() {
 
 std::unique_ptr<DesktopCapture> DesktopCapture::reopen_same_output() {
     release_duplication();
-    auto staged = std::make_unique<DesktopCapture>(output_index_, physical_monitor_path_, virtual_instance_);
+    auto staged = std::make_unique<DesktopCapture>(output_index_, physical_monitor_path_, virtual_instance_, desktop_policy_);
     if (!display_detail::same_display_name(staged->bound_source_name_.c_str(), bound_source_name_.c_str()) ||
         staged->width_ != width_ || staged->height_ != height_ || staged->left_ != left_ || staged->top_ != top_) {
         throw std::runtime_error("desktop output changed during encoder recovery");
@@ -170,7 +170,10 @@ void DesktopCapture::use_device(ID3D11Device* device) {
 void DesktopCapture::create_duplication() {
     desktop_thread_.run([&](InputDesktopThread::State state) {
         desktop_generation_ = state.generation;
-        if (!state.available) { duplication_.Reset(); return; }
+        if (!state.available || (desktop_policy_ == DesktopPolicy::DefaultOnly && !state.default_desktop)) {
+            duplication_.Reset();
+            return;
+        }
         const HRESULT hr = try_create_duplication();
         if (!capture_detail::is_retryable_duplication_error(hr)) {
             check_hr(hr, "IDXGIOutput1::DuplicateOutput");
@@ -231,13 +234,17 @@ CaptureResult DesktopCapture::acquire_frame_impl(ID3D11Texture2D* destination, s
     CaptureResult result = CaptureResult::Unavailable;
     desktop_thread_.run([&](InputDesktopThread::State state) {
         check_hr(device_->GetDeviceRemovedReason(), "D3D11 device removed during desktop transition");
-        if (desktop_generation_ != state.generation || !state.available) {
+        const bool changed = desktop_generation_ != state.generation;
+        const bool local_only = desktop_policy_ == DesktopPolicy::DefaultOnly;
+        if (changed || !state.available || (local_only && !state.default_desktop)) {
             duplication_.Reset();
             video_processor_.Reset();
             video_enumerator_.Reset();
             desktop_generation_ = state.generation;
         }
-        if (state.available) result = acquire_on_desktop(destination, content_width, content_height, timeout, mode);
+        if (state.available && (!local_only || (state.default_desktop && !changed))) {
+            result = acquire_on_desktop(destination, content_width, content_height, timeout, mode);
+        }
     });
     return result;
 }

@@ -294,7 +294,7 @@ if(REMOE_BUILD_GDI_HOST)
     target_link_libraries(remoe_host_gdi PRIVATE gdi32 user32)
 endif()
 
-# Standalone AV1 recorder; FFmpeg only remuxes the encoded stream into MP4.
+# Standalone AV1 recorder; FFmpeg is needed only for MP4 remux.
 add_executable(remoe_recorder WIN32 src/recorder_main.cpp src/desktop_capture.cpp src/remoe.rc
     src/video_encoder.cpp src/nvenc_encoder.cpp src/nvenc_api_loader.cpp
     "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoder.cpp"
@@ -308,7 +308,7 @@ if(TARGET remoe_vpl_dispatcher)
 endif()
 target_compile_definitions(remoe_recorder PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 target_compile_options(remoe_recorder PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
-target_link_libraries(remoe_recorder PRIVATE remoe_physical_display d3d11 dxgi ole32 shell32 user32 gdi32 winmm)
+target_link_libraries(remoe_recorder PRIVATE remoe_physical_display d3d11 dwmapi dxgi ole32 shell32 user32 gdi32 winmm)
 install(TARGETS remoe_recorder RUNTIME DESTINATION bin)
 
 if(REMOE_BUILD_X264_HOST)
@@ -498,6 +498,11 @@ if(BUILD_TESTING)
     add_executable(remoe_video_yuv420_test tests/video_yuv420_test.cpp)
     target_include_directories(remoe_video_yuv420_test PRIVATE src)
     add_test(NAME video_yuv420 COMMAND remoe_video_yuv420_test)
+
+    add_executable(remoe_recorder_options_test tests/recorder_options_test.cpp)
+    target_include_directories(remoe_recorder_options_test PRIVATE src)
+    target_compile_options(remoe_recorder_options_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+    add_test(NAME recorder_options COMMAND remoe_recorder_options_test)
 
     add_executable(remoe_client_video_mode_test tests/client_video_mode_test.cpp src/client_options.cpp)
     target_compile_definitions(remoe_client_video_mode_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)

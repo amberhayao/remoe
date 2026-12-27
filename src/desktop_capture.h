@@ -16,8 +16,10 @@ namespace remoe {
 
 class DesktopCapture {
 public:
+    enum class DesktopPolicy { FollowInputDesktop, DefaultOnly };
     explicit DesktopCapture(std::uint32_t output_index, std::wstring monitor_path = {},
-                            std::wstring virtual_instance = {});
+                            std::wstring virtual_instance = {},
+                            DesktopPolicy desktop_policy = DesktopPolicy::FollowInputDesktop);
 
     DesktopCapture(const DesktopCapture&) = delete;
     DesktopCapture& operator=(const DesktopCapture&) = delete;
@@ -77,6 +79,7 @@ private:
     std::wstring physical_monitor_path_;
     std::wstring virtual_instance_;
     std::wstring bound_source_name_;
+    DesktopPolicy desktop_policy_;
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
     std::int32_t left_ = 0;
