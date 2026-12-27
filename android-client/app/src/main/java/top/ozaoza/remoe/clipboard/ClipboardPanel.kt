@@ -52,9 +52,10 @@ internal class ClipboardPanel(private val context: Context) {
         send: (String) -> Boolean,
         hostHistory: HostClipboardHistory?,
         setHostHistoryEnabled: (Boolean) -> Boolean,
+        fileAction: (() -> Unit)? = null,
     ) {
         if (!clipboard.isAvailable()) {
-            message("剪贴板通道尚未就绪")
+            if (fileAction != null) fileAction() else message("剪贴板通道尚未就绪")
             return
         }
         dismiss()
@@ -67,6 +68,10 @@ internal class ClipboardPanel(private val context: Context) {
             val padding = (16 * resources.displayMetrics.density).roundToInt()
             setPadding(padding, 0, padding, 0)
             addView(sendButton)
+            if (fileAction != null) addView(Button(context).apply {
+                text = "文件收发"
+                setOnClickListener { fileAction() }
+            })
             addView(toggle)
             addView(TextView(context).apply {
                 text = "历史默认关闭，只保留电脑最近发来的一条文本。开启后仅记录本次连接后续收到的文本；不会自动复制到手机。"

@@ -57,6 +57,7 @@ import top.ozaoza.remoe.binding.ManagedHostConnector
 import top.ozaoza.remoe.binding.ManagedHostRequest
 import top.ozaoza.remoe.binding.QrScannerActivity
 import top.ozaoza.remoe.clipboard.ClipboardPanel
+import top.ozaoza.remoe.clipboard.FileClipboardPanel
 import top.ozaoza.remoe.input.RemoteCursorView
 import top.ozaoza.remoe.input.RemoteKeyPanels
 import top.ozaoza.remoe.input.RemoteStatsView
@@ -179,6 +180,9 @@ class MainActivity : ComponentActivity() {
     private var activeBinding: ActiveBinding? = null
     private var bindingForeground = false
     private var session: RtcSession? = null
+    private val fileClipboardPanel = FileClipboardPanel(this) { session?.fileClipboard }
+    private lateinit var nextFileClipboard: CheckBox
+    private var fileClipboardConsentGeneration: Long? = null
     private var remoteTrack: VideoTrack? = null
     private var remoteVideoSink: VideoSink? = null
     private var selectedRateControl = VideoRateControl.CBR
@@ -295,6 +299,7 @@ class MainActivity : ComponentActivity() {
                             active.supportsExtension(top.ozaoza.remoe.protocol.SessionExtension.CLIPBOARD_HISTORY)
                         },
                         active::setClipboardHistoryEnabled,
+                        fileClipboardPanel::show.takeIf { active.fileClipboard?.ready == true },
                     )
                 }
             },
@@ -498,6 +503,12 @@ class MainActivity : ComponentActivity() {
                 typeface = Typeface.DEFAULT_BOLD
             }, matchWrap(top = 30))
             addView(accountActions, matchWrap(top = 8))
+            nextFileClipboard = CheckBox(context).apply {
+                text = "下次手动连接允许文件收发（电脑可能发来文件，另存需确认）"
+                setTextColor(Color.WHITE)
+                isSaveEnabled = false
+            }
+            addView(nextFileClipboard, matchWrap(top = 8))
             addView(hostListView, matchWrap(top = 12))
             val invitePanel = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -890,6 +901,7 @@ class MainActivity : ComponentActivity() {
         if (!nativeSessionStore.isCurrent(account) || session != null || connectionPreparing) return
         val video = readConnectionSettings() ?: return
         val generation = sessionPolicy.start(hostId, account) ?: return
+        captureFileClipboardConsent(generation)
         reconnectViewport = reconnectViewport?.takeIf { it.target.matches(sessionPolicy.desktop(generation)) }
         bindingHandler.removeCallbacks(tryResume)
         requestManagedInvite(generation, hostId, account, video, ManagedHostRequest.Connect, consumeReceiveAudio())
@@ -960,6 +972,7 @@ class MainActivity : ComponentActivity() {
         }
         val video = readConnectionSettings() ?: return
         val generation = sessionPolicy.start() ?: return
+        captureFileClipboardConsent(generation)
         reconnectViewport = null
         bindingHandler.removeCallbacks(tryResume)
         startRtc(generation, invite, video, receiveAudio = consumeReceiveAudio())
@@ -967,6 +980,11 @@ class MainActivity : ComponentActivity() {
 
     private fun consumeReceiveAudio(): Boolean = receiveAudioCheck.isChecked.also {
         receiveAudioCheck.isChecked = false
+    }
+
+    private fun captureFileClipboardConsent(generation: Long) {
+        fileClipboardConsentGeneration = generation.takeIf { nextFileClipboard.isChecked }
+        nextFileClipboard.isChecked = false
     }
 
     private fun readConnectionSettings(): VideoConnectionSettings? {
@@ -1021,6 +1039,8 @@ class MainActivity : ComponentActivity() {
                 runtime.onSuccess { readyRuntime ->
                     try {
                         ensureRemoteRenderer(generation, readyRuntime)
+                        val fileConsent = fileClipboardConsentGeneration == generation
+                        fileClipboardConsentGeneration = null
                         val readySession = RtcSession(
                             runtime = readyRuntime,
                             httpClient = if (account == null) app.httpClient else bindingClient.managedSignalTransport,
@@ -1033,6 +1053,7 @@ class MainActivity : ComponentActivity() {
                             dynamicResolution = dynamicResolution,
                             diagnostics = app.diagnosticLog,
                             observer = sessionObserver(generation),
+                            fileClipboardContext = this.takeIf { fileConsent },
                         )
                         session = readySession
                         connectionPreparing = false
@@ -1070,6 +1091,7 @@ class MainActivity : ComponentActivity() {
         cancelBackgroundSuspend()
         managedConnector.cancel()
         connectionPreparing = false
+        fileClipboardPanel.dismiss()
         clipboardPanel.dismiss()
         hideRemoteKeyboard()
         touchController?.cancel()
@@ -1245,6 +1267,10 @@ class MainActivity : ComponentActivity() {
             clipboardPanel.onClipboardChanged()
         }
 
+        override fun onFileClipboardChanged() = postSessionUi(generation) {
+            fileClipboardPanel.refresh()
+        }
+
         override fun onDiagnostics(summary: String) = postSessionUi(generation) {
             diagnosticsView.text = "$summary\n\n${app.diagnosticLog.snapshot()}"
         }
@@ -1380,6 +1406,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        fileClipboardPanel.dismiss()
         clipboardPanel.dismiss()
         hideRemoteKeyboard()
         touchController?.cancel()

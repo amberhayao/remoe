@@ -5,6 +5,7 @@ internal enum class SessionExtension(private val key: String) {
     TEXT_EDITS("x-remoe-text-edits"),
     CLIPBOARD_HISTORY("x-remoe-clipboard-history"),
     DISPLAYS("x-remoe-displays"),
+    FILE_CLIPBOARD("x-remoe-file-clipboard"),
     WEAK_NETWORK("x-remoe-weak-network"),
     ADAPTIVE_RESOLUTION("x-remoe-adaptive-resolution");
 

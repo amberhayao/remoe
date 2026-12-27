@@ -28,6 +28,7 @@ object Protocol {
 
     const val CLIENT_FLAG_CLIPBOARD_TEXT = 1
     const val CLIENT_FLAG_TEXT_INPUT = 16
+    const val CLIENT_FLAG_CLIPBOARD_FILE = 1 shl 5
     const val INPUT_FLAG_RELEASE = 1
     const val INPUT_FLAG_EXTENDED_KEY = 2
     const val MAX_CLIPBOARD_TEXT_SIZE = 1024 * 1024
@@ -107,6 +108,11 @@ data class ClientConfig(
     val rateControl: VideoRateControl = VideoRateControl.CBR,
     val quality: Int = 0,
 )
+
+internal fun ClientConfig.withFileClipboard(allowed: Boolean, negotiated: Boolean): ClientConfig {
+    val fileFlag = Protocol.CLIENT_FLAG_CLIPBOARD_FILE
+    return copy(flags = if (allowed && negotiated) flags or fileFlag else flags and fileFlag.inv())
+}
 
 data class StreamHeader(
     val codec: VideoCodec,

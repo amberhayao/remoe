@@ -30,6 +30,28 @@ class SessionExtensionTest {
         assertTrue(SessionExtension.advertised("a=x-remoe-clipboard-history:10\n$video").isEmpty())
     }
 
+    @Test fun fileFlagRequiresIndependentAgreementAndSessionOptIn() {
+        val file = SessionExtension.FILE_CLIPBOARD
+        val base = "v=0\n$video\n"
+        val confirm = "v=0\na=x-remoe-file-clipboard:1\n$video\n"
+        val offer = SessionExtension.offer(base, setOf(file))
+        assertEquals(confirm, offer)
+        assertEquals(setOf(file), SessionExtension.advertised(offer))
+        val flags = Protocol.CLIENT_FLAG_CLIPBOARD_TEXT or Protocol.CLIENT_FLAG_TEXT_INPUT
+        val config = ClientConfig(flags = flags or 32) // Clear even a preexisting file bit on fallback.
+        for ((answer, allowed, expected) in listOf(
+            Triple(base, true, flags),
+            Triple(confirm, false, flags),
+            Triple(confirm, true, flags or 32),
+            Triple("$base" + "a=x-remoe-file-clipboard:1\n", true, flags),
+            Triple(confirm.replace(":1", ":2"), true, flags),
+        )) {
+            val agreed = SessionExtension.advertised(offer).intersect(SessionExtension.advertised(answer))
+            val encoded = ClientConfigCodec.encode(config.withFileClipboard(allowed, file in agreed))
+            assertEquals(expected, ClientConfigCodec.decode(encoded).flags)
+        }
+    }
+
     @Test fun legacyAndUnsolicitedFlagsDoNotEnableExtensions() {
         val legacy = "v=0\na=x-remoe-stream-status:12\na=x-remoe-paired:12\n$video"
         assertTrue(SessionExtension.advertised(legacy).isEmpty())

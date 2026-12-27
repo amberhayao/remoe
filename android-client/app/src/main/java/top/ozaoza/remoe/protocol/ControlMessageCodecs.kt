@@ -43,7 +43,7 @@ object ClientConfigCodec {
         }
         if (value.scalePercent !in 10..100 ||
             value.flags and (Protocol.CLIENT_FLAG_CLIPBOARD_TEXT or
-                Protocol.CLIENT_FLAG_TEXT_INPUT).inv() != 0
+                Protocol.CLIENT_FLAG_TEXT_INPUT or Protocol.CLIENT_FLAG_CLIPBOARD_FILE).inv() != 0
         ) {
             throw ProtocolException("invalid ClientConfig scale or flags")
         }

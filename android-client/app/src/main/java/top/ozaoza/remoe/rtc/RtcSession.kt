@@ -1,5 +1,6 @@
 package top.ozaoza.remoe.rtc
 
+import android.content.Context
 import android.os.SystemClock
 import android.view.Choreographer
 import okhttp3.OkHttpClient
@@ -17,12 +18,16 @@ import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.VideoTrack
+import top.ozaoza.remoe.clipboard.FileClipboardCodec
+import top.ozaoza.remoe.clipboard.FilePacketResult
 import top.ozaoza.remoe.clipboard.HostClipboardHistory
 import top.ozaoza.remoe.clipboard.SessionClipboard
+import top.ozaoza.remoe.clipboard.SessionFileClipboard
 import top.ozaoza.remoe.clipboard.clipboardUtf8Size
 import top.ozaoza.remoe.diagnostics.DiagnosticLog
 import top.ozaoza.remoe.protocol.ClientConfig
 import top.ozaoza.remoe.protocol.ClientConfigCodec
+import top.ozaoza.remoe.protocol.withFileClipboard
 import top.ozaoza.remoe.protocol.ClipboardCodec
 import top.ozaoza.remoe.protocol.ClipboardText
 import top.ozaoza.remoe.protocol.InputEventCodec
@@ -65,6 +70,7 @@ class RtcSession(
     private val videoCodecPreference: VideoCodecPreference = VideoCodecPreference.AUTOMATIC,
     private val weakNetwork: Boolean = false,
     private val dynamicResolution: Boolean = false,
+    fileClipboardContext: Context? = null,
 ) {
     interface Observer {
         fun onStatus(message: String)
@@ -74,9 +80,13 @@ class RtcSession(
         fun onDiagnostics(summary: String)
         fun onError(message: String, cause: SessionEnd)
         fun onClipboardChanged() = Unit
+        fun onFileClipboardChanged() = Unit
         fun onDisplayCatalog(catalog: DisplayCatalog) = Unit
     }
 
+    internal val fileClipboard = fileClipboardContext?.let {
+        SessionFileClipboard(it, ::sendFilePacket, observer::onFileClipboardChanged)
+    }
     internal val clipboard = SessionClipboard()
     internal val hostClipboardHistory = HostClipboardHistory()
     private var pendingClipboardHistoryUnsubscribe: Int? = null
@@ -279,6 +289,7 @@ class RtcSession(
     fun close(reason: String = "已断开") {
         if (stopped) return
         stopped = true
+        fileClipboard?.close()
         clipboard.close()
         hostClipboardHistory.clear()
         pendingClipboardHistoryUnsubscribe = null
@@ -426,6 +437,7 @@ class RtcSession(
                             clientConfig.rateControl, weakNetwork, dynamicResolution,
                             video.payloads.any { it.codec == VideoCodec.AV1 },
                         ))
+                        if (fileClipboard != null) add(SessionExtension.FILE_CLIPBOARD)
                     }
                     val signaledSdp = SessionExtension.offer(StreamStatusCodec.advertiseInSdp(video.signaledSdp), enabled)
                     offeredExtensions = enabled.intersect(SessionExtension.advertised(signaledSdp))
@@ -577,7 +589,16 @@ class RtcSession(
 
         override fun onMessage(buffer: DataChannel.Buffer) {
             if (!buffer.binary) return fail("DataChannel 收到了非二进制消息")
-            val source = buffer.data.duplicate()
+            val source = buffer.data.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+            if (source.remaining() >= Int.SIZE_BYTES && source.getInt(source.position()) == FileClipboardCodec.MAGIC) {
+                val files = fileClipboard?.takeIf { it.ready } ?: return
+                if (source.remaining() > FileClipboardCodec.MAX_PACKET) {
+                    files.receive(byteArrayOf()) // Invalidate the partial file without copying the invalid packet.
+                } else {
+                    files.receive(ByteArray(source.remaining()).also { source.get(it) })
+                }
+                return
+            }
             val bytes = ByteArray(source.remaining())
             source.get(bytes)
             handleControlMessage(bytes)
@@ -641,6 +662,7 @@ class RtcSession(
             observer.onStreamHeader(header)
             if (!sendControl(StreamReadyCodec.encode())) throw IllegalStateException("发送 StreamReady 失败")
             if (clipboardTextEnabled) clipboard.markStreamReady()
+            if (supportsExtension(SessionExtension.FILE_CLIPBOARD)) fileClipboard?.markReady()
             status("等待第一张 ${header.codec} 画面…")
         } catch (error: Throwable) {
             fail("控制消息无效：${error.message}")
@@ -649,7 +671,10 @@ class RtcSession(
 
     @Synchronized
     private fun updateClipboardTransport(connected: Boolean) {
-        if (!connected) revokeClipboardHistory() else pushClipboardHistoryUnsubscribe()
+        if (!connected) {
+            fileClipboard?.close()
+            revokeClipboardHistory()
+        } else pushClipboardHistoryUnsubscribe()
         if (clipboardTextEnabled && clipboard.setTransportConnected(connected)) observer.onClipboardChanged()
     }
 
@@ -832,7 +857,11 @@ class RtcSession(
     private fun maybeStartStream() {
         if (stopped || streamRequested || !remoteDescriptionSet || !bootstrapComplete || !videoTrackReady) return
         streamRequested = true
-        if (sendControl(ClientConfigCodec.encode(clientConfig))) {
+        val config = clientConfig.withFileClipboard(
+            allowed = fileClipboard != null,
+            negotiated = supportsExtension(SessionExtension.FILE_CLIPBOARD),
+        )
+        if (sendControl(ClientConfigCodec.encode(config))) {
             videoRequestedAtMs = SystemClock.elapsedRealtime()
         } else {
             fail("发送 ClientConfig 失败")
@@ -850,6 +879,17 @@ class RtcSession(
 
     internal fun supportsExtension(extension: SessionExtension): Boolean =
         !stopped && extension in agreedExtensions
+
+    @Synchronized
+    private fun sendFilePacket(bytes: ByteArray, active: () -> Boolean): FilePacketResult {
+        val channel = control ?: return FilePacketResult.CLOSED
+        if (stopped || fileClipboard?.ready != true || !active() || channel.state() != DataChannel.State.OPEN) {
+            return FilePacketResult.CLOSED
+        }
+        if (channel.bufferedAmount() > FileClipboardCodec.QUEUE_LIMIT - bytes.size) return FilePacketResult.FULL
+        if (!active()) return FilePacketResult.CLOSED
+        return if (sendControl(bytes)) FilePacketResult.SENT else FilePacketResult.CLOSED
+    }
 
     private fun sendControl(bytes: ByteArray): Boolean {
         val channel = control ?: return false
