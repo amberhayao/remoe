@@ -17,10 +17,13 @@ import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.VideoTrack
+import top.ozaoza.remoe.clipboard.SessionClipboard
+import top.ozaoza.remoe.clipboard.clipboardUtf8Size
 import top.ozaoza.remoe.diagnostics.DiagnosticLog
 import top.ozaoza.remoe.protocol.ClientConfig
 import top.ozaoza.remoe.protocol.ClientConfigCodec
 import top.ozaoza.remoe.protocol.ClipboardCodec
+import top.ozaoza.remoe.protocol.ClipboardText
 import top.ozaoza.remoe.protocol.InputEventCodec
 import top.ozaoza.remoe.protocol.InputType
 import top.ozaoza.remoe.protocol.Protocol
@@ -58,8 +61,11 @@ class RtcSession(
         fun onPerformanceStats(stats: RtcPerformanceStats)
         fun onDiagnostics(summary: String)
         fun onError(message: String, cause: SessionEnd)
+        fun onClipboardChanged() = Unit
     }
 
+    internal val clipboard = SessionClipboard()
+    private val clipboardTextEnabled = clientConfig.flags and Protocol.CLIENT_FLAG_CLIPBOARD_TEXT != 0
     private val signalBuffer = SignalFrameBuffer()
     private val pendingCandidates = mutableListOf<IceCandidate>()
     private val remoteMidToMLineIndex = mutableMapOf<String, Int>()
@@ -97,6 +103,7 @@ class RtcSession(
     private var remoteSdpObserver: SdpObserver? = null
     private var inputSequence = 0u
     private var textSequence = 0u
+    private var clipboardSequence = 0u
     private val inputChoreographer = Choreographer.getInstance()
     private val inputFrameCallback = Choreographer.FrameCallback { flushPendingMove() }
     private var pendingMove: RemoteInputEvent? = null
@@ -143,6 +150,14 @@ class RtcSession(
     }
 
     @Synchronized
+    internal fun sendClipboardText(text: String): Boolean {
+        if (stopped || !clipboard.isAvailable() || clipboardUtf8Size(text) == null) return false
+        val sent = sendControl(ClipboardCodec.encode(ClipboardText(text, clipboardSequence)))
+        if (sent) clipboardSequence++
+        return sent
+    }
+
+    @Synchronized
     fun setPerformanceStatsEnabled(enabled: Boolean) {
         if (stopped || performanceStatsEnabled == enabled) return
         performanceStatsEnabled = enabled
@@ -159,6 +174,8 @@ class RtcSession(
     fun close(reason: String = "已断开") {
         if (stopped) return
         stopped = true
+        clipboard.close()
+        if (clipboardTextEnabled) observer.onClipboardChanged()
         pendingMove = null
         if (inputFrameScheduled) {
             inputChoreographer.removeFrameCallback(inputFrameCallback)
@@ -270,6 +287,12 @@ class RtcSession(
 
         override fun onConnectionChange(state: PeerConnection.PeerConnectionState) {
             diagnostics.append("peer", "connection=$state")
+            when (state) {
+                PeerConnection.PeerConnectionState.CONNECTED -> updateClipboardTransport(connected = true)
+                PeerConnection.PeerConnectionState.DISCONNECTED,
+                PeerConnection.PeerConnectionState.CLOSED -> updateClipboardTransport(connected = false)
+                else -> Unit
+            }
             if (state == PeerConnection.PeerConnectionState.FAILED ||
                 state == PeerConnection.PeerConnectionState.CLOSED
             ) fail("PeerConnection 已中断", SessionEnd.TRANSPORT_LOST)
@@ -365,6 +388,7 @@ class RtcSession(
                     sendSignal(SignalFrame(SignalType.READY))
                     maybeAcknowledge()
                 }
+                DataChannel.State.CLOSING -> updateClipboardTransport(connected = false)
                 DataChannel.State.CLOSED -> fail("控制 DataChannel 已关闭", SessionEnd.TRANSPORT_LOST)
                 else -> Unit
             }
@@ -391,8 +415,9 @@ class RtcSession(
                 0
             }
             if (magic == Protocol.CLIPBOARD_MAGIC) {
-                val clipboard = ClipboardCodec.decode(bytes)
-                diagnostics.append("clipboard", "Received text bytes=${bytes.size - 16} seq=${clipboard.sequence}")
+                if (clipboardTextEnabled && clipboard.isAvailable() &&
+                    clipboard.receive(ClipboardCodec.decode(bytes).text)
+                ) observer.onClipboardChanged()
                 return
             }
             if (magic == Protocol.STREAM_STATUS_MAGIC) {
@@ -409,10 +434,15 @@ class RtcSession(
             )
             observer.onStreamHeader(header)
             if (!sendControl(StreamReadyCodec.encode())) throw IllegalStateException("发送 StreamReady 失败")
+            if (clipboardTextEnabled) clipboard.markStreamReady()
             status("等待第一张 ${header.codec} 画面…")
         } catch (error: Throwable) {
             fail("控制消息无效：${error.message}")
         }
+    }
+
+    private fun updateClipboardTransport(connected: Boolean) {
+        if (clipboardTextEnabled && clipboard.setTransportConnected(connected)) observer.onClipboardChanged()
     }
 
     private inner class SignalListener : SignalWebSocket.Listener {

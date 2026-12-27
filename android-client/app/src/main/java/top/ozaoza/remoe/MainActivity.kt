@@ -48,6 +48,7 @@ import top.ozaoza.remoe.binding.BindingState
 import top.ozaoza.remoe.binding.ManagedHostConnector
 import top.ozaoza.remoe.binding.ManagedHostRequest
 import top.ozaoza.remoe.binding.QrScannerActivity
+import top.ozaoza.remoe.clipboard.ClipboardPanel
 import top.ozaoza.remoe.input.RemoteCursorView
 import top.ozaoza.remoe.input.RemoteKeyPanels
 import top.ozaoza.remoe.input.RemoteStatsView
@@ -84,6 +85,7 @@ class MainActivity : ComponentActivity() {
     private val keyboardController = RemoteKeyboardController { session?.sendInput(it) == true }
     private lateinit var keyboardButton: Button
     private lateinit var keyboardBar: HorizontalScrollView
+    private lateinit var clipboardPanel: ClipboardPanel
     private val modifierButtons = mutableMapOf<Int, Button>()
     private var keyboardVisible = false
     private var renderer: TextureViewVideoRenderer? = null
@@ -187,6 +189,7 @@ class MainActivity : ComponentActivity() {
             isFocusable = false
         }
         keyboardBar = createKeyboardBar()
+        clipboardPanel = ClipboardPanel(this)
         remoteCursor = RemoteCursorView(this).apply { visibility = View.GONE }
         updateCursorSize()
         keyPanels = RemoteKeyPanels(this, keyboardController, ::closeKeyPanel).apply {
@@ -228,6 +231,10 @@ class MainActivity : ComponentActivity() {
             performanceButton,
             action("工具栏设置") { remoteToolbar.showSettings() },
             remoteStopButton,
+            action("剪贴板") {
+                hideRemoteKeyboard()
+                session?.let { clipboardPanel.show(it.clipboard, it::sendClipboardText) }
+            },
         ), ::setRemoteMenuExpanded).apply { visibility = View.GONE }
         performanceStatsView = RemoteStatsView(this).apply { visibility = View.GONE }
         renderPerformanceStats(RtcPerformanceStats())
@@ -882,6 +889,7 @@ class MainActivity : ComponentActivity() {
         cancelBackgroundSuspend()
         managedConnector.cancel()
         connectionPreparing = false
+        clipboardPanel.dismiss()
         hideRemoteKeyboard()
         touchController?.cancel()
         detachRemoteTrack()
@@ -999,6 +1007,10 @@ class MainActivity : ComponentActivity() {
             renderPerformanceStats(stats)
         }
 
+        override fun onClipboardChanged() = postSessionUi(generation) {
+            clipboardPanel.onClipboardChanged()
+        }
+
         override fun onDiagnostics(summary: String) = postSessionUi(generation) {
             diagnosticsView.text = "$summary\n\n${app.diagnosticLog.snapshot()}"
         }
@@ -1069,6 +1081,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        clipboardPanel.dismiss()
         hideRemoteKeyboard()
         touchController?.cancel()
         super.onPause()
@@ -1160,6 +1173,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun leaveRemoteMode() {
+        clipboardPanel.dismiss()
         hideRemoteKeyboard()
         remoteModeActive = false
         remoteTouchLayer.clearFocus()
