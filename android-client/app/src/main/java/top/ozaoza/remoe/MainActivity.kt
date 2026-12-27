@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -73,6 +74,9 @@ import top.ozaoza.remoe.rtc.SessionResumePolicy
 import top.ozaoza.remoe.rtc.TextureViewVideoRenderer
 import top.ozaoza.remoe.signaling.ConnectionInvite
 import top.ozaoza.remoe.signaling.InviteParser
+import top.ozaoza.remoe.protocol.InputType as RemoteInputType
+import top.ozaoza.remoe.protocol.RemoteInputEvent
+import top.ozaoza.remoe.protocol.SessionExtension
 import top.ozaoza.remoe.protocol.StreamHeader
 import top.ozaoza.remoe.protocol.VideoRateControl
 import top.ozaoza.remoe.settings.RemoteControlSettings
@@ -90,9 +94,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var remoteRoot: FrameLayout
     private lateinit var remoteViewport: FrameLayout
     private lateinit var remoteTouchLayer: RemoteKeyboardView
-    private val keyboardController = RemoteKeyboardController { session?.sendInput(it) == true }
+    private val keyboardController = RemoteKeyboardController(::sendOutsideTextMirror)
     private lateinit var keyboardButton: Button
     private lateinit var keyboardBar: HorizontalScrollView
+    private lateinit var textMirrorPreview: TextView
     private lateinit var clipboardPanel: ClipboardPanel
     private val modifierButtons = mutableMapOf<Int, Button>()
     private var keyboardVisible = false
@@ -194,6 +199,15 @@ class MainActivity : ComponentActivity() {
         sessionSettings = SessionConnectionSettingsView(this)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
 
+        textMirrorPreview = TextView(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), 0, dp(8), 0)
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.rgb(17, 26, 34))
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.START
+            visibility = View.GONE
+        }
         remoteTouchLayer = RemoteKeyboardView(this).apply {
             sendText = { text ->
                 val sent = runCatching {
@@ -201,6 +215,13 @@ class MainActivity : ComponentActivity() {
                 }.getOrDefault(false)
                 if (!sent) Toast.makeText(this@MainActivity, "文字发送失败，请检查连接", Toast.LENGTH_SHORT).show()
                 sent
+            }
+            mirrorEnabled = ::canMirrorText
+            onMirrorChanged = ::renderTextMirror
+            sendTextEdit = { backspaces, text, base ->
+                val sequence = runCatching { session?.sendTextEdit(backspaces, text, base) }.getOrNull()
+                if (sequence == null) Toast.makeText(this@MainActivity, "差分文字发送失败，已清空镜像", Toast.LENGTH_SHORT).show()
+                sequence
             }
             sendKey = ::sendRemoteKey
             tapKey = keyboardController::tap
@@ -251,7 +272,16 @@ class MainActivity : ComponentActivity() {
             remoteStopButton,
             action("剪贴板") {
                 hideRemoteKeyboard()
-                session?.let { clipboardPanel.show(it.clipboard, it::sendClipboardText) }
+                session?.let { active ->
+                    clipboardPanel.show(
+                        active.clipboard,
+                        active::sendClipboardText,
+                        active.hostClipboardHistory.takeIf {
+                            active.supportsExtension(top.ozaoza.remoe.protocol.SessionExtension.CLIPBOARD_HISTORY)
+                        },
+                        active::setClipboardHistoryEnabled,
+                    )
+                }
             },
         ), ::setRemoteMenuExpanded).apply { visibility = View.GONE }
         performanceStatsView = RemoteStatsView(this).apply { visibility = View.GONE }
@@ -295,6 +325,9 @@ class MainActivity : ComponentActivity() {
                 dp(48),
                 Gravity.BOTTOM,
             ))
+            addView(textMirrorPreview, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(32), Gravity.BOTTOM,
+            ).apply { bottomMargin = dp(48) })
         }
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
             WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
@@ -304,6 +337,8 @@ class MainActivity : ComponentActivity() {
             keyboardVisible = imeVisible
             keyboardButton.text = if (imeVisible) "隐藏键盘" else "键盘"
             keyboardBar.visibility = if (imeVisible) View.VISIBLE else View.GONE
+            if (!imeVisible) textMirrorPreview.visibility = View.GONE
+            else if (canMirrorText() && textMirrorPreview.visibility != View.VISIBLE) renderTextMirror("")
             remoteRoot.setPadding(0, 0, 0, if (imeVisible) {
                 insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             } else 0)
@@ -1054,7 +1089,7 @@ class MainActivity : ComponentActivity() {
         touchController = RemoteTouchController(
             view = remoteTouchLayer,
             contentView = readyRenderer,
-            send = { input -> session?.sendInput(input) == true },
+            send = ::sendOutsideTextMirror,
             onPointerMoved = ::positionRemoteCursor,
         ).apply { applyControls() }
         remoteViewport.addView(readyRenderer, 0, FrameLayout.LayoutParams(
@@ -1117,6 +1152,7 @@ class MainActivity : ComponentActivity() {
                 "${header.bitrateBps / 1_000_000.0} Mbps CBR"
             }
             showStatus("${header.codec} ${header.width}×${header.height} · ${header.fpsNum} FPS · $rate")
+            if (keyboardVisible && canMirrorText()) renderTextMirror("")
             if (restoringViewport) touchController?.refreshPointerPosition()
             else touchController?.syncPointerPosition()
         }
@@ -1371,6 +1407,22 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, true)
     }
 
+    private fun canMirrorText(): Boolean = controls.mirroredText && !keyboardController.shortcutHeld() &&
+        session?.supportsExtension(SessionExtension.TEXT_EDITS) == true
+
+    private fun renderTextMirror(text: String?) {
+        textMirrorPreview.text = text?.ifEmpty { "文字镜像（清空后仍可继续退格）" }.orEmpty()
+        textMirrorPreview.visibility = if (text != null && keyboardVisible) View.VISIBLE else View.GONE
+        if (::remoteViewport.isInitialized) reserveKeyboardSpace()
+    }
+
+    private fun sendOutsideTextMirror(event: RemoteInputEvent): Boolean {
+        if (event.type != RemoteInputType.MOUSE_MOVE && event.type != RemoteInputType.MOUSE_MOVE_RELATIVE) {
+            remoteTouchLayer.breakTextMirror()
+        }
+        return session?.sendInput(event) == true
+    }
+
     private fun sendRemoteKey(event: KeyEvent): Boolean {
         if (!remoteModeActive) return false
         val handled = when (event.action) {
@@ -1378,7 +1430,11 @@ class MainActivity : ComponentActivity() {
             KeyEvent.ACTION_UP -> keyboardController.keyUp(event.keyCode)
             else -> false
         }
-        if (handled) renderModifierButtons()
+        if (handled) {
+            if (keyboardController.shortcutHeld()) renderTextMirror(null)
+            else if (canMirrorText() && textMirrorPreview.visibility != View.VISIBLE) renderTextMirror("")
+            renderModifierButtons()
+        }
         return handled
     }
 
@@ -1437,6 +1493,8 @@ class MainActivity : ComponentActivity() {
                     } else {
                         keyboardController.tap(keyCode)
                     }
+                    if (keyboardController.shortcutHeld()) renderTextMirror(null)
+                    else if (canMirrorText() && textMirrorPreview.visibility != View.VISIBLE) renderTextMirror("")
                     renderModifierButtons()
                 }
             }
@@ -1581,8 +1639,16 @@ class MainActivity : ComponentActivity() {
     private fun editControls() = showControlSettings(this, controls, ::updateControls)
 
     private fun updateControls(value: RemoteControlSettings) {
+        val textModeChanged = controls.mirroredText != value.mirroredText
         controls = value
         controls.save(this)
+        if (textModeChanged) {
+            remoteTouchLayer.discardComposition()
+            if (keyboardVisible) {
+                getSystemService(InputMethodManager::class.java).restartInput(remoteTouchLayer)
+                if (canMirrorText()) renderTextMirror("")
+            }
+        }
         touchModeButton.text = touchModeAction()
         touchController?.applyControls()
         updateCursorSize()
@@ -1625,7 +1691,7 @@ class MainActivity : ComponentActivity() {
 
     private fun reserveKeyboardSpace() {
         val height = when {
-            keyboardVisible -> dp(48)
+            keyboardVisible -> dp(if (textMirrorPreview.visibility == View.VISIBLE) 80 else 48)
             keyPanels.active -> keyPanels.height
             else -> 0
         }

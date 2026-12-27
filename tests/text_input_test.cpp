@@ -62,5 +62,79 @@ int main() {
     truncated.pop_back();
     expect(!remoe::text_input_events(truncated), "truncated payload rejected");
     expect(!remoe::text_input_events(std::span(golden).first(15)), "truncated header rejected");
+    // Shared RTXE replacement sample with Android TextEditCodecTest.
+    const std::vector<std::uint8_t> replacement{
+        0x52, 0x54, 0x58, 0x45, 0x0b, 0x00, 0x18, 0x00,
+        0x02, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0xe4, 0xb8, 0xad, 0xf0, 0x9f, 0x9a, 0x80,
+    };
+    const auto edit = remoe::text_edit_events(replacement);
+    expect(edit && edit->sequence == 2 && edit->base == 1 && edit->inputs.size() == 10,
+           "two backspaces followed by Chinese and a surrogate pair");
+    for (std::size_t index = 0; index < 4; ++index) {
+        const auto& input = edit->inputs[index];
+        const DWORD flags = KEYEVENTF_SCANCODE | (index % 2 ? KEYEVENTF_KEYUP : 0);
+        expect(input.ki.wScan == 0x0e && input.ki.dwFlags == flags &&
+               input.ki.dwExtraInfo == remoe::protocol::kInjectedInputMarker, "Backspace scan pairs");
+    }
+    expect(edit->inputs[4].ki.wScan == 0x4e2d && edit->inputs[6].ki.wScan == 0xd83d &&
+           edit->inputs[8].ki.wScan == 0xde80, "replacement text follows all deletions");
+    expect(!remoe::text_input_events(replacement) && !remoe::text_edit_events(golden),
+           "RTXE and commit-only TEXT cannot be confused");
+    auto old_rtxt = replacement;
+    old_rtxt[3] = 0x54;
+    old_rtxt[6] = 20;
+    old_rtxt.erase(old_rtxt.begin() + 20, old_rtxt.begin() + 24);
+    expect(!remoe::text_edit_events(old_rtxt), "legacy RTXT is not the extension");
+    expect(!remoe::text_edit_events(std::vector<std::uint8_t>(sizeof(remoe::protocol::InputEvent))),
+           "fixed input frames never decode as edits");
+    for (std::size_t offset : {0u, 4u, 6u, 9u, 12u, 16u, 20u, 24u}) {
+        auto invalid = replacement;
+        invalid[offset] = offset == 16 || offset == 20 || offset == 24 ? 0 : 0xff;
+        expect(!remoe::text_edit_events(invalid), "invalid edit header or content rejected");
+    }
+    expect(!remoe::text_edit_events(std::span(replacement).first(23)), "short header rejected");
+    expect(!remoe::text_edit_events(std::span(replacement).first(30)), "truncated payload rejected");
+    auto limit = replacement;
+    limit.resize(24 + 16384, static_cast<std::uint8_t>('x'));
+    limit[12] = 0;
+    limit[13] = 0x40;
+    expect(remoe::text_edit_events(limit).has_value(), "maximum payload accepted");
+    limit.push_back('x');
+    limit[12] = 1;
+    expect(!remoe::text_edit_events(limit), "payload limit is in bytes");
+    auto only_delete = replacement;
+    only_delete.resize(24);
+    only_delete[12] = 0;
+    expect(remoe::text_edit_events(only_delete)->inputs.size() == 4, "deletion-only edit");
+    only_delete[8] = 0;
+    expect(!remoe::text_edit_events(only_delete), "empty edit rejected");
+
+    remoe::TextEditChain chain;
+    remoe::TextEdit first{1, 0, false, false, {}};
+    expect(chain.begin(first), "fresh append starts a chain");
+    chain.finish(first, true);
+    expect(chain.begin(*edit), "replacement uses successfully applied base");
+    chain.finish(*edit, false);
+    expect(!chain.begin(*edit), "failed edit is not replayed");
+    expect(!chain.begin({3, 2, true, false, {}}), "partial send cannot authorize dependent deletion");
+    const remoe::TextEdit fresh{4, 0, false, false, {}};
+    expect(chain.begin(fresh), "new composition starts without deleting");
+    chain.finish(fresh, true);
+    chain.invalidate();
+    expect(!chain.begin({5, 4, true, false, {}}), "focus or external input breaks chain");
+    remoe::TextEditChain reopened;
+    expect(!reopened.begin(*edit), "new session cannot inherit a base");
+    const remoe::TextEdit boundary{6, 0, false, true, {}};
+    expect(chain.begin(boundary), "cursor boundary itself can be delivered");
+    chain.finish(boundary, true);
+    expect(!chain.begin({7, 6, true, false, {}}), "no replacement after a cursor boundary");
+    const remoe::TextEdit last{0xffffffffu, 0, false, false, {}};
+    remoe::TextEditChain wrapping;
+    expect(wrapping.begin(last), "serial may start near its wrap point");
+    wrapping.finish(last, true);
+    expect(wrapping.begin({1, 0xffffffffu, true, false, {}}), "sequence wrap skips zero");
+
     std::cout << "Text input protocol and Unicode event tests passed\n";
 }

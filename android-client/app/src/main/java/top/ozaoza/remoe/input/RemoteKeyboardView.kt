@@ -14,10 +14,13 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.view.inputmethod.TextAttribute
 
-// Only unsent text belongs to this editor. A batch may revise it before it goes
-// to the host; sent text is never treated as a local mirror of the remote editor.
+// The batch editor holds only unsent text. When negotiated, this same
+// connection can keep a bounded mirror so an IME can revise the sent suffix.
 class RemoteKeyboardView(context: Context) : View(context) {
     var sendText: (String) -> Boolean = { false }
+    internal var mirrorEnabled: () -> Boolean = { false }
+    internal var sendTextEdit: (Int, String, UInt) -> UInt? = { _, _, _ -> null }
+    internal var onMirrorChanged: (String?) -> Unit = {}
     var sendKey: (KeyEvent) -> Boolean = { false }
     var tapKey: (Int) -> Boolean = { false }
     private var connection: RemoteConnection? = null
@@ -54,6 +57,7 @@ class RemoteKeyboardView(context: Context) : View(context) {
             EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or EditorInfo.IME_ACTION_NONE
         outAttrs.initialSelStart = 0
         outAttrs.initialSelEnd = 0
+        if (mirrorEnabled()) onMirrorChanged("")
         return RemoteConnection(generation).also { connection = it }
     }
 
@@ -61,9 +65,20 @@ class RemoteKeyboardView(context: Context) : View(context) {
         generation++
         connection?.discard()
         connection = null
+        onMirrorChanged(null)
     }
 
     fun finishComposition(): Boolean = connection?.finishForRemoteAction() ?: true
+
+    internal fun breakTextMirror() {
+        val previous = connection ?: return
+        if (previous.hasPendingMirrorText()) restartMirrorConnection() else previous.breakMirror()
+    }
+
+    private fun restartMirrorConnection() {
+        discardComposition()
+        context.getSystemService(InputMethodManager::class.java).restartInput(this)
+    }
 
     override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
         if (!gainFocus) discardComposition()
@@ -82,6 +97,8 @@ class RemoteKeyboardView(context: Context) : View(context) {
         private var batchSendFailed = false
         private var editingBuffer = false
         private var selectionDirty = false
+        private var mirror = ""
+        private var mirrorSequence = 0u
         private val keyDownHandledLocally = mutableMapOf<Pair<Int, Int>, Boolean>()
 
         override fun getEditable(): Editable = requireNotNull(super.getEditable())
@@ -101,7 +118,7 @@ class RemoteKeyboardView(context: Context) : View(context) {
             if (!active || editingBuffer || batchDepth == 0) return false
             batchDepth--
             if (batchDepth > 0) return true
-            if (!batchSendFailed) flushCommittedPrefix()
+            if (!batchSendFailed) flushText(committed = true)
             batchEditedLocally = false
             batchSendFailed = false
             publishSelection()
@@ -110,21 +127,21 @@ class RemoteKeyboardView(context: Context) : View(context) {
 
         override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
             if (!active || text == null) return false
-            return editLocally { super.setComposingText(text, newCursorPosition) }.also { publishSelection() }
+            return afterEdit(editLocally { super.setComposingText(text, newCursorPosition) }, committed = false)
         }
 
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
             if (!active || text == null) return false
-            return afterCommit(editLocally { super.commitText(text, newCursorPosition) })
+            return afterEdit(editLocally { super.commitText(text, newCursorPosition) }, committed = true)
         }
 
         override fun finishComposingText(): Boolean {
             if (!active) return false
-            return afterCommit(editLocally { super.finishComposingText() })
+            return afterEdit(editLocally { super.finishComposingText() }, committed = true)
         }
 
-        private fun afterCommit(accepted: Boolean): Boolean {
-            if (accepted && batchDepth == 0) flushCommittedPrefix()
+        private fun afterEdit(accepted: Boolean, committed: Boolean): Boolean {
+            if (accepted && batchDepth == 0) flushText(committed)
             publishSelection()
             return accepted
         }
@@ -203,7 +220,8 @@ class RemoteKeyboardView(context: Context) : View(context) {
             text.delete(deleteStart, start)
             Selection.setSelection(text, deleteStart, end - (start - deleteStart))
             if (batchDepth > 0) batchEditedLocally = true
-            updateSelection()
+            selectionDirty = true
+            afterEdit(true, committed = false)
             // A local revision that crosses the buffer boundary cannot tell us
             // whether anything on the host should be deleted.
             return true
@@ -243,13 +261,65 @@ class RemoteKeyboardView(context: Context) : View(context) {
         }
 
         fun finishForRemoteAction(): Boolean =
-            (active && !batchSendFailed && editLocally { super.finishComposingText() } && flushCommittedPrefix())
+            (active && !batchSendFailed && editLocally { super.finishComposingText() } && flushText(committed = true))
                 .also { publishSelection() }
 
         override fun closeConnection() {
             // Closing or replacing an IME connection must not commit stale text.
             if (id == generation) discardComposition() else discard()
             super.closeConnection()
+        }
+
+        private fun flushText(committed: Boolean): Boolean = when {
+            mirrorEnabled() -> flushMirror()
+            committed -> flushCommittedPrefix()
+            else -> true
+        }
+
+        private fun flushMirror(): Boolean {
+            val current = editable.toString()
+            val edit = TextMirrorDelta.between(mirror, current)
+            if (edit != null) {
+                val sent = sendTextEdit(edit.backspaces, edit.text, mirrorSequence)
+                if (sent == null) {
+                    // Do not let a later composing callback resend the text (or
+                    // infer a deletion from a send with an unknown outcome).
+                    restartMirrorConnection()
+                    return false
+                }
+                if (TextMirrorDelta.crossesCursorBoundary(edit.text)) {
+                    // Enter/Tab are Windows key actions, not editable echo.
+                    if (getComposingSpanStart(editable) >= 0) {
+                        restartMirrorConnection()
+                    } else {
+                        breakMirror()
+                    }
+                    return true
+                }
+                mirrorSequence = sent
+            }
+            // Never trim an active composing region. Forget only whole old
+            // graphemes and make the identical cut in the editable and mirror.
+            val trim = if (getComposingSpanStart(editable) < 0) TextMirrorDelta.recentStart(current) else 0
+            if (trim > 0) {
+                editable.delete(0, trim)
+                selectionDirty = true
+            }
+            mirror = current.substring(trim)
+            onMirrorChanged(mirror)
+            return true
+        }
+
+        fun hasPendingMirrorText(): Boolean = mirrorEnabled() &&
+            (getComposingSpanStart(editable) >= 0 || (batchDepth > 0 && editable.toString() != mirror))
+
+        fun breakMirror() {
+            if (mirrorSequence == 0u && !mirrorEnabled()) return
+            mirror = ""
+            mirrorSequence = 0u
+            clearBuffer()
+            onMirrorChanged(if (mirrorEnabled()) "" else null)
+            updateSelection()
         }
 
         private fun flushCommittedPrefix(): Boolean {
@@ -276,6 +346,8 @@ class RemoteKeyboardView(context: Context) : View(context) {
         }
 
         fun discard() {
+            mirror = ""
+            mirrorSequence = 0u
             clearBuffer()
             batchDepth = 0
             batchEditedLocally = false

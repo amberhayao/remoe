@@ -10,6 +10,7 @@
 #include "adaptive_resolution.h"
 #include "clipboard.h"
 #include "file_clipboard.h"
+#include "host_clipboard_history.h"
 #include "user_file_clipboard.h"
 #include "encoded_video_frame.h"
 #include "host_identity.h"
@@ -168,6 +169,7 @@ struct Options {
     bool repair = false;
     bool legacy_invite = false;
     bool check_encoder = false;
+    bool clipboard_history = false;
 };
 
 struct StreamSettings {
@@ -558,6 +560,7 @@ void print_help() {
         "  --repair           Rebind this Host to an account and rotate its credential\n"
         "  --legacy-invite    Print an anonymous invite for the native client\n"
         "  --check-encoder    Encode one test frame and exit (no signaling required)\n"
+        "  --clipboard-history Record encrypted local text history for on-request sharing (not a service option)\n"
         "  --fps/--bitrate    Compatibility aliases for the two limits above\n"
         "  --admin            Relaunch with administrator privileges\n"
         "  --install-service  Install/start an automatic LocalSystem Host service\n"
@@ -583,6 +586,7 @@ Options parse_options(int argc, char** argv) {
             continue;
         }
         if (arg == "--direct") { options.direct = true; continue; }
+        if (arg == "--clipboard-history") { options.clipboard_history = true; continue; }
         if (arg == "--repair") {
             options.repair = true;
             continue;
@@ -991,6 +995,16 @@ int run(const Options& options) {
     std::cout << '\n';
     if (!options.direct) std::cout << "\nRegistering with signaling server...\n" << std::flush;
 
+    std::unique_ptr<remoe::HostClipboardHistory> clipboard_history;
+    if (options.clipboard_history) {
+        if (remoe::is_running_as_local_system()) {
+            std::cerr << "Clipboard history is unavailable for LocalSystem workers.\n";
+        } else {
+            clipboard_history = remoe::HostClipboardHistory::create();
+            if (!clipboard_history) std::cerr << "Clipboard history requires a user LocalAppData folder.\n";
+        }
+    }
+    const bool clipboard_history_available = clipboard_history != nullptr;
     const auto epoch = Clock::now();
     bool first_registration = true;
     bool invite_printed = false;
@@ -1000,6 +1014,7 @@ int run(const Options& options) {
         std::atomic_bool cursor_state_refresh_requested{false};
         std::atomic_bool clipboard_enabled{false};
         std::atomic_bool file_clipboard_enabled{false};
+        std::atomic<std::uint32_t> clipboard_history_subscription{0};
         const remoe::FileClipboardLog file_clipboard_log = [](std::string_view line) {
             const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1011,6 +1026,10 @@ int run(const Options& options) {
         std::optional<DWORD> published_file_sequence;
         FileClipboardUpdateWindow file_updates;
         std::atomic_bool text_input_enabled{false};
+        std::atomic_bool text_edits_enabled{false};
+        remoe::TextEditChain text_edit_chain; // guarded by input_mutex
+        HWND text_edit_focus = nullptr;
+        unsigned long long text_edit_desktop = 0;
         std::atomic<DWORD> clipboard_sequence{GetClipboardSequenceNumber()};
         std::atomic_uint32_t outbound_clipboard_sequence{0};
         std::mutex input_mutex;
@@ -1115,7 +1134,55 @@ int run(const Options& options) {
             if (message.size() >= sizeof(std::uint32_t)) {
                 std::uint32_t magic;
                 std::memcpy(&magic, message.data(), sizeof(magic));
+                if (magic == remoe::kTextEditMagic) {
+                    if (!text_edits_enabled.load()) return;
+                    auto edit = remoe::text_edit_events(message);
+                    if (!edit) {
+                        std::cerr << "Invalid text edit message over WebRTC\n";
+                        session_running = false;
+                        handshake.changed.notify_all();
+                        return;
+                    }
+                    if (!text_edit_chain.begin(*edit)) return;
+                    bool applied = false;
+                    input_thread.run([&](remoe::InputDesktopThread::State desktop) {
+                        if (!session_running || !desktop.available) return;
+                        GUITHREADINFO gui{};
+                        gui.cbSize = sizeof(gui);
+                        const HWND focus = GetGUIThreadInfo(0, &gui) ? gui.hwndFocus : nullptr;
+                        if (edit->base != 0 && (desktop.generation != text_edit_desktop ||
+                            focus != text_edit_focus || (edit->destructive && !focus))) return;
+                        if (edit->destructive && (GetAsyncKeyState(VK_CONTROL) < 0 ||
+                            GetAsyncKeyState(VK_MENU) < 0 || GetAsyncKeyState(VK_SHIFT) < 0 ||
+                            GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0)) return;
+                        SetLastError(ERROR_SUCCESS);
+                        const UINT requested = static_cast<UINT>(edit->inputs.size());
+                        const UINT sent = SendInput(requested, edit->inputs.data(), sizeof(INPUT));
+                        const DWORD error = GetLastError();
+                        report_input_result("text edit", sent, requested, error, injection_warning_shown);
+                        applied = sent == requested;
+                        text_edit_focus = focus;
+                        text_edit_desktop = desktop.generation;
+                    });
+                    text_edit_chain.finish(*edit, applied);
+                    return;
+                }
+                if (magic == remoe::kClipboardHistoryRequestMagic) {
+                    auto* transport = active_transport.load();
+                    if (!clipboard_history_available || !transport ||
+                        !transport->supports_extension(remoe::SessionExtension::ClipboardHistory)) return;
+                    if (auto request = remoe::decode_clipboard_history_request(message)) {
+                        if (request->subscribe) {
+                            clipboard_history_subscription = request->id;
+                        } else {
+                            auto id = request->id;
+                            clipboard_history_subscription.compare_exchange_strong(id, 0);
+                        }
+                    }
+                    return;
+                }
                 if (magic == remoe::protocol::kTextInputMagic) {
+                    text_edit_chain.invalidate();
                     auto inputs = remoe::text_input_events(message);
                     if (!text_input_enabled.load() || !inputs) {
                         std::cerr << "Invalid text input message over WebRTC\n";
@@ -1263,6 +1330,8 @@ int run(const Options& options) {
                 }
                 return;
             }
+            if (event.type != remoe::protocol::InputType::MouseMove &&
+                event.type != remoe::protocol::InputType::MouseMoveRelative) text_edit_chain.invalidate();
             bool valid_input = valid_header;
             if (valid_header) input_thread.run([&](remoe::InputDesktopThread::State desktop) {
                 if (!desktop.available) return;
@@ -1379,6 +1448,7 @@ int run(const Options& options) {
         file_clipboard_enabled = (request.flags & remoe::protocol::kClientClipboardFile) != 0;
         remoe::log_file_clipboard(file_clipboard_log, file_clipboard_enabled ? "session_enabled" : "session_disabled");
         text_input_enabled = (request.flags & remoe::protocol::kClientTextInput) != 0;
+        text_edits_enabled = control_channel->supports_extension(remoe::SessionExtension::TextEdits);
         const bool stream_status_v12 = control_channel->has_stream_status_v12();
         const bool stream_status_enabled = stream_status_v12 ||
             (request.flags & remoe::protocol::kClientStreamStatus) != 0;
@@ -1505,6 +1575,7 @@ int run(const Options& options) {
         // encoder recovery. Clipboard access still runs on the serialized input
         // desktop thread, preserving desktop guards and sequence suppression.
         std::jthread clipboard_monitor([&](std::stop_token stop) {
+            remoe::ClipboardHistoryTransfer history_transfer;
             bool first_clipboard_poll = true;
             bool desktop_skipped = false;
             auto last_probe = std::chrono::steady_clock::time_point::min();
@@ -1519,8 +1590,11 @@ int run(const Options& options) {
             try {
                 while (!stop.stop_requested() && g_running && session_running && control_channel->is_open()) {
                     bool sending = false;
+                    bool history_desktop_available = false;
+                    const auto history_id = clipboard_history_subscription.load();
+                    history_transfer.set_subscription(history_id);
                     std::optional<std::pair<DWORD, unsigned long long>> user_probe;
-                    if (clipboard_enabled || file_clipboard_enabled) {
+                    if (clipboard_enabled || file_clipboard_enabled || history_id != 0) {
                         input_thread.run([&](remoe::InputDesktopThread::State desktop) {
                             if (!desktop.available || !desktop.default_desktop) {
                                 if (file_clipboard_enabled && !desktop_skipped) {
@@ -1530,6 +1604,7 @@ int run(const Options& options) {
                                 desktop_skipped = true;
                                 file_clipboard.cancel_send(); file_clipboard.cancel_receive(); return;
                             }
+                            history_desktop_available = true;
                             // Observe and update the sequence on the same serialized thread
                             // as receive/publication, so a remote file cannot echo back.
                             const DWORD current = GetClipboardSequenceNumber();
@@ -1613,6 +1688,18 @@ int run(const Options& options) {
                                 file_clipboard.cancel_send();
                                 remoe::user_file_clipboard::offer_as_user(file_clipboard, *file, file_clipboard_log);
                             });
+                        }
+                    }
+                    if (history_id != 0 && clipboard_history) {
+                        if (!history_desktop_available) {
+                            history_transfer.pause();
+                        } else if (!sending) {
+                            history_transfer.pump_batch(
+                                [&](auto& revision) { return clipboard_history->snapshot_if_changed(revision); },
+                                [&](auto bytes) { return control_channel->send_binary(bytes); },
+                                [&] { return control_channel->buffered_amount(); },
+                                [&](auto id) { return session_running && g_running && !stop.stop_requested() &&
+                                    clipboard_history_subscription.load() == id; });
                         }
                     }
                     std::this_thread::sleep_for(sending ? remoe::kClipboardFileActivePoll : remoe::kClipboardFileIdlePoll);

@@ -25,6 +25,7 @@ internal data class RemoteControlSettings(
     val orientation: RemoteOrientation = RemoteOrientation.AUTO,
     val cursorPercent: Int = 100,
     val freePan: Boolean = false,
+    val mirroredText: Boolean = true,
 ) {
     fun save(context: Context) {
         context.getSharedPreferences("remote_input", Context.MODE_PRIVATE).edit {
@@ -34,6 +35,7 @@ internal data class RemoteControlSettings(
             putString("orientation", orientation.name)
             putInt("cursor_percent", cursorPercent)
             putBoolean("free_pan", freePan)
+            putBoolean("mirrored_text", mirroredText)
         }
     }
 
@@ -53,6 +55,7 @@ internal data class RemoteControlSettings(
                     video.getInt("virtual_cursor_scale_percent", 100),
                 ).coerceIn(50, 200),
                 freePan = saved.getBoolean("free_pan", false),
+                mirroredText = saved.getBoolean("mirrored_text", true),
             )
         }
     }
@@ -125,8 +128,14 @@ internal fun showControlSettings(
         }
         body.addView(this)
     }
+    val mirror = CheckBox(context).apply {
+        text = "键盘使用中文镜像差分"
+        isChecked = current.mirroredText
+        body.addView(this)
+    }
+    label("保留当前输入的镜像，支持中文组字和替换。关闭后仅发送批次提交；旧主机自动使用批次提交。")
     AlertDialog.Builder(context)
-        .setTitle("手势与画面")
+        .setTitle("远程控制设置")
         .setView(ScrollView(context).apply { addView(body) })
         .setNegativeButton("取消", null)
         .setNeutralButton("恢复推荐", null)
@@ -139,6 +148,7 @@ internal fun showControlSettings(
                 orientation = direction.tag as RemoteOrientation,
                 cursorPercent = cursor.progress,
                 freePan = freePan.isChecked,
+                mirroredText = mirror.isChecked,
             ))
         }
         .show().apply {
@@ -146,6 +156,7 @@ internal fun showControlSettings(
                 direct.isChecked = true
                 classic.isChecked = false
                 freePan.isChecked = false
+                mirror.isChecked = true
                 wheel.progress = 3
                 cursor.progress = 100
                 directions.check(directions.getChildAt(0).id)

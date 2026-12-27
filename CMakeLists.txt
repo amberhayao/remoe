@@ -213,6 +213,8 @@ add_executable(remoe_host
     src/file_clipboard.cpp
     src/clipboard.cpp
     src/clipboard.h
+    src/clipboard_history.cpp
+    src/host_clipboard_history.cpp
     src/host_identity.cpp
     src/host_identity.h
     src/main.cpp
@@ -331,6 +333,8 @@ if(REMOE_BUILD_X264_HOST)
         src/file_clipboard.cpp
         src/clipboard.cpp
         src/clipboard.h
+        src/clipboard_history.cpp
+        src/host_clipboard_history.cpp
         src/encoded_video_frame.h
         src/gdi_capture.cpp
         src/gdi_capture.h
@@ -473,6 +477,10 @@ if(BUILD_TESTING)
     add_executable(remoe_clipboard_privacy_test tests/clipboard_privacy_test.cpp)
     target_include_directories(remoe_clipboard_privacy_test PRIVATE src)
     add_test(NAME clipboard_privacy COMMAND remoe_clipboard_privacy_test)
+    add_executable(remoe_clipboard_history_test tests/clipboard_history_test.cpp src/clipboard_history.cpp)
+    target_include_directories(remoe_clipboard_history_test PRIVATE src)
+    target_compile_options(remoe_clipboard_history_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /EHsc /utf-8>)
+    add_test(NAME clipboard_history COMMAND remoe_clipboard_history_test)
     add_executable(remoe_stdio_log_test tests/stdio_log_test.cpp)
     target_include_directories(remoe_stdio_log_test PRIVATE src)
     target_compile_definitions(remoe_stdio_log_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)

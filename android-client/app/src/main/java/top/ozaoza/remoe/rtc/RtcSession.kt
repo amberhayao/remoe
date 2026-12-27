@@ -17,6 +17,7 @@ import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.VideoTrack
+import top.ozaoza.remoe.clipboard.HostClipboardHistory
 import top.ozaoza.remoe.clipboard.SessionClipboard
 import top.ozaoza.remoe.clipboard.clipboardUtf8Size
 import top.ozaoza.remoe.diagnostics.DiagnosticLog
@@ -38,6 +39,7 @@ import top.ozaoza.remoe.protocol.SessionExtension
 import top.ozaoza.remoe.protocol.StreamReadyCodec
 import top.ozaoza.remoe.protocol.StreamStatusCodec
 import top.ozaoza.remoe.protocol.TextInputCodec
+import top.ozaoza.remoe.protocol.TextEditCodec
 import top.ozaoza.remoe.signaling.ConnectionInvite
 import top.ozaoza.remoe.signaling.SignalWebSocket
 import java.nio.ByteBuffer
@@ -66,6 +68,8 @@ class RtcSession(
     }
 
     internal val clipboard = SessionClipboard()
+    internal val hostClipboardHistory = HostClipboardHistory()
+    private var pendingClipboardHistoryUnsubscribe: Int? = null
     private val clipboardTextEnabled = clientConfig.flags and Protocol.CLIENT_FLAG_CLIPBOARD_TEXT != 0
     private val signalBuffer = SignalFrameBuffer()
     private val pendingCandidates = mutableListOf<IceCandidate>()
@@ -116,6 +120,7 @@ class RtcSession(
     private var remoteSdpObserver: SdpObserver? = null
     private var inputSequence = 0u
     private var textSequence = 0u
+    private var editSequence = 0u
     private var clipboardSequence = 0u
     private val inputChoreographer = Choreographer.getInstance()
     private val inputFrameCallback = Choreographer.FrameCallback { flushPendingMove() }
@@ -163,11 +168,47 @@ class RtcSession(
     }
 
     @Synchronized
+    internal fun sendTextEdit(backspaces: Int, text: String, base: UInt): UInt? {
+        if (stopped || !bootstrapComplete || streamHeader == null ||
+            !supportsExtension(top.ozaoza.remoe.protocol.SessionExtension.TEXT_EDITS)
+        ) return null
+        // Zero means no dependency. Advance even on a failed send: the packet
+        // must never be attempted again with a reused sequence.
+        if (++editSequence == 0u) ++editSequence
+        val sequence = editSequence
+        val message = TextEditCodec.encode(backspaces, text, sequence, base) ?: return null
+        return if (flushPendingMove(force = true) && sendControl(message)) sequence else null
+    }
+
+    @Synchronized
     internal fun sendClipboardText(text: String): Boolean {
         if (stopped || !clipboard.isAvailable() || clipboardUtf8Size(text) == null) return false
         val sent = sendControl(ClipboardCodec.encode(ClipboardText(text, clipboardSequence)))
         if (sent) clipboardSequence++
         return sent
+    }
+
+    @Synchronized
+    internal fun setClipboardHistoryEnabled(enabled: Boolean): Boolean {
+        if (!enabled) {
+            revokeClipboardHistory()
+            return true
+        }
+        if (stopped || !clipboard.isAvailable() || !supportsExtension(SessionExtension.CLIPBOARD_HISTORY)) return false
+        return hostClipboardHistory.subscribe(::sendControl)
+    }
+
+    private fun revokeClipboardHistory() {
+        hostClipboardHistory.clear()?.let { pendingClipboardHistoryUnsubscribe = it }
+        pushClipboardHistoryUnsubscribe()
+    }
+
+    @Synchronized
+    private fun pushClipboardHistoryUnsubscribe() {
+        val id = pendingClipboardHistoryUnsubscribe ?: return
+        if (stopped || !supportsExtension(SessionExtension.CLIPBOARD_HISTORY)) return
+        pendingClipboardHistoryUnsubscribe = null
+        if (!sendControl(HostClipboardHistory.request(id, false))) pendingClipboardHistoryUnsubscribe = id
     }
 
     @Synchronized
@@ -188,6 +229,8 @@ class RtcSession(
         if (stopped) return
         stopped = true
         clipboard.close()
+        hostClipboardHistory.clear()
+        pendingClipboardHistoryUnsubscribe = null
         if (clipboardTextEnabled) observer.onClipboardChanged()
         pendingMove = null
         if (inputFrameScheduled) {
@@ -423,7 +466,7 @@ class RtcSession(
             handleControlMessage(bytes)
         }
 
-        override fun onBufferedAmountChange(previousAmount: Long) = Unit
+        override fun onBufferedAmountChange(previousAmount: Long) = pushClipboardHistoryUnsubscribe()
     }
 
     @Synchronized
@@ -434,6 +477,12 @@ class RtcSession(
                 ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).int
             } else {
                 0
+            }
+            if (magic == HostClipboardHistory.CHUNK_MAGIC) {
+                if (supportsExtension(SessionExtension.CLIPBOARD_HISTORY) && clipboard.isAvailable() &&
+                    hostClipboardHistory.receive(bytes)
+                ) observer.onClipboardChanged()
+                return
             }
             if (magic == Protocol.CLIPBOARD_MAGIC) {
                 if (clipboardTextEnabled && clipboard.isAvailable() &&
@@ -462,7 +511,9 @@ class RtcSession(
         }
     }
 
+    @Synchronized
     private fun updateClipboardTransport(connected: Boolean) {
+        if (!connected) revokeClipboardHistory() else pushClipboardHistoryUnsubscribe()
         if (clipboardTextEnabled && clipboard.setTransportConnected(connected)) observer.onClipboardChanged()
     }
 
