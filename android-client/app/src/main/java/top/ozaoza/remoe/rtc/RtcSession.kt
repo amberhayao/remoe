@@ -32,6 +32,7 @@ import top.ozaoza.remoe.protocol.SignalType
 import top.ozaoza.remoe.protocol.StreamHeader
 import top.ozaoza.remoe.protocol.StreamHeaderCodec
 import top.ozaoza.remoe.protocol.StreamReadyCodec
+import top.ozaoza.remoe.protocol.StreamStatusCodec
 import top.ozaoza.remoe.protocol.TextInputCodec
 import top.ozaoza.remoe.signaling.ConnectionInvite
 import top.ozaoza.remoe.signaling.SignalWebSocket
@@ -73,6 +74,11 @@ class RtcSession(
     private var control: DataChannel? = null
     private var remoteTrack: VideoTrack? = null
     private var remoteDescriptionSet = false
+    @Volatile
+    private var offeredStreamStatusV12 = false
+    private var streamStatusV12Agreed = false
+    @Volatile
+    private var hostEncodeMs: Double? = null
     private var controlOpen = false
     private var videoTrackReady = false
     private var gatheringComplete = false
@@ -231,10 +237,12 @@ class RtcSession(
             diagnostics.append("audio", "Requested Opus bitrate kbps=" + audioBitrateKbps)
             currentPeer.setLocalDescription(object : SimpleSdpObserver() {
                 override fun onSetSuccess() {
+                    val signaledSdp = StreamStatusCodec.advertiseInSdp(offer.description)
+                    offeredStreamStatusV12 = StreamStatusCodec.isAdvertised(signaledSdp)
                     sendSignal(
                         SignalFrame(
                             SignalType.DESCRIPTION,
-                            offer.description,
+                            signaledSdp,
                             offer.type.canonicalForm(),
                         ),
                     )
@@ -387,6 +395,11 @@ class RtcSession(
                 diagnostics.append("clipboard", "Received text bytes=${bytes.size - 16} seq=${clipboard.sequence}")
                 return
             }
+            if (magic == Protocol.STREAM_STATUS_MAGIC) {
+                val status = StreamStatusCodec.decodeOrNull(bytes, streamStatusV12Agreed) ?: return
+                hostEncodeMs = status.encodeTimeUs?.toDouble()?.div(1_000)
+                return
+            }
             if (streamHeader != null) throw IllegalArgumentException("重复的 StreamHeader")
             val header = StreamHeaderCodec.decode(bytes)
             streamHeader = header
@@ -478,7 +491,8 @@ class RtcSession(
                 )
                 val callback = object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
-                        onRemoteDescriptionSet()
+                        onRemoteDescriptionSet(description.type == SessionDescription.Type.ANSWER &&
+                            offeredStreamStatusV12 && StreamStatusCodec.isAdvertised(frame.value))
                     }
 
                     override fun onSetFailure(error: String) {
@@ -523,14 +537,16 @@ class RtcSession(
     }
 
     @Synchronized
-    private fun onRemoteDescriptionSet() {
+    private fun onRemoteDescriptionSet(streamStatusV12: Boolean) {
         if (stopped) return
         remoteSdpObserver = null
+        streamStatusV12Agreed = streamStatusV12
         remoteDescriptionSet = true
         val candidates = pendingCandidates.toList()
         pendingCandidates.clear()
         candidates.forEach { addRemoteCandidate(it, "queued trickle") }
         diagnostics.append("signal", "Remote SDP set; pending ICE=${candidates.size}")
+        maybeStartStream()
     }
 
     private fun addRemoteCandidate(candidate: IceCandidate, source: String) {
@@ -560,7 +576,7 @@ class RtcSession(
 
     @Synchronized
     private fun maybeStartStream() {
-        if (stopped || streamRequested || !bootstrapComplete || !videoTrackReady) return
+        if (stopped || streamRequested || !remoteDescriptionSet || !bootstrapComplete || !videoTrackReady) return
         streamRequested = true
         if (!sendControl(ClientConfigCodec.encode(clientConfig))) {
             fail("发送 ClientConfig 失败")
@@ -645,7 +661,7 @@ class RtcSession(
             bytesReceived = number(members["bytesReceived"]),
             framesDecoded = number(members["framesDecoded"] ?: members["framesReceived"]),
             packetsLost = number(members["packetsLost"]),
-        )?.let(observer::onPerformanceStats)
+        )?.let { observer.onPerformanceStats(it.copy(hostEncodeMs = hostEncodeMs)) }
     }
 
     private fun reportIceStats(report: RTCStatsReport) {

@@ -16,7 +16,7 @@ import kotlin.math.hypot
 /** Persist fractions of the available travel, not screen pixels, across rotation and IME changes. */
 internal class RemoteStatsView(context: Context) : AppCompatTextView(context) {
     private val prefs = context.getSharedPreferences("remote_stats", Context.MODE_PRIVATE)
-    private val fields = arrayOf("解码帧率", "接收码率", "实际网速", "丢帧事件")
+    private val fields = arrayOf("解码帧率", "接收码率", "实际网速", "丢帧事件", "主机编码耗时")
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var horizontal = prefs.getFloat("x", 0f).coerceIn(0f, 1f)
     private var vertical = prefs.getFloat("y", 0f).coerceIn(0f, 1f)
@@ -44,6 +44,7 @@ internal class RemoteStatsView(context: Context) : AppCompatTextView(context) {
             String.format(Locale.US, "接收码率   %.1f Mbps", stats.bitrateMbps),
             String.format(Locale.US, "实际网速   %.1f KB/s", stats.dataRateKBps),
             "丢帧事件   ${stats.lossEvents}",
+            stats.hostEncodeMs?.let { String.format(Locale.US, "主机编码   %.2f ms", it) } ?: "主机编码   —",
         )
         text = values.filterIndexed { index, _ -> prefs.getBoolean("field_$index", true) }.joinToString("\n")
     }

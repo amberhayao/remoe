@@ -5,6 +5,7 @@ data class RtcPerformanceStats(
     val bitrateMbps: Double = 0.0,
     val dataRateKBps: Double = 0.0,
     val lossEvents: Long = 0,
+    val hostEncodeMs: Double? = null,
 )
 
 internal class RtcPerformanceStatsCalculator {
