@@ -27,16 +27,25 @@ class RemoteTouchController(
     private var gestureAccepted = false
     private var panBeforeTouch: ViewportTransform.Point? = null
     private var pendingLayout: OneShotPreDrawListener? = null
+    private var pendingViewport: ViewportTransform.Snapshot? = null
     private val layoutChangeListener = View.OnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
         if (engine.inDirectMode && (l != oldL || t != oldT || r != oldR || b != oldB)) {
             // Do not turn a press from the previous geometry into a click on a different target.
             cancel()
         }
         // The other layer may still have its previous size in this callback.
+        scheduleLayoutRefresh()
+    }
+
+    private fun scheduleLayoutRefresh() {
         pendingLayout?.removeListener()
         pendingLayout = OneShotPreDrawListener.add(view) {
             pendingLayout = null
             viewport.onLayoutChanged()
+            if (viewport.hasLayout()) {
+                pendingViewport?.let(viewport::restore)
+                pendingViewport = null
+            }
             engine.refreshPointer()
         }
     }
@@ -123,12 +132,14 @@ class RemoteTouchController(
     }
 
     fun resetViewport() {
+        pendingViewport = null
         viewport.reset()
         engine.resetPointer()
     }
 
     /** Fit the desktop without sending a remote move or changing the current pointer. */
     fun fitViewport() {
+        pendingViewport = null
         viewport.reset()
         engine.refreshPointer()
     }
@@ -137,10 +148,18 @@ class RemoteTouchController(
 
     fun syncPointerPosition() = engine.syncPointer()
 
+    internal fun snapshotViewport() = viewport.snapshot()
+
+    internal fun restoreViewportAfterLayout(snapshot: ViewportTransform.Snapshot) {
+        pendingViewport = snapshot
+        scheduleLayoutRefresh()
+    }
+
     fun dispose() {
         cancel()
         pendingLayout?.removeListener()
         pendingLayout = null
+        pendingViewport = null
         view.setOnTouchListener(null)
         view.removeOnLayoutChangeListener(layoutChangeListener)
         contentView.removeOnLayoutChangeListener(layoutChangeListener)

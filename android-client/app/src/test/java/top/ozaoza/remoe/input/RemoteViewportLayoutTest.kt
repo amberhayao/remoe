@@ -25,6 +25,30 @@ import top.ozaoza.remoe.protocol.RemoteInputEvent
 @Config(sdk = [35], application = Application::class)
 class RemoteViewportLayoutTest {
     @Test
+    fun reconnectReplaysTheViewTransformAndRedrawsTheCursorWithoutRemoteInput() = withViewport { viewport ->
+        val saved = viewport.controller.snapshotViewport()!!
+        viewport.controller.fitViewport()
+        viewport.assertFit()
+        viewport.clearPointerDraws()
+        viewport.controller.restoreViewportAfterLayout(saved)
+        viewport.preDraw()
+        viewport.assertViewport(width = 300, translationX = 90f)
+    }
+
+    @Test
+    fun incompatibleReconnectLayoutConsumesTheSnapshotAndKeepsFit() = withViewport { viewport ->
+        val saved = viewport.controller.snapshotViewport()!!
+        viewport.controller.fitViewport()
+        viewport.relayout(width = 440, contentWidth = 320)
+        viewport.controller.restoreViewportAfterLayout(saved)
+        viewport.preDraw()
+        viewport.assertFit()
+        viewport.relayout(width = 300, contentWidth = 240)
+        viewport.assertFit()
+        viewport.assertNoRemoteInput()
+    }
+
+    @Test
     fun relayoutCentersTheAxisThatNoLongerOverflows() = withViewport { viewport ->
         viewport.relayout(width = 520, contentWidth = 240)
 
@@ -149,6 +173,15 @@ class RemoteViewportLayoutTest {
         }
 
         fun clearPointerDraws() = pointerDraws.clear()
+
+        fun preDraw() { input.viewTreeObserver.dispatchOnPreDraw() }
+
+        fun assertFit() {
+            assertEquals(1f, content.scaleX, 0f)
+            assertEquals(1f, content.scaleY, 0f)
+            assertEquals(0f, content.translationX, 0f)
+            assertEquals(0f, content.translationY, 0f)
+        }
 
         fun assertViewport(width: Int, translationX: Float) {
             assertEquals(2f, content.scaleX, 0.01f)

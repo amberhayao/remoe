@@ -8,6 +8,14 @@ class ViewportTransform(
     private val minimumScale: Float = 1f,
 ) {
     data class Point(val x: Float, val y: Float)
+    internal data class Geometry(
+        val contentWidth: Int, val contentHeight: Int, val width: Int, val height: Int,
+    ) {
+        val known: Boolean get() = contentWidth > 1 && contentHeight > 1 && width > 1 && height > 1
+    }
+    internal data class Snapshot(
+        val geometry: Geometry, val scale: Float, val translationX: Float, val translationY: Float,
+    )
 
     var scale: Float = 1f
         private set
@@ -112,6 +120,18 @@ class ViewportTransform(
         scale = 1f
         translationX = 0f
         translationY = 0f
+    }
+
+    internal fun snapshot(geometry: Geometry): Snapshot? =
+        if (geometry.known) Snapshot(geometry, scale, translationX, translationY) else null
+
+    internal fun restore(snapshot: Snapshot, geometry: Geometry): Boolean {
+        if (!geometry.known || snapshot.geometry != geometry) return false
+        scale = snapshot.scale.coerceIn(minimumScale, maximumScale)
+        translationX = snapshot.translationX
+        translationY = snapshot.translationY
+        clamp(geometry.contentWidth, geometry.contentHeight, geometry.width, geometry.height)
+        return true
     }
 
     fun clamp(

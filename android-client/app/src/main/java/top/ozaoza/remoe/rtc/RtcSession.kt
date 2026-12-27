@@ -94,6 +94,14 @@ class RtcSession(
     @Volatile
     private var bootstrapComplete = false
     private var streamRequested = false
+    @Volatile
+    internal var videoRequestedAtMs: Long? = null
+        private set
+    @Volatile
+    private var iceDisconnected = false
+    @Volatile
+    private var peerDisconnected = false
+    internal val videoTransportInterrupted: Boolean get() = iceDisconnected || peerDisconnected
     private var streamHeader: StreamHeader? = null
     private var localCandidateCount = 0
     private var remoteCandidateCount = 0
@@ -278,6 +286,7 @@ class RtcSession(
         }
 
         override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
+            iceDisconnected = state == PeerConnection.IceConnectionState.DISCONNECTED
             diagnostics.append("ice", "connection=$state")
             observer.onDiagnostics("ICE: $state")
             if (state == PeerConnection.IceConnectionState.FAILED) {
@@ -286,6 +295,7 @@ class RtcSession(
         }
 
         override fun onConnectionChange(state: PeerConnection.PeerConnectionState) {
+            peerDisconnected = state == PeerConnection.PeerConnectionState.DISCONNECTED
             diagnostics.append("peer", "connection=$state")
             when (state) {
                 PeerConnection.PeerConnectionState.CONNECTED -> updateClipboardTransport(connected = true)
@@ -608,7 +618,9 @@ class RtcSession(
     private fun maybeStartStream() {
         if (stopped || streamRequested || !remoteDescriptionSet || !bootstrapComplete || !videoTrackReady) return
         streamRequested = true
-        if (!sendControl(ClientConfigCodec.encode(clientConfig))) {
+        if (sendControl(ClientConfigCodec.encode(clientConfig))) {
+            videoRequestedAtMs = SystemClock.elapsedRealtime()
+        } else {
             fail("发送 ClientConfig 失败")
         }
     }

@@ -9,6 +9,23 @@ import org.junit.Test
 class ConfiguredViewportTransformTest {
     private val transform = ViewportTransform(maximumScale = 12f, minimumScale = 0.35f)
 
+    @Test fun restoresExactZoomAndPanOnlyAgainstTheSameLaidOutGeometry() {
+        val geometry = ViewportTransform.Geometry(240, 180, 301, 241)
+        transform.zoomBy(2f, point(150.5f, 120.5f), point(0f, 0f), 240, 180, 301, 241)
+        transform.panBy(40f, -25f, 240, 180, 301, 241)
+        val saved = transform.snapshot(geometry)!!
+        val reconnect = ViewportTransform(maximumScale = 12f, minimumScale = 0.35f)
+        assertNull(reconnect.snapshot(geometry.copy(contentWidth = 0)))
+        assertFalse(reconnect.restore(saved, geometry.copy(contentWidth = 241)))
+        assertFalse(reconnect.restore(saved, geometry.copy(width = 241, height = 301)))
+        assertEquals(1f, reconnect.scale, 0f)
+        assertEquals(0f, reconnect.translationX, 0f)
+        assertTrue(reconnect.restore(saved, geometry))
+        assertEquals(2f, reconnect.scale, 0f)
+        assertEquals(40f, reconnect.translationX, 0f)
+        assertEquals(-25f, reconnect.translationY, 0f)
+    }
+
     @Test
     fun zoomOutKeepsBothDrawnPixelEndpointsButRejectsTheLetterbox() {
         transform.zoomBy(0.01f, point(80f, 70f), point(15f, 10f), 240, 180, 301, 241)

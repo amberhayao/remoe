@@ -133,6 +133,47 @@ class SessionResumePolicyTest {
         assertNull(policy.takeResume(settings, account))
     }
 
+    @Test fun videoRecoveryRequiresExistingEligibilityAndDoesNotLoopWithoutARealDraw() {
+        val (disabled, d) = active()
+        assertFalse(disabled.end(d, SessionEnd.VIDEO_STALLED, settings.copy(recoverUnexpectedLoss = false)))
+        assertNull(disabled.takeResume(settings, account))
+        val direct = SessionResumePolicy().apply { foregroundChanged(true) }
+        val invite = direct.start()!!
+        direct.established(invite)
+        assertFalse(direct.end(invite, SessionEnd.VIDEO_STALLED, settings))
+        val (policy, generation) = active()
+        assertTrue(policy.end(generation, SessionEnd.VIDEO_STALLED, settings))
+        val retry = policy.takeResume(settings, account)!!.generation
+        assertTrue(policy.acceptManagedInvite(retry, "owner-2", "invite-2"))
+        policy.established(retry)
+        policy.rendered(generation) // A callback from the previous renderer cannot count.
+        assertFalse(policy.end(retry, SessionEnd.VIDEO_STALLED, settings))
+        assertNull(policy.takeResume(settings, account))
+    }
+
+    @Test fun onceARecoveredSessionRendersItCanRecoverASeparateLaterStall() {
+        val (policy, generation) = active()
+        assertTrue(policy.end(generation, SessionEnd.VIDEO_STALLED, settings))
+        val recovered = policy.takeResume(settings, account)!!.generation
+        assertTrue(policy.acceptManagedInvite(recovered, "owner-2", "invite-2"))
+        policy.established(recovered)
+        policy.rendered(recovered)
+        assertTrue(policy.end(recovered, SessionEnd.VIDEO_STALLED, settings))
+        assertEquals("owner-2", policy.takeResume(settings, account)!!.owner.connectionId)
+    }
+
+    @Test fun viewportTargetCanMatchManualReselectionButNotAnotherHostAccountOrDirectInvite() {
+        val (policy, original) = active()
+        val target = policy.desktop(original)!!
+        policy.cancel()
+        assertNull(policy.desktop(original))
+        assertNull(policy.takeResume(settings, account))
+        assertTrue(target.matches(policy.desktop(policy.start("host", account)!!)))
+        assertFalse(target.matches(policy.desktop(policy.start("other", account)!!)))
+        assertFalse(target.matches(policy.desktop(policy.start("host", NativeSessionScope(account.server))!!)))
+        assertFalse(target.matches(policy.desktop(policy.start()!!)))
+    }
+
     @Test fun backgroundTimeoutDefaultsTo45SecondsAndSupportsBoundedCustomDelay() {
         assertTrue(settings.smartSuspend)
         assertEquals(45_000L, settings.suspendMillis)

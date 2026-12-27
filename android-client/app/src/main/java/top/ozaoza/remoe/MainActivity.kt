@@ -62,11 +62,13 @@ import top.ozaoza.remoe.input.RemoteToolbar
 import top.ozaoza.remoe.input.RemoteTouchController
 import top.ozaoza.remoe.input.RemoteKeyboardController
 import top.ozaoza.remoe.input.RemoteKeyboardView
+import top.ozaoza.remoe.input.ViewportTransform
 import top.ozaoza.remoe.rtc.RtcCodecProbe
 import top.ozaoza.remoe.rtc.RtcPerformanceStats
 import top.ozaoza.remoe.rtc.RtcRuntime
 import top.ozaoza.remoe.rtc.RtcSession
 import top.ozaoza.remoe.rtc.SessionEnd
+import top.ozaoza.remoe.rtc.SessionFrameHealth
 import top.ozaoza.remoe.rtc.SessionResumePolicy
 import top.ozaoza.remoe.rtc.TextureViewVideoRenderer
 import top.ozaoza.remoe.signaling.ConnectionInvite
@@ -133,6 +135,15 @@ class MainActivity : ComponentActivity() {
     private val sessionPolicy = SessionResumePolicy()
     private var backgroundSince: Long? = null
     private var suspendTask: Runnable? = null
+    private var firstFrameTask: Runnable? = null
+    private var streamHeader: StreamHeader? = null
+    private data class ReconnectViewport(
+        val target: SessionResumePolicy.Desktop,
+        val width: Int,
+        val height: Int,
+        val snapshot: ViewportTransform.Snapshot,
+    )
+    private var reconnectViewport: ReconnectViewport? = null
     private var sessionVideoSettings: VideoConnectionSettings? = null
     private val tryResume = Runnable {
         val pending = sessionPolicy.hasPending()
@@ -142,6 +153,7 @@ class MainActivity : ComponentActivity() {
             requestManagedInvite(resume.generation, resume.owner.hostId, resume.owner.account, video,
                 ManagedHostRequest.Resume(resume.owner.connectionId))
         } else if (pending && sessionPolicy.foreground) {
+            reconnectViewport = reconnectViewport?.takeIf { nativeSessionStore.isCurrent(it.target.account) }
             showStatus("请在「我的电脑」中点按电脑重新连接。")
         }
     }
@@ -205,7 +217,7 @@ class MainActivity : ComponentActivity() {
         controlPanel = createControlPanel()
         remoteStopButton = secondaryButton("断开").apply {
             isFocusable = false
-            setOnClickListener { disconnect("用户断开") }
+            setOnClickListener { disconnect("用户断开", rememberViewport = true) }
         }
         performanceButton = secondaryButton("性能").apply {
             isFocusable = false
@@ -350,7 +362,7 @@ class MainActivity : ComponentActivity() {
         connectButton = primaryButton(getString(R.string.connect)).apply { setOnClickListener { connect() } }
         disconnectButton = secondaryButton(getString(R.string.disconnect)).apply {
             isEnabled = false
-            setOnClickListener { disconnect("用户断开") }
+            setOnClickListener { disconnect("用户断开", rememberViewport = true) }
         }
         codecProbeButton = secondaryButton(getString(R.string.run_codec_probe)).apply {
             setOnClickListener { runCodecProbe() }
@@ -783,6 +795,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onAccountChanged() {
+        reconnectViewport = null
         if (sessionPolicy.hasManagedIntent()) disconnect("账号会话已变更，请重新选择电脑。")
     }
 
@@ -817,6 +830,7 @@ class MainActivity : ComponentActivity() {
         if (!nativeSessionStore.isCurrent(account) || session != null || connectionPreparing) return
         val video = readConnectionSettings() ?: return
         val generation = sessionPolicy.start(hostId, account) ?: return
+        reconnectViewport = reconnectViewport?.takeIf { it.target.matches(sessionPolicy.desktop(generation)) }
         bindingHandler.removeCallbacks(tryResume)
         requestManagedInvite(generation, hostId, account, video, ManagedHostRequest.Connect)
     }
@@ -885,6 +899,7 @@ class MainActivity : ComponentActivity() {
         }
         val video = readConnectionSettings() ?: return
         val generation = sessionPolicy.start() ?: return
+        reconnectViewport = null
         bindingHandler.removeCallbacks(tryResume)
         startRtc(generation, invite, video)
     }
@@ -959,7 +974,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun disconnect(reason: String) {
+    private fun disconnect(reason: String, rememberViewport: Boolean = false) {
+        reconnectViewport = if (rememberViewport) viewportForCurrentDesktop() else null
         sessionPolicy.cancel()
         sessionVideoSettings = null
         bindingHandler.removeCallbacks(tryResume)
@@ -969,6 +985,7 @@ class MainActivity : ComponentActivity() {
 
     private fun finishConnectionAttempt(generation: Long, message: String, error: Boolean = true) {
         if (!sessionPolicy.isCurrent(generation)) return
+        reconnectViewport = viewportForCurrentDesktop()
         sessionPolicy.cancel()
         sessionVideoSettings = null
         clearSession(message)
@@ -1019,6 +1036,9 @@ class MainActivity : ComponentActivity() {
         val readyRenderer = TextureViewVideoRenderer(this).apply {
             init(runtime.eglBase.eglBaseContext, object : RendererCommon.RendererEvents {
                 override fun onFirstFrameRendered() = postSessionUi(generation) {
+                    sessionPolicy.rendered(generation)
+                    cancelFirstFrameCheck()
+                    restoreViewportAfterReconnect()
                     showStatus("第一帧已渲染")
                 }
                 override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) =
@@ -1045,6 +1065,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun releaseRemoteRenderer() {
+        cancelFirstFrameCheck()
+        streamHeader = null
         touchController?.dispose()
         touchController = null
         renderer?.let { readyRenderer ->
@@ -1083,14 +1105,20 @@ class MainActivity : ComponentActivity() {
         }
 
         override fun onStreamHeader(header: StreamHeader) = postSessionUi(generation) {
+            streamHeader = header
             sessionPolicy.established(generation)
+            renderer?.frameHealth?.streamHeader(SystemClock.elapsedRealtime())
+            armFirstFrameCheck(generation)
+            val restoringViewport = reconnectViewport != null
+            restoreViewportAfterReconnect()
             val rate = if (header.rateControl == VideoRateControl.FIXED_QUALITY) {
                 "固定质量 ${header.quality} · 网络 ${header.bitrateBps / 1_000_000.0} Mbps"
             } else {
                 "${header.bitrateBps / 1_000_000.0} Mbps CBR"
             }
             showStatus("${header.codec} ${header.width}×${header.height} · ${header.fpsNum} FPS · $rate")
-            touchController?.syncPointerPosition()
+            if (restoringViewport) touchController?.refreshPointerPosition()
+            else touchController?.syncPointerPosition()
         }
 
         override fun onPerformanceStats(stats: RtcPerformanceStats) = postSessionUi(generation) {
@@ -1112,6 +1140,9 @@ class MainActivity : ComponentActivity() {
 
     private fun endSession(generation: Long, message: String, cause: SessionEnd) {
         if (!sessionPolicy.isCurrent(generation)) return
+        val recoverable = cause == SessionEnd.BACKGROUND_SUSPEND || cause == SessionEnd.TRANSPORT_LOST ||
+            cause == SessionEnd.VIDEO_STALLED
+        reconnectViewport = if (recoverable) viewportForCurrentDesktop() else null
         val scheduled = sessionPolicy.end(generation, cause, sessionSettings.load())
         if (!scheduled) sessionVideoSettings = null
         clearSession(message)
@@ -1120,11 +1151,65 @@ class MainActivity : ComponentActivity() {
                 showStatus("$message；将在前台尝试安全恢复。")
                 scheduleResume()
             }
-            cause == SessionEnd.BACKGROUND_SUSPEND || cause == SessionEnd.TRANSPORT_LOST ->
+            recoverable ->
                 showStatus("$message；请点按电脑重新连接，或使用新的邀请。",
                     error = cause != SessionEnd.BACKGROUND_SUSPEND)
             else -> showStatus(message, true)
         }
+    }
+
+    private fun viewportForCurrentDesktop(): ReconnectViewport? {
+        val target = sessionPolicy.desktop()?.takeIf { nativeSessionStore.isCurrent(it.account) } ?: return null
+        val header = streamHeader
+        if (header != null && renderer?.frameHealth?.hasDrawn() == true) {
+            val snapshot = touchController?.snapshotViewport()
+            if (snapshot != null) return ReconnectViewport(target, header.width, header.height, snapshot)
+        }
+        return reconnectViewport?.takeIf { it.target.matches(target) }
+    }
+
+    private fun restoreViewportAfterReconnect() {
+        val saved = reconnectViewport ?: return
+        val header = streamHeader ?: return
+        if (!saved.target.matches(sessionPolicy.desktop()) || !nativeSessionStore.isCurrent(saved.target.account) ||
+            header.width != saved.width || header.height != saved.height
+        ) {
+            reconnectViewport = null
+            return
+        }
+        if (renderer?.frameHealth?.hasDrawn() != true) return
+        reconnectViewport = null
+        // The laid-out view must still agree before replaying pixel-based pan offsets.
+        touchController?.restoreViewportAfterLayout(saved.snapshot)
+    }
+
+    private fun cancelFirstFrameCheck() {
+        firstFrameTask?.let { bindingHandler.removeCallbacks(it) }
+        firstFrameTask = null
+    }
+
+    private fun armFirstFrameCheck(generation: Long) {
+        cancelFirstFrameCheck()
+        if (!sessionPolicy.foreground) return
+        val delay = renderer?.frameHealth?.firstFrameDelay(SystemClock.elapsedRealtime()) ?: return
+        firstFrameTask = Runnable {
+            firstFrameTask = null
+            checkFrameHealth(generation, returning = false)
+        }.also { bindingHandler.postDelayed(it, delay) }
+    }
+
+    private fun checkFrameHealth(generation: Long, returning: Boolean) {
+        if (!sessionPolicy.isCurrent(generation) || !sessionPolicy.foreground) return
+        val current = session?.takeUnless { it.isClosed } ?: return
+        val failure = renderer?.frameHealth?.failure(
+            SystemClock.elapsedRealtime(), returning, current.videoRequestedAtMs, current.videoTransportInterrupted,
+        ) ?: return
+        app.diagnosticLog.append("renderer", "session video health: $failure")
+        val message = when (failure) {
+            SessionFrameHealth.Failure.NO_FIRST_FRAME -> "已连接，但未渲染首帧"
+            SessionFrameHealth.Failure.STALLED -> "远程画面已停止更新"
+        }
+        endSession(generation, message, SessionEnd.VIDEO_STALLED)
     }
 
     private fun scheduleResume() {
@@ -1152,6 +1237,7 @@ class MainActivity : ComponentActivity() {
         bindingHandler.removeCallbacks(bindingPoll)
         bindingHandler.removeCallbacks(tryResume)
         cancelBackgroundSuspend()
+        cancelFirstFrameCheck()
         touchController?.cancel()
         if (connectionPreparing) {
             finishConnectionAttempt(sessionPolicy.generation, "连接准备已取消，请点按电脑重新连接。", error = false)
@@ -1191,6 +1277,9 @@ class MainActivity : ComponentActivity() {
         sessionPolicy.foregroundChanged(true)
         if (session != null) {
             app.diagnosticLog.append("lifecycle", "Activity started; resuming retained RtcSession")
+            val generation = sessionPolicy.generation
+            if (elapsed != null) checkFrameHealth(generation, returning = true)
+            if (sessionPolicy.isCurrent(generation)) armFirstFrameCheck(generation)
         }
         if (activeBinding != null) scheduleBindingPoll(0)
         scheduleResume()
@@ -1198,6 +1287,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         sessionPolicy.destroy()
+        reconnectViewport = null
         sessionVideoSettings = null
         bindingHandler.removeCallbacks(tryResume)
         cancelBackgroundSuspend()

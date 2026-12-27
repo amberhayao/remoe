@@ -3,7 +3,7 @@ package top.ozaoza.remoe.rtc
 import top.ozaoza.remoe.auth.NativeSessionScope
 import top.ozaoza.remoe.settings.SessionConnectionSettings
 
-enum class SessionEnd { BACKGROUND_SUSPEND, TRANSPORT_LOST, REPLACED, REVOKED, UNKNOWN }
+enum class SessionEnd { BACKGROUND_SUSPEND, TRANSPORT_LOST, VIDEO_STALLED, REPLACED, REVOKED, UNKNOWN }
 
 internal fun signalSessionEnd(code: Int, reason: String): SessionEnd = when {
     code == 4003 -> SessionEnd.REVOKED
@@ -14,6 +14,10 @@ internal fun signalSessionEnd(code: Int, reason: String): SessionEnd = when {
 
 /** Activity-scoped intent. Neither an invitation nor ownership is persisted. */
 internal class SessionResumePolicy {
+    data class Desktop(val hostId: String, val account: NativeSessionScope) {
+        fun matches(other: Desktop?): Boolean = other != null && other.hostId == hostId && other.account === account
+    }
+
     data class Owner(
         val hostId: String,
         val connectionId: String,
@@ -25,6 +29,7 @@ internal class SessionResumePolicy {
     private class Attempt(val hostId: String?, val account: NativeSessionScope?, val previous: Owner?) {
         var owner: Owner? = null
         var established = false
+        var rendered = false
     }
 
     @Volatile
@@ -37,6 +42,11 @@ internal class SessionResumePolicy {
     private var pending: Pair<Owner, SessionEnd>? = null
 
     fun isCurrent(id: Long): Boolean = generation == id
+
+    fun desktop(id: Long = generation): Desktop? {
+        val current = attempt?.takeIf { isCurrent(id) } ?: return null
+        return Desktop(current.hostId ?: return null, current.account ?: return null)
+    }
 
     fun foregroundChanged(value: Boolean) {
         foreground = value && !destroyed
@@ -67,9 +77,16 @@ internal class SessionResumePolicy {
         if (isCurrent(id)) attempt?.established = true
     }
 
+    fun rendered(id: Long) {
+        if (isCurrent(id)) attempt?.rendered = true
+    }
+
     fun end(id: Long, cause: SessionEnd, settings: SessionConnectionSettings): Boolean {
         if (!isCurrent(id)) return false
-        val owner = attempt?.takeIf { it.established }?.owner
+        // A recovery that establishes control but still never draws must not request invites forever.
+        val owner = attempt?.takeIf {
+            it.established && (cause != SessionEnd.VIDEO_STALLED || it.previous == null || it.rendered)
+        }?.owner
         cancel()
         if (owner == null || !settings.permits(cause)) return false
         pending = owner to cause
@@ -104,7 +121,7 @@ internal class SessionResumePolicy {
 
     private fun SessionConnectionSettings.permits(cause: SessionEnd): Boolean = when (cause) {
         SessionEnd.BACKGROUND_SUSPEND -> smartSuspend
-        SessionEnd.TRANSPORT_LOST -> recoverUnexpectedLoss
+        SessionEnd.TRANSPORT_LOST, SessionEnd.VIDEO_STALLED -> recoverUnexpectedLoss
         SessionEnd.REPLACED, SessionEnd.REVOKED, SessionEnd.UNKNOWN -> false
     }
 }

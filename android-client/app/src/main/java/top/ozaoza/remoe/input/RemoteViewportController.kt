@@ -15,6 +15,16 @@ class RemoteViewportController(
     fun hasLayout(): Boolean = contentView.width > 1 && contentView.height > 1 &&
         inputView.width > 1 && inputView.height > 1
 
+    private fun geometry() = ViewportTransform.Geometry(
+        contentView.width, contentView.height, inputView.width, inputView.height,
+    )
+
+    internal fun snapshot() = transform.snapshot(geometry())
+
+    internal fun restore(snapshot: ViewportTransform.Snapshot) {
+        if (transform.restore(snapshot, geometry())) applyTransform()
+    }
+
     fun panOffset() = ViewportTransform.Point(transform.translationX, transform.translationY)
 
     internal fun setFreePan(enabled: Boolean): Boolean {
