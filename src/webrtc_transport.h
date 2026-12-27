@@ -138,6 +138,8 @@ public:
         std::function<void(GatheringState)> on_gathering_state_changed;
         std::function<void()> on_open;
         std::function<void()> on_video_open;
+        // Startup policy for answerers; no effect on an offerer.
+        bool allow_system_audio_send = true;
         std::function<void()> on_audio_open;
         // Complete 20 ms Opus packets; timestamp is the raw 48 kHz RTP clock.
         std::function<void(std::vector<std::uint8_t>, std::uint32_t)> on_audio_frame;

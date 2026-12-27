@@ -99,6 +99,7 @@ private:
         try {
             selection_ = choose_host_display(selected_mode, current_displays, path, vdd_device,
                 IsDlgButtonChecked(dialog_, IDC_HOST_CLIP_HISTORY) == BST_CHECKED);
+            selection_->send_system_audio = IsDlgButtonChecked(dialog_, IDC_HOST_SYSTEM_AUDIO) == BST_CHECKED;
         } catch (const std::runtime_error&) {
             show_error(L"未选择实体屏，或选定屏幕已不可用。请刷新后重选，或切回自动。");
             return;

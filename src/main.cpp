@@ -182,6 +182,8 @@ struct Options {
     bool legacy_invite = false;
     bool check_encoder = false;
     bool clipboard_history = false;
+    // Preserve the original behavior outside the interactive startup panel.
+    bool send_system_audio = true;
 };
 
 struct StreamSettings {
@@ -1188,6 +1190,7 @@ int run(const Options& options) {
         } handshake;
 
         remoe::WebRtcTransport::Callbacks control_callbacks;
+        control_callbacks.allow_system_audio_send = options.send_system_audio;
         control_callbacks.control_extensions.push_back(remoe::SessionExtension::TextEdits);
         // An Android peer must know which v11 file protocol this host understands
         // before it sets the existing FCLP flag. This does not opt a client in.
@@ -1732,18 +1735,31 @@ int run(const Options& options) {
             continue;
         }
 
-        // Joins before control_channel is destroyed, including exception paths.
-        std::jthread audio_worker([&](std::stop_token stop) {
-            while (!stop.stop_requested() && session_running && g_running &&
-                   !control_channel->is_audio_open())
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            if (stop.stop_requested() || !session_running || !g_running) return;
-            std::cout << "Negotiated Opus audio: " << control_channel->audio_bitrate_bps() / 1000 << " kbps\n";
-            remoe::capture_system_audio(stop, [&](auto packet, std::uint64_t timestamp) {
-                return session_running && g_running && control_channel->send_audio_frame(packet, timestamp);
-            }, [](const char* error) { std::cerr << "Audio capture: " << error << '\n'; },
-                control_channel->audio_bitrate_bps());
-        });
+        // Start only for a negotiated track, after the client-ready handshake.
+        std::jthread audio_worker;
+        const auto audio_bitrate = control_channel->audio_bitrate_bps();
+        if (options.send_system_audio && audio_bitrate != 0) {
+            try {
+                audio_worker = std::jthread([&, audio_bitrate](std::stop_token stop) {
+                    const auto session_active = [&] {
+                        return session_running && g_running && control_channel->is_open();
+                    };
+                    const auto audio_active = [&] {
+                        return session_active() && control_channel->is_audio_open();
+                    };
+                    while (!stop.stop_requested() && session_active() && !audio_active())
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    if (stop.stop_requested() || !audio_active()) return;
+                    std::cout << "Negotiated Opus audio: " << audio_bitrate / 1000 << " kbps\n";
+                    remoe::capture_system_audio(stop, [&](auto packet, std::uint64_t timestamp) {
+                        return audio_active() && control_channel->send_audio_frame(packet, timestamp);
+                    }, [](const char* error) { std::cerr << "Audio capture: " << error << '\n'; },
+                        audio_bitrate, audio_active);
+                });
+            } catch (const std::exception& error) {
+                std::cerr << "Could not start audio capture: " << error.what() << '\n';
+            }
+        }
         bool first_input = true;
         // File transport must not wait for a video frame, capture timeout, or
         // encoder recovery. Clipboard access still runs on the serialized input
@@ -2631,8 +2647,10 @@ int run(const Options& options) {
         session_running = false;
         clipboard_monitor.request_stop();
         clipboard_monitor.join();
-        audio_worker.request_stop();
-        audio_worker.join();
+        if (audio_worker.joinable()) {
+            audio_worker.request_stop();
+            audio_worker.join();
+        }
         control_channel->close();
         {
             std::lock_guard lock(adaptive_controller_mutex);
@@ -2782,6 +2800,7 @@ int main(int argc, char** argv) {
             options.vdd_device = std::move(selected->vdd_device);
             options.manage_vdd = !options.vdd_device.empty();
             options.clipboard_history = selected->clipboard_history;
+            options.send_system_audio = selected->send_system_audio;
         }
 #endif
         if (system_worker) {

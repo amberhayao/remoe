@@ -249,7 +249,9 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_tcp(
         static_cast<bool>(state->application_callbacks.on_video_data_open);
     if (video_codec) {
         configuration.audio_direction = role == WebRtcTransport::Role::Answerer
-            ? WebRtcTransport::VideoDirection::SendOnly
+            ? (state->application_callbacks.allow_system_audio_send
+                ? WebRtcTransport::VideoDirection::SendOnly
+                : WebRtcTransport::VideoDirection::Disabled)
             : (state->application_callbacks.on_audio_frame
                 ? WebRtcTransport::VideoDirection::ReceiveOnly
                 : WebRtcTransport::VideoDirection::Disabled);

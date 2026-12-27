@@ -44,6 +44,8 @@ input:focus, select:focus { outline: 2px solid #49dcaf; outline-offset: 1px; }
 .help { margin: 8px 0 18px; font-size: 12px; }
 .settings { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
 .actions { display: flex; gap: 10px; margin-top: 20px; }
+.receive-audio { display: inline-flex; align-items: center; gap: 8px; margin-top: 14px; }
+.receive-audio input { width: auto; margin: 0; }
 button {
   border: 0;
   border-radius: 9px;

@@ -23,6 +23,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -112,6 +113,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var fpsInput: EditText
     private lateinit var bitrateInput: EditText
     private lateinit var audioBitrateInput: EditText
+    private lateinit var receiveAudioCheck: CheckBox
     private lateinit var scaleInput: EditText
     private lateinit var qualityInput: EditText
     private lateinit var rateControlButton: Button
@@ -379,6 +381,12 @@ class MainActivity : ComponentActivity() {
         }
         audioBitrateInput = editText("", InputType.TYPE_CLASS_NUMBER).apply {
             setText(storedVideoSettings.audioBitrateKbps.toString())
+            isEnabled = false
+        }
+        receiveAudioCheck = CheckBox(this).apply {
+            text = "接收电脑声音（仅本次）"
+            isSaveEnabled = false
+            setOnCheckedChangeListener { _, checked -> audioBitrateInput.isEnabled = checked }
         }
         scaleInput = editText("", InputType.TYPE_CLASS_NUMBER).apply {
             setText(storedVideoSettings.scalePercent.toString())
@@ -450,6 +458,7 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.VERTICAL
             addView(primaryVideoSettings, matchWrap())
             addView(qualityVideoSettings, matchWrap(top = 8))
+            addView(receiveAudioCheck, matchWrap(top = 4))
             addView(secondaryButton("").also(sessionSettings::attach), matchWrap(top = 8))
         }
         val actions = LinearLayout(this).apply {
@@ -879,7 +888,7 @@ class MainActivity : ComponentActivity() {
         val generation = sessionPolicy.start(hostId, account) ?: return
         reconnectViewport = reconnectViewport?.takeIf { it.target.matches(sessionPolicy.desktop(generation)) }
         bindingHandler.removeCallbacks(tryResume)
-        requestManagedInvite(generation, hostId, account, video, ManagedHostRequest.Connect)
+        requestManagedInvite(generation, hostId, account, video, ManagedHostRequest.Connect, consumeReceiveAudio())
     }
 
     private fun requestManagedInvite(
@@ -888,6 +897,7 @@ class MainActivity : ComponentActivity() {
         account: NativeSessionScope,
         video: VideoConnectionSettings,
         operation: ManagedHostRequest,
+        receiveAudio: Boolean = false,
     ) {
         fun current() = sessionPolicy.isCurrent(generation) && sessionPolicy.foreground
         if (!current() || !nativeSessionStore.isCurrent(account)) return
@@ -903,7 +913,7 @@ class MainActivity : ComponentActivity() {
             onInvite = { response ->
                 val invite = response.invite
                 if (sessionPolicy.acceptManagedInvite(generation, response.connectionId, invite.sessionId)) {
-                    startRtc(generation, invite, video, account)
+                    startRtc(generation, invite, video, account, receiveAudio)
                 } else {
                     val message = if (recovering) ManagedHostConnector.RECOVERY_FAILED else "没有收到有效的新邀请"
                     finishConnectionAttempt(generation, message)
@@ -948,13 +958,18 @@ class MainActivity : ComponentActivity() {
         val generation = sessionPolicy.start() ?: return
         reconnectViewport = null
         bindingHandler.removeCallbacks(tryResume)
-        startRtc(generation, invite, video)
+        startRtc(generation, invite, video, receiveAudio = consumeReceiveAudio())
+    }
+
+    private fun consumeReceiveAudio(): Boolean = receiveAudioCheck.isChecked.also {
+        receiveAudioCheck.isChecked = false
     }
 
     private fun readConnectionSettings(): VideoConnectionSettings? {
         val fps = fpsInput.text.toString().toIntOrNull()
         val bitrateMbps = bitrateInput.text.toString().toIntOrNull()
-        val audioBitrateKbps = audioBitrateInput.text.toString().toIntOrNull()
+        val audioBitrateKbps = if (receiveAudioCheck.isChecked) audioBitrateInput.text.toString().toIntOrNull()
+            else videoSettingsStore.load().audioBitrateKbps
         val scale = scaleInput.text.toString().toIntOrNull()
         val quality = qualityInput.text.toString().toIntOrNull()
         if (fps !in 1..240 || bitrateMbps !in 1..1000 || scale !in 10..100 ||
@@ -978,6 +993,7 @@ class MainActivity : ComponentActivity() {
         invite: ConnectionInvite,
         videoSettings: VideoConnectionSettings,
         account: NativeSessionScope? = null,
+        receiveAudio: Boolean = false,
     ) {
         sessionVideoSettings = videoSettings
         val config = videoSettings.toClientConfig()
@@ -1005,6 +1021,7 @@ class MainActivity : ComponentActivity() {
                             invite = invite,
                             clientConfig = config,
                             audioBitrateKbps = videoSettings.audioBitrateKbps,
+                            receiveAudio = receiveAudio,
                             videoCodecPreference = videoCodecPreference,
                             diagnostics = app.diagnosticLog,
                             observer = sessionObserver(generation),
@@ -1061,6 +1078,8 @@ class MainActivity : ComponentActivity() {
 
     private fun updateConnectionControls(busy: Boolean) {
         connectButton.isEnabled = !busy
+        receiveAudioCheck.isEnabled = !busy
+        audioBitrateInput.isEnabled = !busy && receiveAudioCheck.isChecked
         disconnectButton.isEnabled = busy
         codecProbeButton.isEnabled = !busy
     }

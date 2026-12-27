@@ -14,6 +14,7 @@ struct HostDisplaySelection {
     std::wstring monitor_path;
     std::wstring vdd_device;
     bool clipboard_history = false;
+    bool send_system_audio = false;
 };
 
 inline std::optional<std::uint32_t> host_display_index(

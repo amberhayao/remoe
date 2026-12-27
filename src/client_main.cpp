@@ -901,8 +901,10 @@ int run(const remoe::ClientOptions& options) {
         std::lock_guard lock(state->mutex);
         state->transport = control_channel.get();
     }
-    diagnostic_log().write("Opus requested_kbps=" + std::to_string(options.audio_bitrate_kbps) +
-        ", negotiated_bps=" + std::to_string(control_channel->audio_bitrate_bps()));
+    if (options.receive_audio) {
+        diagnostic_log().write("Opus requested_kbps=" + std::to_string(options.audio_bitrate_kbps) +
+            ", negotiated_bps=" + std::to_string(control_channel->audio_bitrate_bps()));
+    }
     if (!control_channel->send_binary(std::span<const std::uint8_t>(
             reinterpret_cast<const std::uint8_t*>(&request), sizeof(request)))) {
         throw std::runtime_error("failed to send the protocol v11 stream request");
