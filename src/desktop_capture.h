@@ -1,5 +1,6 @@
 #pragma once
 
+#include "capture_result.h"
 #include "input_desktop_thread.h"
 
 #include <d3d11.h>
@@ -8,12 +9,13 @@
 
 #include <chrono>
 #include <cstdint>
+#include <string>
 
 namespace remoe {
 
 class DesktopCapture {
 public:
-    explicit DesktopCapture(std::uint32_t output_index);
+    explicit DesktopCapture(std::uint32_t output_index, std::wstring physical_monitor_path = {});
 
     DesktopCapture(const DesktopCapture&) = delete;
     DesktopCapture& operator=(const DesktopCapture&) = delete;
@@ -34,16 +36,23 @@ public:
     // Copy a cached desktop image into an encoder surface (BGRA or NV12).
     void copy_frame(ID3D11Texture2D* source, ID3D11Texture2D* destination);
 
-    // Returns true when a new desktop image was acquired, false on timeout.
+    // Encoder/COM/device errors still throw. A temporarily unavailable desktop
+    // retries duplication without consuming the host media rebuild budget.
+    CaptureResult acquire_frame(ID3D11Texture2D* destination, std::uint32_t content_width,
+                                std::uint32_t content_height, std::chrono::milliseconds timeout);
+
+    // The recorder only needs to know whether it should reuse its cached frame.
     bool acquire(ID3D11Texture2D* destination, std::uint32_t content_width,
-                 std::uint32_t content_height, std::chrono::milliseconds timeout);
+                 std::uint32_t content_height, std::chrono::milliseconds timeout) {
+        return acquire_frame(destination, content_width, content_height, timeout) == CaptureResult::Frame;
+    }
 
     [[nodiscard]] bool take_recovered() noexcept { return std::exchange(recovered_, false); }
 
 private:
     void initialize_device();
-    bool acquire_on_desktop(ID3D11Texture2D* destination, std::uint32_t content_width,
-                            std::uint32_t content_height, std::chrono::milliseconds timeout);
+    CaptureResult acquire_on_desktop(ID3D11Texture2D* destination, std::uint32_t content_width,
+                                     std::uint32_t content_height, std::chrono::milliseconds timeout);
     void create_duplication();
     [[nodiscard]] HRESULT try_create_duplication();
     void scale_texture(ID3D11Texture2D* source, ID3D11Texture2D* destination,
@@ -52,6 +61,7 @@ private:
                        DXGI_FORMAT source_format, DXGI_FORMAT destination_format);
 
     std::uint32_t output_index_ = 0;
+    std::wstring physical_monitor_path_;
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
     std::int32_t left_ = 0;

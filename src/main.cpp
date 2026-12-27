@@ -20,6 +20,7 @@
 #include "windows_audio.h"
 #include "input_desktop_thread.h"
 #include "host_recovery.h"
+#include "physical_display.h"
 
 #include <Windows.h>
 #include <netfw.h>
@@ -163,7 +164,8 @@ BOOL WINAPI console_handler(DWORD event) {
 }
 
 struct Options {
-    std::uint32_t output = 0;
+    std::optional<std::uint32_t> output;
+    std::optional<std::uint32_t> physical_display;
     // Zero means the operator did not configure a server-side limit.
     std::uint32_t max_fps = 0;
     std::uint32_t max_bitrate_mbps = 0;
@@ -551,7 +553,10 @@ void print_help() {
     std::cout <<
         description <<
         "Usage: " << executable << " [options]\n"
-        "  --output <index>   Desktop output index (default: 0)\n"
+        "  --output <index>   Legacy backend-specific desktop output index (default: 0)\n"
+        "  --list-displays    List active physical displays and exit; read-only, use alone\n"
+        "  --display <index>  Select a physical display from that list instead of --output\n"
+        "                     List again after a display topology change\n"
         "  --max-fps <1-240>  Optional maximum client frame rate (default: unlimited)\n"
         "  --max-bitrate <Mbps> Optional maximum client bitrate (default: unlimited)\n"
         "  --signal-url <ws(s)://...> WebSocket signaling URL (account mode)\n"
@@ -602,6 +607,7 @@ Options parse_options(int argc, char** argv) {
         if (i + 1 >= argc) throw std::runtime_error("missing value after " + std::string(arg));
         const std::string_view value(argv[++i]);
         if (arg == "--output") options.output = parse_u32(value, arg, 0, 63);
+        else if (arg == "--display") options.physical_display = remoe::parse_physical_display_index(value);
         else if (arg == "--max-fps" || arg == "--fps") {
             options.max_fps = parse_u32(value, arg, 1, 240);
         } else if (arg == "--max-bitrate" || arg == "--bitrate") {
@@ -611,6 +617,9 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--port") options.port = static_cast<std::uint16_t>(parse_u32(value, arg, 1, 65535));
         else if (arg == "--direct-key-file") options.direct_key_file = value;
         else throw std::runtime_error("unknown option: " + std::string(arg));
+    }
+    if (options.output && options.physical_display) {
+        throw std::runtime_error("--display cannot be combined with --output");
     }
     if (options.direct) {
         if (!options.signaling_url.empty() || options.repair || options.legacy_invite || options.check_encoder) {
@@ -628,6 +637,18 @@ Options parse_options(int argc, char** argv) {
         throw std::runtime_error("--repair cannot be combined with --legacy-invite");
     }
     return options;
+}
+
+int print_physical_displays() {
+    const auto displays = remoe::enumerate_physical_displays();
+    if (displays.empty()) std::wcout << L"No active physical displays were identified.\n";
+    for (std::size_t index = 0; index < displays.size(); ++index) {
+        const auto& display = displays[index];
+        std::wcout << L"  --display " << index << L"   " << display.source_name;
+        if (!display.friendly_name.empty()) std::wcout << L"   " << display.friendly_name;
+        std::wcout << L'\n';
+    }
+    return 0;
 }
 
 enum class VideoSendResult { Sent, Dropped, Failed };
@@ -861,21 +882,27 @@ void release_remote_inputs(std::unordered_set<std::uint32_t>& pressed_keys,
 
 int run(const Options& options) {
     SetConsoleCtrlHandler(console_handler, TRUE);
+    const std::uint32_t output = options.output.value_or(0);
+    std::wstring physical_monitor_path;
+    if (options.physical_display) {
+        const auto displays = remoe::enumerate_physical_displays();
+        physical_monitor_path = remoe::select_physical_display(displays, *options.physical_display).monitor_path;
+    }
 #if defined(REMOE_X264_HOST)
     std::cout << "remoe_host_x264 " << REMOE_VERSION << " (protocol v"
               << remoe::protocol::kVersion << ")\n";
-    remoe::GdiCapture capture(options.output);
+    remoe::GdiCapture capture(output, std::move(physical_monitor_path));
 #else
     std::cout << "remoe_host " << REMOE_VERSION << " (protocol v"
               << remoe::protocol::kVersion << ")\n";
-    remoe::DesktopCapture capture(options.output);
+    remoe::DesktopCapture capture(output, std::move(physical_monitor_path));
 #endif
     if (options.check_encoder) {
         const std::uint32_t width = scaled_dimension(capture.width(), 100);
         const std::uint32_t height = scaled_dimension(capture.height(), 100);
 #if defined(REMOE_X264_HOST)
         auto encoder = remoe::create_x264_h264_encoder(width, height, 30, 8'000'000);
-        if (!capture.acquire(std::chrono::milliseconds(250))) {
+        if (capture.acquire_frame(std::chrono::milliseconds(250)) != remoe::CaptureResult::Frame) {
             throw std::runtime_error("GDI desktop capture failed during H.264 check");
         }
         auto frames = encoder->encode(
@@ -897,9 +924,11 @@ int run(const Options& options) {
         auto encoder = remoe::create_preferred_av1_encoder(
             capture.device(), width, height, 60, 20'000'000);
         capture.use_device(encoder->device());
+        auto result = remoe::CaptureResult::NoFrame;
         for (int attempt = 0; attempt < 10; ++attempt) {
             ID3D11Texture2D* texture = encoder->input_texture();
-            if (!capture.acquire(texture, width, height, std::chrono::milliseconds(250))) {
+            result = capture.acquire_frame(texture, width, height, std::chrono::milliseconds(250));
+            if (result != remoe::CaptureResult::Frame) {
                 encoder->discard_input();
                 continue;
             }
@@ -916,7 +945,9 @@ int run(const Options& options) {
                       << "; runtime bitrate update passed\n";
             return 0;
         }
-        throw std::runtime_error("desktop capture timed out during AV1 encoder check");
+        throw std::runtime_error(result == remoe::CaptureResult::NoFrame ?
+            "desktop capture had no new frame during AV1 encoder check" :
+            "desktop capture was unavailable during AV1 encoder check");
 #endif
     }
     ensure_firewall_rule();
@@ -954,7 +985,8 @@ int run(const Options& options) {
             host_identity = *saved_identity;
         }
     }
-    std::cout << "Display " << options.output << ": " << capture.width() << 'x'
+    std::cout << (options.physical_display ? "Physical display " : "Display output ")
+              << options.physical_display.value_or(output) << ": " << capture.width() << 'x'
               << capture.height();
 #if defined(REMOE_X264_HOST)
     std::wcout << L" (GDI " << capture.device_name() << L")";
@@ -1612,6 +1644,7 @@ int run(const Options& options) {
         auto next_adaptive_update = Clock::now() + std::chrono::milliseconds(250);
         remoe::MediaRecovery media_recovery;
         bool media_rebuild_pending = false;
+        bool capture_unavailable = false;
         const auto media_failed = [&](const char* stage, const std::exception& error) {
 #if !defined(REMOE_X264_HOST)
             if (encoder) encoder->discard_input();
@@ -1797,15 +1830,25 @@ int run(const Options& options) {
             std::int64_t timestamp = 0;
             try {
 #if defined(REMOE_X264_HOST)
-            if (!capture.acquire(std::chrono::milliseconds(100))) continue;
+            const auto result = capture.acquire_frame(std::chrono::milliseconds(100));
 #else
             ID3D11Texture2D* texture = encoder->input_texture();
-            if (!capture.acquire(texture, encoded_width, encoded_height,
-                                 std::chrono::milliseconds(100))) {
+            const auto result = capture.acquire_frame(texture, encoded_width, encoded_height,
+                                                      std::chrono::milliseconds(100));
+#endif
+            if (result != remoe::CaptureResult::Frame) {
+#if !defined(REMOE_X264_HOST)
                 encoder->discard_input();
+#endif
+                // A quiet desktop is not a failed capture, and neither result
+                // is proof of recovery until a fresh image is encoded.
+                if (result == remoe::CaptureResult::Unavailable && !capture_unavailable) {
+                    std::fprintf(stderr, "Desktop capture temporarily unavailable; waiting for recovery.\n");
+                    capture_unavailable = true;
+                }
                 continue;
             }
-#endif
+            capture_unavailable = false;
             if (capture.take_recovered()) key_frame_requested = true;
             // Timestamp the completed capture, before encoding and RTP pacing,
             // so WebRTC's captureTime-based telemetry covers the entire media
@@ -1928,6 +1971,10 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string_view(argv[1]) == remoe::user_file_clipboard::kMode) {
             if (argc != 4) return 2;
             return remoe::user_file_clipboard::run_reader(argv[2], argv[3]);
+        }
+        if (has_argument(argc, argv, "--list-displays")) {
+            if (argc != 2) throw std::runtime_error("--list-displays must be used on its own");
+            return print_physical_displays();
         }
         for (int index = 1; index < argc; ++index) {
             if (std::string_view(argv[index]) == "--install-firewall-rule") {
