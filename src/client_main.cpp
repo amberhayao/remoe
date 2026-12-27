@@ -7,10 +7,10 @@
 #include "protocol.h"
 #include "stream_status.h"
 #include "video_chunk_assembler.h"
+#include "video_decoder.h"
 #include "windows_audio.h"
 #include "video_recovery_watchdog.h"
 #include "video_window.h"
-#include "vpl_decoder.h"
 
 #include <Windows.h>
 
@@ -429,7 +429,8 @@ private:
 void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
                    PipelineState& pipeline, FrameAgeTracker& frame_age,
                    std::atomic_bool& first_frame_presented, ClientPresentTrace& trace,
-                   bool weak_network, remoe::VideoCodec codec) {
+                   bool weak_network, remoe::VideoCodec codec,
+                   std::uint32_t stream_width, std::uint32_t stream_height) {
     try {
         auto last_present = std::chrono::steady_clock::now();
         auto last_present_log = last_present;
@@ -464,8 +465,10 @@ void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
             }
         };
         const auto create_decoder = [&] {
-            return std::make_unique<remoe::VplVideoDecoder>(codec, window.device(), on_decoded,
-                [](std::string message) { diagnostic_log().write(message); });
+            auto decoder = remoe::create_video_decoder(codec, window.device(), on_decoded,
+                [](std::string message) { diagnostic_log().write(message); }, stream_width, stream_height);
+            diagnostic_log().write("Decoder: " + decoder->implementation_name());
+            return decoder;
         };
         auto decoder = create_decoder();
         std::cout << "Decoder: " << decoder->implementation_name() << '\n';
@@ -478,7 +481,7 @@ void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
                 diagnostic_log().write("AV1 sequence changed; rebuilding decoder before key frame");
             }
             if (frame.reset_decoder) {
-                diagnostic_log().write("Resetting oneVPL decoder at recovered key frame #" +
+                diagnostic_log().write("Resetting decoder at recovered key frame #" +
                                        std::to_string(frame.frame_number));
                 decoder.reset();
                 decoder = create_decoder();
@@ -875,13 +878,16 @@ int run(const remoe::ClientOptions& options) {
     if (!options.direct_host.empty()) {
         diagnostic_log().write("Connecting using authenticated direct address (optional DNS, no TLS SNI)");
     }
+    const auto video_device = remoe::VideoWindow::create_render_device();
     remoe::VideoCodecs codecs{remoe::VideoCodec::AV1};
     if (weak_network && options.codec_preference != remoe::ClientCodecPreference::Legacy) {
-        const auto device = remoe::VideoWindow::create_probe_device();
         std::vector<remoe::VideoCodec> available;
         for (const auto codec : {remoe::VideoCodec::AV1, remoe::VideoCodec::H265, remoe::VideoCodec::H264}) {
             try {
-                remoe::VplVideoDecoder probe(codec, device.Get(), {});
+                const auto probe = remoe::create_video_decoder(codec, video_device.Get(), {},
+                    [](std::string message) { diagnostic_log().write(message); });
+                diagnostic_log().write("Decoder probe " + std::string(remoe::video_codec_name(codec)) +
+                                       ": " + probe->implementation_name());
                 available.push_back(codec);
             } catch (const std::exception& error) {
                 diagnostic_log().write(std::string(remoe::video_codec_name(codec)) + " decoder unavailable: " + error.what());
@@ -954,7 +960,8 @@ int run(const remoe::ClientOptions& options) {
         }
     }
 
-    remoe::VideoWindow window(stream_header.width, stream_header.height, weak_network, codec);
+    remoe::VideoWindow window(stream_header.width, stream_header.height, weak_network, codec,
+                              video_device.Get());
     window.set_input_callback([&control_channel](const remoe::protocol::InputEvent& event) {
         return send_control_event(*control_channel, event);
     });
@@ -999,7 +1006,8 @@ int run(const remoe::ClientOptions& options) {
     present_trace.mark("ready");
     std::thread decoder(decode_frames, std::ref(window), std::ref(queue),
                         std::ref(pipeline), std::ref(state->frame_age),
-                        std::ref(state->first_frame_presented), std::ref(present_trace), weak_network, codec);
+                        std::ref(state->first_frame_presented), std::ref(present_trace), weak_network, codec,
+                        stream_header.width, stream_header.height);
     std::atomic_bool clock_running{true};
     std::thread clock_monitor([&] {
         int ticks = 0;

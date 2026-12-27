@@ -26,33 +26,19 @@ void check_hr(HRESULT hr, const char* operation) {
     }
 }
 
-Microsoft::WRL::ComPtr<IDXGIAdapter1> find_intel_adapter(IDXGIFactory2* factory) {
-    for (UINT index = 0;; ++index) {
-        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        const HRESULT result = factory->EnumAdapters1(index, &adapter);
-        if (result == DXGI_ERROR_NOT_FOUND) break;
-        check_hr(result, "IDXGIFactory2::EnumAdapters1");
-        DXGI_ADAPTER_DESC1 description{};
-        check_hr(adapter->GetDesc1(&description), "IDXGIAdapter1::GetDesc1");
-        if (description.VendorId == 0x8086 &&
-            (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
-            return adapter;
-        }
-    }
-    throw IntelGraphicsAdapterNotFound();
-}
-
-Microsoft::WRL::ComPtr<ID3D11Device> create_intel_video_device(IDXGIFactory2* factory) {
-    const auto adapter = find_intel_adapter(factory);
+Microsoft::WRL::ComPtr<ID3D11Device> create_video_device(IDXGIAdapter1* adapter) {
     constexpr D3D_FEATURE_LEVEL levels[] = {
         D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
         D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
     };
     Microsoft::WRL::ComPtr<ID3D11Device> device;
-    check_hr(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                               D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                               levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-                               &device, nullptr, nullptr), "D3D11CreateDevice(Intel)");
+    if (FAILED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                                &device, nullptr, nullptr))) return {};
+    UINT support = 0;
+    if (FAILED(device->CheckFormatSupport(DXGI_FORMAT_NV12, &support)) ||
+        !(support & D3D11_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT)) return {};
     return device;
 }
 
@@ -78,8 +64,9 @@ RECT fitted_video_rectangle(std::uint32_t input_width, std::uint32_t input_heigh
 
 } // namespace
 
-VideoWindow::VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_network, VideoCodec codec)
-    : weak_network_(weak_network), codec_(codec) {
+VideoWindow::VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_network,
+                         VideoCodec codec, ID3D11Device* device)
+    : weak_network_(weak_network), codec_(codec), device_(device) {
     video_width_ = width;
     video_height_ = height;
     HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -133,16 +120,35 @@ VideoWindow::~VideoWindow() {
     if (window_ && IsWindow(window_)) DestroyWindow(window_);
 }
 
-Microsoft::WRL::ComPtr<ID3D11Device> VideoWindow::create_probe_device() {
+Microsoft::WRL::ComPtr<ID3D11Device> VideoWindow::create_render_device() {
     Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
     check_hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
-    return create_intel_video_device(factory.Get());
+    // Keep the Intel path for oneVPL where possible. CPU-backed NVDEC/MFT output
+    // can also be uploaded on a non-Intel rendering adapter.
+    for (const bool intel : {true, false}) {
+        for (UINT index = 0;; ++index) {
+            Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+            const HRESULT result = factory->EnumAdapters1(index, &adapter);
+            if (result == DXGI_ERROR_NOT_FOUND) break;
+            check_hr(result, "IDXGIFactory2::EnumAdapters1");
+            DXGI_ADAPTER_DESC1 description{};
+            check_hr(adapter->GetDesc1(&description), "IDXGIAdapter1::GetDesc1");
+            if ((description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+                ((description.VendorId == 0x8086) != intel)) continue;
+            if (auto device = create_video_device(adapter.Get())) return device;
+        }
+    }
+    throw VideoAdapterNotFound();
 }
 
 void VideoWindow::create_device_and_swapchain(std::uint32_t width, std::uint32_t height) {
+    if (!device_) device_ = create_render_device();
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
+    check_hr(device_.As(&dxgi_device), "Query IDXGIDevice");
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    check_hr(dxgi_device->GetAdapter(&adapter), "IDXGIDevice::GetAdapter");
     Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
-    check_hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
-    device_ = create_intel_video_device(factory.Get());
+    check_hr(adapter->GetParent(IID_PPV_ARGS(&factory)), "IDXGIAdapter::GetParent");
     device_->GetImmediateContext(&context_);
 
     Microsoft::WRL::ComPtr<ID3D10Multithread> multithread;

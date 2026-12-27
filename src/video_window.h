@@ -18,16 +18,16 @@
 
 namespace remoe {
 
-class IntelGraphicsAdapterNotFound final : public std::runtime_error {
+class VideoAdapterNotFound final : public std::runtime_error {
 public:
-    IntelGraphicsAdapterNotFound() : std::runtime_error("no Intel graphics adapter was found") {}
+    VideoAdapterNotFound() : std::runtime_error("No hardware D3D11 video presentation adapter found") {}
 };
 
 class VideoWindow {
 public:
     VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_network = false,
-                VideoCodec codec = VideoCodec::AV1);
-    static Microsoft::WRL::ComPtr<ID3D11Device> create_probe_device();
+                VideoCodec codec = VideoCodec::AV1, ID3D11Device* device = nullptr);
+    static Microsoft::WRL::ComPtr<ID3D11Device> create_render_device();
     ~VideoWindow();
 
     VideoWindow(const VideoWindow&) = delete;

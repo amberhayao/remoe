@@ -402,6 +402,8 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         src/http_client.h
         src/launcher_window.cpp
         src/launcher_window.h
+        src/mf_decoder.cpp
+        src/nv_decoder.cpp
         src/video_preferences.cpp
         src/video_preferences.h
         src/video_preferences_controls.cpp
@@ -409,6 +411,12 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         src/protocol.h
         src/remoe_client.manifest
         src/video_chunk_assembler.h
+        src/video_decoder.cpp
+        src/video_decoder.h
+        src/video_delay_load.h
+        src/video_upload.cpp
+        src/video_upload.h
+        src/video_yuv420.h
         src/video_window.cpp
         src/video_window.h
         src/vpl_decoder.cpp
@@ -423,6 +431,34 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         _WIN32_WINNT=0x0A00)
     target_compile_options(remoe_client PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+    if(MSVC)
+        target_link_options(remoe_client PRIVATE "/DELAYLOAD:MFPlat.DLL")
+        target_link_libraries(remoe_client PRIVATE delayimp)
+    endif()
+
+    option(REMOE_BUILD_NVDEC "Enable optional NVIDIA decoding in the Windows client" ON)
+    if(REMOE_BUILD_NVDEC AND MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+        find_path(REMOE_NVDEC_CUDA_INCLUDE cuda.h HINTS ENV CUDA_PATH PATH_SUFFIXES include)
+        find_library(REMOE_NVDEC_CUDA_LIBRARY NAMES cuda HINTS ENV CUDA_PATH
+            PATH_SUFFIXES lib/x64)
+        set(_nvcuvid_library "${NVENC_SDK_ROOT}/Lib/win/x64/nvcuvid.lib")
+        if(EXISTS "${REMOE_NVDEC_CUDA_INCLUDE}/cuda.h"
+                AND EXISTS "${REMOE_NVDEC_CUDA_LIBRARY}"
+                AND EXISTS "${_nvcuvid_library}"
+                AND EXISTS "${NVENC_INTERFACE_DIR}/nvcuvid.h"
+                AND EXISTS "${NVENC_SAMPLE_DIR}/NvDecoder/NvDecoder.h"
+                AND EXISTS "${NVENC_SAMPLE_DIR}/NvDecoder/NvDecoder.cpp")
+            target_sources(remoe_client PRIVATE "${NVENC_SAMPLE_DIR}/NvDecoder/NvDecoder.cpp")
+            target_include_directories(remoe_client PRIVATE "${REMOE_NVDEC_CUDA_INCLUDE}"
+                "${NVENC_INTERFACE_DIR}" "${NVENC_SAMPLE_DIR}" "${NVENC_SDK_ROOT}/Samples/Utils")
+            target_compile_definitions(remoe_client PRIVATE REMOE_HAS_NVDEC=1)
+            target_link_libraries(remoe_client PRIVATE "${REMOE_NVDEC_CUDA_LIBRARY}" "${_nvcuvid_library}")
+            target_link_options(remoe_client PRIVATE "/DELAYLOAD:nvcuda.dll" "/DELAYLOAD:nvcuvid.dll")
+        else()
+            message(STATUS "CUDA or NVDEC SDK not found; remoe_client will use Media Foundation or oneVPL")
+        endif()
+    endif()
+
     target_link_libraries(remoe_client PRIVATE
         remoe_webrtc_transport_with_receiver
         remoe_audio
@@ -430,6 +466,8 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         d3d11
         dxgi
         imm32
+        mfplat
+        mfuuid
         advapi32
         wtsapi32
         shell32
@@ -441,6 +479,10 @@ elseif(REMOE_BUILD_CLIENT)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(remoe_video_yuv420_test tests/video_yuv420_test.cpp)
+    target_include_directories(remoe_video_yuv420_test PRIVATE src)
+    add_test(NAME video_yuv420 COMMAND remoe_video_yuv420_test)
+
     add_executable(remoe_client_video_mode_test tests/client_video_mode_test.cpp src/client_options.cpp)
     target_compile_definitions(remoe_client_video_mode_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
     target_compile_options(remoe_client_video_mode_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
