@@ -100,6 +100,11 @@ private:
             selection_ = choose_host_display(selected_mode, current_displays, path, vdd_device,
                 IsDlgButtonChecked(dialog_, IDC_HOST_CLIP_HISTORY) == BST_CHECKED);
             selection_->send_system_audio = IsDlgButtonChecked(dialog_, IDC_HOST_SYSTEM_AUDIO) == BST_CHECKED;
+            if (IsDlgButtonChecked(dialog_, IDC_HOST_FILES_CONFIRM) == BST_CHECKED) {
+                selection_->file_clipboard_mode = HostFileClipboardMode::ConfirmEach;
+            } else if (IsDlgButtonChecked(dialog_, IDC_HOST_FILES_AUTO) == BST_CHECKED) {
+                selection_->file_clipboard_mode = HostFileClipboardMode::Automatic;
+            }
         } catch (const std::runtime_error&) {
             show_error(L"未选择实体屏，或选定屏幕已不可用。请刷新后重选，或切回自动。");
             return;
@@ -111,6 +116,7 @@ private:
         if (message == WM_INITDIALOG) {
             CheckRadioButton(dialog_, IDC_HOST_DISPLAY_AUTO, IDC_HOST_DISPLAY_VIRTUAL, initial_mode_);
             CheckDlgButton(dialog_, IDC_HOST_CLIP_HISTORY, initial_history_ ? BST_CHECKED : BST_UNCHECKED);
+            CheckRadioButton(dialog_, IDC_HOST_FILES_OFF, IDC_HOST_FILES_AUTO, IDC_HOST_FILES_OFF);
             SetDlgItemTextW(dialog_, IDC_HOST_VDD_DEVICE, vdd_device_.c_str());
             update_controls();
             if (initial_display_) refresh_displays(initial_display_);

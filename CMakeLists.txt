@@ -270,6 +270,7 @@ add_remoe_hardware_host(remoe_host
     src/host_display_panel.cpp
     src/host_display_panel.h
     src/host_display_panel.rc
+    src/confirmed_file_clipboard.cpp
     src/desktop_capture.cpp
     src/desktop_capture.h
     src/video_encoder.cpp)
@@ -544,6 +545,15 @@ if(BUILD_TESTING)
     add_test(NAME file_clipboard_win32 COMMAND remoe_file_clipboard_test --clipboard)
     set_tests_properties(file_clipboard_win32 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 20)
     add_test(NAME file_clipboard COMMAND remoe_file_clipboard_test)
+
+    add_executable(remoe_confirmed_file_clipboard_test
+        tests/confirmed_file_clipboard_test.cpp src/file_clipboard.cpp)
+    target_include_directories(remoe_confirmed_file_clipboard_test PRIVATE src)
+    target_compile_definitions(remoe_confirmed_file_clipboard_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(remoe_confirmed_file_clipboard_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /EHsc /utf-8>)
+    target_link_libraries(remoe_confirmed_file_clipboard_test PRIVATE shell32 user32 advapi32 wtsapi32)
+    add_test(NAME confirmed_file_clipboard COMMAND remoe_confirmed_file_clipboard_test)
+
     add_executable(remoe_clipboard_privacy_test tests/clipboard_privacy_test.cpp)
     target_include_directories(remoe_clipboard_privacy_test PRIVATE src)
     add_test(NAME clipboard_privacy COMMAND remoe_clipboard_privacy_test)

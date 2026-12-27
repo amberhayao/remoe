@@ -1,6 +1,7 @@
 #pragma once
 
 #include "physical_display.h"
+#include "confirmed_file_clipboard.h"
 
 #include <optional>
 #include <stdexcept>
@@ -15,6 +16,7 @@ struct HostDisplaySelection {
     std::wstring vdd_device;
     bool clipboard_history = false;
     bool send_system_audio = false;
+    HostFileClipboardMode file_clipboard_mode = HostFileClipboardMode::Disabled;
 };
 
 inline std::optional<std::uint32_t> host_display_index(

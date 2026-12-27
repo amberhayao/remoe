@@ -60,6 +60,7 @@ public:
     bool pump_batch(const std::function<bool(std::span<const std::uint8_t>)>& send,
                     const std::function<std::size_t()>& buffered);
     std::optional<std::filesystem::path> receive(std::span<const std::uint8_t> message);
+    bool receiving() const { return target_.is_open(); }
 private:
     FileClipboardLog log_;
     std::ifstream source_;

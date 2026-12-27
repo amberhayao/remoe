@@ -18,6 +18,7 @@
 #include "adaptive_resolution.h"
 #include "clipboard.h"
 #include "file_clipboard.h"
+#include "confirmed_file_clipboard.h"
 #include "host_clipboard_history.h"
 #include "user_file_clipboard.h"
 #include "encoded_video_frame.h"
@@ -184,6 +185,7 @@ struct Options {
     bool clipboard_history = false;
     // Preserve the original behavior outside the interactive startup panel.
     bool send_system_audio = true;
+    remoe::HostFileClipboardMode file_clipboard_mode = remoe::HostFileClipboardMode::Automatic;
 };
 
 struct StreamSettings {
@@ -1129,6 +1131,11 @@ int run(const Options& options) {
         std::atomic_bool cursor_state_refresh_requested{false};
         std::atomic_bool clipboard_enabled{false};
         std::atomic_bool file_clipboard_enabled{false};
+#if !defined(REMOE_GDI_CAPTURE_HOST)
+        const bool confirm_files = options.file_clipboard_mode == remoe::HostFileClipboardMode::ConfirmEach;
+        std::atomic_bool confirmed_files_enabled{false};
+        remoe::ConfirmedFileClipboard confirmed_files;
+#endif
         std::atomic<std::uint32_t> clipboard_history_subscription{0};
         const remoe::FileClipboardLog file_clipboard_log = [](std::string_view line) {
             const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1195,7 +1202,9 @@ int run(const Options& options) {
         control_callbacks.control_extensions.push_back(remoe::SessionExtension::WeakNetwork);
         // An Android peer must know which v11 file protocol this host understands
         // before it sets the existing FCLP flag. This does not opt a client in.
-        control_callbacks.control_extensions.push_back(remoe::SessionExtension::FileClipboard);
+        if (options.file_clipboard_mode != remoe::HostFileClipboardMode::Disabled) {
+            control_callbacks.control_extensions.push_back(remoe::SessionExtension::FileClipboard);
+        }
         if (clipboard_history_available) {
             control_callbacks.control_extensions.push_back(remoe::SessionExtension::ClipboardHistory);
         }
@@ -1247,6 +1256,18 @@ int run(const Options& options) {
             key_frame_requested = true;
         };
         control_callbacks.on_binary = [&](std::vector<std::uint8_t> message) {
+#if !defined(REMOE_GDI_CAPTURE_HOST)
+            if (options.file_clipboard_mode != remoe::HostFileClipboardMode::Automatic &&
+                message.size() >= sizeof(std::uint32_t)) {
+                std::uint32_t magic;
+                std::memcpy(&magic, message.data(), sizeof(magic));
+                if (magic == remoe::kFileClipboardMagic) {
+                    if (confirmed_files_enabled && session_running && g_running)
+                        confirmed_files.enqueue(std::move(message));
+                    return;
+                }
+            }
+#endif
             const auto host_receive_us = static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - epoch).count());
             std::lock_guard lock(input_mutex);
@@ -1511,11 +1532,17 @@ int run(const Options& options) {
         };
         control_callbacks.on_closed = [&] {
             if (session_running.exchange(false)) std::fprintf(stderr, "Control DataChannel closed by transport.\n");
+#if !defined(REMOE_GDI_CAPTURE_HOST)
+            confirmed_files.disconnect();
+#endif
             handshake.changed.notify_all();
         };
         control_callbacks.on_error = [&](std::string error) {
             std::cerr << "WebRTC control error: " << error << '\n';
             session_running = false;
+#if !defined(REMOE_GDI_CAPTURE_HOST)
+            confirmed_files.disconnect();
+#endif
             handshake.changed.notify_all();
         };
 
@@ -1602,8 +1629,14 @@ int run(const Options& options) {
             }
         }
         clipboard_enabled = (request.flags & remoe::protocol::kClientClipboardText) != 0;
-        file_clipboard_enabled = (request.flags & remoe::protocol::kClientClipboardFile) != 0;
-        remoe::log_file_clipboard(file_clipboard_log, file_clipboard_enabled ? "session_enabled" : "session_disabled");
+        const bool peer_files = (request.flags & remoe::protocol::kClientClipboardFile) != 0;
+        file_clipboard_enabled = peer_files && options.file_clipboard_mode == remoe::HostFileClipboardMode::Automatic;
+#if !defined(REMOE_GDI_CAPTURE_HOST)
+        confirmed_files_enabled = peer_files && confirm_files;
+#endif
+        remoe::log_file_clipboard(file_clipboard_log, !peer_files ||
+            options.file_clipboard_mode == remoe::HostFileClipboardMode::Disabled ? "session_disabled" :
+            file_clipboard_enabled ? "session_enabled" : "session_confirm_each");
         text_input_enabled = (request.flags & remoe::protocol::kClientTextInput) != 0;
         text_edits_enabled = control_channel->supports_extension(remoe::SessionExtension::TextEdits);
         const bool stream_status_v12 = control_channel->has_stream_status_v12();
@@ -1768,6 +1801,37 @@ int run(const Options& options) {
                 std::cerr << "Could not start audio capture: " << error.what() << '\n';
             }
         }
+
+#if !defined(REMOE_GDI_CAPTURE_HOST)
+        // Start only after validated ClientConfig and ClientReady. Join before
+        // destroying the per-session transport, including on exceptions.
+        std::jthread confirmed_file_worker;
+        if (confirmed_files_enabled) {
+            const auto connected = [&] { return session_running && g_running && control_channel->is_open(); };
+            confirmed_file_worker = std::jthread([&, connected](std::stop_token stop) {
+                confirmed_files.run(stop, {
+                    connected,
+                    [&](auto bytes) { return connected() && control_channel->send_binary(bytes); },
+                    [&] { return control_channel->buffered_amount(); },
+                    [&](const auto& path, auto header, DWORD sequence) {
+                        bool accepted = false;
+                        input_thread.run([&](remoe::InputDesktopThread::State desktop) {
+                            if (!connected() || !desktop.available || !desktop.default_desktop ||
+                                sequence != GetClipboardSequenceNumber()) return;
+                            file_updates.start(file_clipboard_log);
+                            accepted = remoe::write_clipboard_file(path, file_clipboard_log, header, file_updates.window());
+                            if (accepted) {
+                                const DWORD published = GetClipboardSequenceNumber();
+                                clipboard_sequence = published;
+                                published_file_sequence = published;
+                            }
+                        });
+                        return accepted;
+                    }
+                }, file_clipboard_log);
+            });
+        }
+#endif
         bool first_input = true;
         // File transport must not wait for a video frame, capture timeout, or
         // encoder recovery. Clipboard access still runs on the serialized input
@@ -2686,6 +2750,13 @@ int run(const Options& options) {
             }
         }
         session_running = false;
+#if !defined(REMOE_GDI_CAPTURE_HOST)
+        confirmed_files.disconnect();
+        if (confirmed_file_worker.joinable()) {
+            confirmed_file_worker.request_stop();
+            confirmed_file_worker.join();
+        }
+#endif
         clipboard_monitor.request_stop();
         clipboard_monitor.join();
         if (audio_worker.joinable()) {
@@ -2842,6 +2913,7 @@ int main(int argc, char** argv) {
             options.manage_vdd = !options.vdd_device.empty();
             options.clipboard_history = selected->clipboard_history;
             options.send_system_audio = selected->send_system_audio;
+            options.file_clipboard_mode = selected->file_clipboard_mode;
         }
 #endif
         if (system_worker) {
