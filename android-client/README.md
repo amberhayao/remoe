@@ -41,8 +41,7 @@ ready/ack、ClientConfig、StreamHeader、StreamReady 后把远端 VideoTrack �
 
 用户打开远程画面的“性能”面板时，每秒采集 inbound RTP stats，并把脱敏诊断写入应用私有目录的
 `files/diagnostics/latest.log`。日志只记录候选类型和传输协议，不记录 IP、端口、SDP、ICE
-candidate、invite session 或其他 token；面板关闭后停止 stats 轮询以减少功耗。首版进入后台会立即断开并按 DataChannel、
-PeerConnection、WSS 的顺序释放会话资源。
+candidate、invite session 或其他 token；面板关闭后停止 stats 轮询以减少功耗。后台策略见下文“会话与输入”。
 
 个人热点场景需要启用 libwebrtc 的 any-address candidate gathering，使未被 Android
 `ConnectivityManager` 枚举的 tethering 接口也能形成 peer-reflexive ICE 路径。未启用时双方
@@ -106,11 +105,15 @@ Host 会通过受认证接口领取一次性 WSS invite，再复用阶段 C 的 
 相对移动、点击、双击拖拽、双指右击、双指滚轮、缩放锚点、平移约束和取消释放均有 JVM 单元
 测试；新的触控板指针交互等待用户真机验收。
 
-远程会话进入后台时会立即取消当前触摸输入，但继续保留信令、PeerConnection 和 DataChannel；
-回到前台后沿用仍然可用的连接。连接期间使用带常驻通知的 media playback foreground service，
-避免系统在后台冻结 WebRTC 和 WSS 网络线程。WebRTC 握手完成后，信令 WSS 已不再是媒体与控制
-通道的依赖，因此 WSS 单独失效只记录诊断，不会中断仍可用的远程会话；ICE、PeerConnection 或
-DataChannel 明确失败时才清理会话并返回主界面。
+### 会话与输入
+
+切后台立即释放触摸和按键。默认保留连接 45 秒，超时挂起；可设为 5–600 秒或持续连接。
+在时限内回到前台会沿用仍有效的连接。前台服务不保证系统不会冻结进程。普通信令中断不会
+单独终止已建立的 WebRTC 连接，明确接管、撤销则停止。
+
+服务端支持按连接代次恢复时，只有已建立的托管连接会在前台尝试一次安全恢复。可单独关闭
+意外断线恢复。旧服务器和临时邀请需手动重新连接。手动连接只有在服务器允许且用户再次确认
+后才接管指定会话；自动恢复从不调用接管或普通连接接口。
 
 连接前的视频设置与 Web 端一致，支持 1–240 FPS、1–1000 Mbps 网络目标、10%–100% 编码缩放，
 以及 CBR / 固定质量码控；固定质量范围为 1–51，数值越小画质越高。远程画面可切换性能浮层，

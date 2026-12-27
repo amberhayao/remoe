@@ -56,7 +56,7 @@ class RtcSession(
         fun onStreamHeader(header: StreamHeader)
         fun onPerformanceStats(stats: RtcPerformanceStats)
         fun onDiagnostics(summary: String)
-        fun onError(message: String)
+        fun onError(message: String, cause: SessionEnd)
     }
 
     private val signalBuffer = SignalFrameBuffer()
@@ -97,6 +97,7 @@ class RtcSession(
     private var inputFrameScheduled = false
     @Volatile
     private var stopped = false
+    val isClosed: Boolean get() = stopped
     @Volatile
     private var performanceStatsEnabled = false
 
@@ -255,13 +256,15 @@ class RtcSession(
             diagnostics.append("ice", "connection=$state")
             observer.onDiagnostics("ICE: $state")
             if (state == PeerConnection.IceConnectionState.FAILED) {
-                fail("ICE 直连失败；当前没有 TURN 回退")
+                fail("ICE 直连失败；当前没有 TURN 回退", SessionEnd.TRANSPORT_LOST)
             }
         }
 
         override fun onConnectionChange(state: PeerConnection.PeerConnectionState) {
             diagnostics.append("peer", "connection=$state")
-            if (state == PeerConnection.PeerConnectionState.FAILED) fail("PeerConnection 失败")
+            if (state == PeerConnection.PeerConnectionState.FAILED ||
+                state == PeerConnection.PeerConnectionState.CLOSED
+            ) fail("PeerConnection 已中断", SessionEnd.TRANSPORT_LOST)
         }
 
         override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
@@ -354,7 +357,7 @@ class RtcSession(
                     sendSignal(SignalFrame(SignalType.READY))
                     maybeAcknowledge()
                 }
-                DataChannel.State.CLOSED -> if (!stopped) fail("控制 DataChannel 已关闭")
+                DataChannel.State.CLOSED -> fail("控制 DataChannel 已关闭", SessionEnd.TRANSPORT_LOST)
                 else -> Unit
             }
         }
@@ -424,9 +427,19 @@ class RtcSession(
             }
         }
 
-        override fun onClosed(reason: String) {
-            if (!bootstrapComplete && !stopped) fail("WebRTC 握手完成前 WSS 关闭：$reason")
-            else diagnostics.append("signal", "WSS closed after bootstrap")
+        override fun onClosed(code: Int, reason: String) {
+            val cause = signalSessionEnd(code, reason)
+            val terminalMessage = when (cause) {
+                SessionEnd.REPLACED -> "连接已被另一会话接管"
+                SessionEnd.REVOKED -> "连接授权已撤销"
+                else -> null
+            }
+            when {
+                terminalMessage != null -> fail(terminalMessage, cause)
+                !bootstrapComplete -> fail("WebRTC 握手完成前 WSS 关闭：$reason")
+                // A signaling socket alone cannot prove the peer transport is down.
+                else -> diagnostics.append("signal", "WSS closed after bootstrap: $code")
+            }
         }
     }
 
@@ -703,11 +716,11 @@ class RtcSession(
     }
 
     @Synchronized
-    private fun fail(message: String) {
+    private fun fail(message: String, cause: SessionEnd = SessionEnd.UNKNOWN) {
         if (stopped) return
         diagnostics.append("error", message)
         close("连接已停止")
-        observer.onError(message)
+        observer.onError(message, cause)
     }
 
     private open inner class SimpleSdpObserver : SdpObserver {

@@ -13,4 +13,11 @@
     <string name="remote_session_channel_description">保持远程桌面连接在后台运行</string>
     <string name="remote_session_active">远程桌面已连接</string>
     <string name="remote_session_background_hint">点按返回远程画面</string>
+    <string name="session_connection_settings">连接与后台设置</string>
+    <string name="session_smart_suspend">智能后台挂起</string>
+    <string name="session_continuous">后台保持连接</string>
+    <string name="session_suspend_seconds">切到后台后挂起的秒数</string>
+    <string name="session_suspend_seconds_invalid">请输入 5–600 秒</string>
+    <string name="session_recover_unexpected_loss">意外断线后自动恢复</string>
+    <string name="session_recovery_description">自动恢复只在前台尝试，且需要支持安全恢复的账号电脑。恢复不会接管其他连接。</string>
 </resources>

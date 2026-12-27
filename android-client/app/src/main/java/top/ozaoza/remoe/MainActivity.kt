@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
@@ -44,6 +45,8 @@ import top.ozaoza.remoe.binding.ActiveBinding
 import top.ozaoza.remoe.binding.AndroidBindingClient
 import top.ozaoza.remoe.binding.BindInviteParser
 import top.ozaoza.remoe.binding.BindingState
+import top.ozaoza.remoe.binding.ManagedHostConnector
+import top.ozaoza.remoe.binding.ManagedHostRequest
 import top.ozaoza.remoe.binding.QrScannerActivity
 import top.ozaoza.remoe.input.RemoteCursorView
 import top.ozaoza.remoe.input.RemoteKeyPanels
@@ -56,18 +59,23 @@ import top.ozaoza.remoe.rtc.RtcCodecProbe
 import top.ozaoza.remoe.rtc.RtcPerformanceStats
 import top.ozaoza.remoe.rtc.RtcRuntime
 import top.ozaoza.remoe.rtc.RtcSession
+import top.ozaoza.remoe.rtc.SessionEnd
+import top.ozaoza.remoe.rtc.SessionResumePolicy
 import top.ozaoza.remoe.rtc.TextureViewVideoRenderer
+import top.ozaoza.remoe.signaling.ConnectionInvite
 import top.ozaoza.remoe.signaling.InviteParser
+import top.ozaoza.remoe.protocol.StreamHeader
 import top.ozaoza.remoe.protocol.VideoRateControl
 import top.ozaoza.remoe.settings.RemoteControlSettings
 import top.ozaoza.remoe.settings.RemoteOrientation
+import top.ozaoza.remoe.settings.SessionConnectionSettingsView
 import top.ozaoza.remoe.settings.VideoConnectionSettings
 import top.ozaoza.remoe.settings.VideoSettingsStore
 import top.ozaoza.remoe.settings.showControlSettings
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.RendererEvents {
+class MainActivity : ComponentActivity() {
     private val probeExecutor = Executors.newSingleThreadExecutor()
     private lateinit var app: RemoeApplication
     private lateinit var remoteRoot: FrameLayout
@@ -108,14 +116,33 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     private lateinit var controls: RemoteControlSettings
     private lateinit var developerPanel: LinearLayout
     private lateinit var bindingClient: AndroidBindingClient
+    private lateinit var managedConnector: ManagedHostConnector
     private lateinit var deviceIdentityStore: DeviceIdentityStore
     private lateinit var nativeSessionStore: NativeSessionStore
     private lateinit var videoSettingsStore: VideoSettingsStore
+    private lateinit var sessionSettings: SessionConnectionSettingsView
     private val bindingHandler = Handler(Looper.getMainLooper())
+    private val sessionPolicy = SessionResumePolicy()
+    private var backgroundSince: Long? = null
+    private var suspendTask: Runnable? = null
+    private var sessionVideoSettings: VideoConnectionSettings? = null
+    private var nativeAccessGeneration = 0L
+    private val tryResume = Runnable {
+        val pending = sessionPolicy.hasPending()
+        val resume = sessionPolicy.takeResume(sessionSettings.load())
+        val video = sessionVideoSettings
+        if (resume != null && video != null) {
+            requestManagedInvite(resume.generation, resume.owner.hostId, video,
+                ManagedHostRequest.Resume(resume.owner.connectionId))
+        } else if (pending && sessionPolicy.foreground) {
+            showStatus("请在「我的电脑」中点按电脑重新连接。")
+        }
+    }
     private var activeBinding: ActiveBinding? = null
     private var bindingForeground = false
     private var session: RtcSession? = null
     private var remoteTrack: VideoTrack? = null
+    private var remoteVideoSink: VideoSink? = null
     private var selectedRateControl = VideoRateControl.CBR
     private var showPerformanceStats = false
     private val closeOverlay = object : OnBackPressedCallback(false) {
@@ -126,16 +153,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     }
     private var remoteModeActive = false
     private var connectionPreparing = false
-    private val firstSinkFrame = AtomicBoolean(false)
-    private val remoteVideoSink = VideoSink { frame ->
-        if (firstSinkFrame.compareAndSet(false, true)) {
-            app.diagnosticLog.append(
-                "renderer",
-                "first sink frame=${frame.buffer.width}x${frame.buffer.height} rotation=${frame.rotation}",
-            )
-        }
-        renderer?.onFrame(frame)
-    }
     private val qrScannerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -148,11 +165,13 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         super.onCreate(savedInstanceState)
         app = application as RemoeApplication
         bindingClient = AndroidBindingClient(app.httpClient)
+        managedConnector = ManagedHostConnector(this, bindingClient, ::postUi, ::withAccess)
         deviceIdentityStore = DeviceIdentityStore(this)
         nativeSessionStore = NativeSessionStore(this)
         videoSettingsStore = VideoSettingsStore(this)
         controls = RemoteControlSettings.load(this)
         onBackPressedDispatcher.addCallback(this, closeOverlay)
+        sessionSettings = SessionConnectionSettingsView(this)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
 
         remoteTouchLayer = RemoteKeyboardView(this).apply {
@@ -356,6 +375,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             orientation = LinearLayout.VERTICAL
             addView(primaryVideoSettings, matchWrap())
             addView(qualityVideoSettings, matchWrap(top = 8))
+            addView(secondaryButton("").also(sessionSettings::attach), matchWrap(top = 8))
         }
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -624,10 +644,12 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
 
     private fun restoreNativeSession() {
         val refreshToken = nativeSessionStore.refreshToken() ?: return
+        val accessGeneration = nativeAccessGeneration
         deviceLoginButton.isEnabled = false
         bindingStatusView.text = "正在恢复 Android 登录…"
         bindingClient.refresh(refreshToken) { result ->
             postUi {
+                if (accessGeneration != nativeAccessGeneration) return@postUi
                 result.onSuccess { grant ->
                     nativeSessionStore.updateAccess(grant.accessToken, grant.expiresIn)
                     bindingStatusView.setTextColor(Color.rgb(90, 225, 175))
@@ -642,7 +664,13 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         }
     }
 
-    private fun withAccess(action: (String) -> Unit) {
+    private fun withAccess(
+        isCurrent: () -> Boolean = { true },
+        onFailure: (Throwable) -> Unit = ::showBindingFailure,
+        action: (String) -> Unit,
+    ) {
+        if (!isCurrent()) return
+        val accessGeneration = nativeAccessGeneration
         val current = nativeSessionStore.accessToken
         if (current != null && nativeSessionStore.accessExpiresAt > System.currentTimeMillis() + 30_000) {
             action(current)
@@ -650,29 +678,32 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         }
         val refreshToken = nativeSessionStore.refreshToken()
         if (refreshToken == null) {
-            showBindingFailure(IllegalStateException("请先使用本机密钥登录"))
+            onFailure(IllegalStateException("请先使用本机密钥登录"))
             return
         }
         bindingClient.refresh(refreshToken) { result ->
             postUi {
+                if (accessGeneration != nativeAccessGeneration || !isCurrent()) return@postUi
                 result.onSuccess { grant ->
                     nativeSessionStore.updateAccess(grant.accessToken, grant.expiresIn)
                     action(grant.accessToken)
                 }.onFailure {
                     nativeSessionStore.clear()
-                    showBindingFailure(it)
+                    onFailure(it)
                 }
             }
         }
     }
 
     private fun loadHosts() = withAccess { accessToken ->
+        val accessGeneration = nativeAccessGeneration
         hostListView.removeAllViews()
         hostListView.addView(textView(13f, Color.rgb(145, 154, 170)).apply {
             text = "正在载入电脑…"
         })
         bindingClient.hosts(accessToken) { result ->
             postUi {
+                if (accessGeneration != nativeAccessGeneration) return@postUi
                 hostListView.removeAllViews()
                 result.onSuccess { hosts ->
                     if (hosts.isEmpty()) {
@@ -693,30 +724,61 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         }
     }
 
-    private fun connectManagedHost(hostId: String) = withAccess { accessToken ->
-        bindingStatusView.text = "正在请求 Host 连接…"
-        bindingClient.connectHost(hostId, accessToken) { result ->
-            postUi {
-                result.onSuccess { managedInvite ->
-                    inviteInput.setText(managedInvite)
-                    connect()
-                }.onFailure(::showBindingFailure)
-            }
-        }
+    private fun connectManagedHost(hostId: String) {
+        if (session != null || connectionPreparing) return
+        val video = readConnectionSettings() ?: return
+        val generation = sessionPolicy.start(hostId) ?: return
+        bindingHandler.removeCallbacks(tryResume)
+        requestManagedInvite(generation, hostId, video, ManagedHostRequest.Connect)
+    }
+
+    private fun requestManagedInvite(
+        generation: Long,
+        hostId: String,
+        video: VideoConnectionSettings,
+        operation: ManagedHostRequest,
+    ) {
+        fun current() = sessionPolicy.isCurrent(generation) && sessionPolicy.foreground
+        if (!current()) return
+        val recovering = operation is ManagedHostRequest.Resume
+        updateConnectionControls(busy = true)
+        connectionPreparing = true
+        showStatus(if (recovering) "正在请求安全恢复…" else "正在请求电脑连接…")
+        managedConnector.request(
+            hostId = hostId,
+            operation = operation,
+            current = ::current,
+            onInvite = { response ->
+                val invite = runCatching { InviteParser.parse(response.invite) }.getOrNull()
+                if (invite != null && sessionPolicy.acceptManagedInvite(
+                        generation, response.connectionId, invite.sessionId,
+                    )
+                ) {
+                    startRtc(generation, invite, video)
+                } else {
+                    val message = if (recovering) ManagedHostConnector.RECOVERY_FAILED else "没有收到有效的新邀请"
+                    finishConnectionAttempt(generation, message)
+                }
+            },
+            onEnd = { message, error -> finishConnectionAttempt(generation, message, error) },
+        )
     }
 
     private fun logoutNativeSession() {
+        val accessGeneration = ++nativeAccessGeneration
+        disconnect("已停止当前连接和自动恢复")
         val refreshToken = nativeSessionStore.refreshToken()
+        nativeSessionStore.clear()
+        hostListView.removeAllViews()
+        deviceLoginButton.isEnabled = true
         if (refreshToken == null) {
-            nativeSessionStore.clear()
-            hostListView.removeAllViews()
             bindingStatusView.text = "当前没有 Android 登录。"
             return
         }
+        bindingStatusView.text = "正在退出 Android 账号…"
         bindingClient.logout(refreshToken) { result ->
             postUi {
-                nativeSessionStore.clear()
-                hostListView.removeAllViews()
+                if (accessGeneration != nativeAccessGeneration) return@postUi
                 if (result.isSuccess) {
                     bindingStatusView.text = "已退出 Android 账号。"
                 } else {
@@ -733,6 +795,13 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         } catch (error: IllegalArgumentException) {
             return showStatus(error.message ?: "邀请无效", true)
         }
+        val video = readConnectionSettings() ?: return
+        val generation = sessionPolicy.start() ?: return
+        bindingHandler.removeCallbacks(tryResume)
+        startRtc(generation, invite, video)
+    }
+
+    private fun readConnectionSettings(): VideoConnectionSettings? {
         val fps = fpsInput.text.toString().toIntOrNull()
         val bitrateMbps = bitrateInput.text.toString().toIntOrNull()
         val audioBitrateKbps = audioBitrateInput.text.toString().toIntOrNull()
@@ -741,9 +810,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         if (fps !in 1..240 || bitrateMbps !in 1..1000 || scale !in 10..100 ||
             quality !in 1..51 || audioBitrateKbps !in 6..510
         ) {
-            return showStatus("FPS/码率/缩放/质量参数无效；Opus 码率范围 6–510 kbps", true)
+            showStatus("FPS/码率/缩放/质量参数无效；Opus 码率范围 6–510 kbps", true)
+            return null
         }
-        val videoSettings = VideoConnectionSettings(
+        return VideoConnectionSettings(
             fps = fps!!,
             bitrateMbps = bitrateMbps!!,
             scalePercent = scale!!,
@@ -751,23 +821,24 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             quality = quality!!,
             audioBitrateKbps = audioBitrateKbps!!,
         )
+    }
+
+    private fun startRtc(generation: Long, invite: ConnectionInvite, videoSettings: VideoConnectionSettings) {
+        sessionVideoSettings = videoSettings
         val config = videoSettings.toClientConfig()
         videoSettingsStore.save(videoSettings)
         diagnosticsView.text = "log: ${app.diagnosticLog.path()}"
-        connectButton.isEnabled = false
-        disconnectButton.isEnabled = true
-        codecProbeButton.isEnabled = false
+        updateConnectionControls(busy = true)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         connectionPreparing = true
         enterRemoteMode()
         showStatus("正在准备 WebRTC 解码器…")
         probeExecutor.execute {
             val runtime = runCatching { app.rtcRuntime }
-            postUi {
-                if (!connectionPreparing) return@postUi
+            postSessionUi(generation) {
                 runtime.onSuccess { readyRuntime ->
                     try {
-                        ensureRemoteRenderer(readyRuntime)
+                        ensureRemoteRenderer(generation, readyRuntime)
                         val readySession = RtcSession(
                             runtime = readyRuntime,
                             httpClient = app.httpClient,
@@ -775,21 +846,41 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
                             clientConfig = config,
                             audioBitrateKbps = videoSettings.audioBitrateKbps,
                             diagnostics = app.diagnosticLog,
-                            observer = this,
+                            observer = sessionObserver(generation),
                         )
                         session = readySession
                         connectionPreparing = false
                         RemoteSessionService.start(this)
                         readySession.connect()
                     } catch (error: Throwable) {
-                        failConnectionPreparation(error)
+                        finishConnectionAttempt(generation, "WebRTC 初始化失败：${error.message ?: error.javaClass.simpleName}")
                     }
-                }.onFailure(::failConnectionPreparation)
+                }.onFailure { error ->
+                    finishConnectionAttempt(generation, "WebRTC 初始化失败：${error.message ?: error.javaClass.simpleName}")
+                }
             }
         }
     }
 
     private fun disconnect(reason: String) {
+        sessionPolicy.cancel()
+        sessionVideoSettings = null
+        bindingHandler.removeCallbacks(tryResume)
+        clearSession(reason)
+        showStatus(reason)
+    }
+
+    private fun finishConnectionAttempt(generation: Long, message: String, error: Boolean = true) {
+        if (!sessionPolicy.isCurrent(generation)) return
+        sessionPolicy.cancel()
+        sessionVideoSettings = null
+        clearSession(message)
+        showStatus(message, error)
+    }
+
+    private fun clearSession(reason: String) {
+        cancelBackgroundSuspend()
+        managedConnector.cancel()
         connectionPreparing = false
         hideRemoteKeyboard()
         touchController?.cancel()
@@ -798,12 +889,16 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         session?.close(reason)
         session = null
         RemoteSessionService.stop(this)
-        connectButton.isEnabled = true
-        disconnectButton.isEnabled = false
-        codecProbeButton.isEnabled = true
+        updateConnectionControls(busy = false)
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         releaseRemoteRenderer()
-        leaveRemoteMode()
+        if (remoteModeActive) leaveRemoteMode()
+    }
+
+    private fun updateConnectionControls(busy: Boolean) {
+        connectButton.isEnabled = !busy
+        disconnectButton.isEnabled = busy
+        codecProbeButton.isEnabled = !busy
     }
 
     private fun runCodecProbe() {
@@ -821,10 +916,19 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         }
     }
 
-    private fun ensureRemoteRenderer(runtime: RtcRuntime) {
+    private fun ensureRemoteRenderer(generation: Long, runtime: RtcRuntime) {
         if (renderer != null) return
         val readyRenderer = TextureViewVideoRenderer(this).apply {
-            init(runtime.eglBase.eglBaseContext, this@MainActivity)
+            init(runtime.eglBase.eglBaseContext, object : RendererCommon.RendererEvents {
+                override fun onFirstFrameRendered() = postSessionUi(generation) {
+                    showStatus("第一帧已渲染")
+                }
+                override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) =
+                    postSessionUi(generation) {
+                        app.diagnosticLog.append("renderer", "resolution=${width}x$height rotation=$rotation")
+                        touchController?.refreshPointerPosition()
+                    }
+            })
             setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
             setMirror(false)
         }
@@ -852,79 +956,114 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         renderer = null
     }
 
-    private fun failConnectionPreparation(error: Throwable) {
-        connectionPreparing = false
-        session?.close("WebRTC 初始化失败")
-        session = null
-        RemoteSessionService.stop(this)
-        connectButton.isEnabled = true
-        disconnectButton.isEnabled = false
-        codecProbeButton.isEnabled = true
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        releaseRemoteRenderer()
-        leaveRemoteMode()
-        showStatus("WebRTC 初始化失败：${error.message ?: error.javaClass.simpleName}", true)
-    }
+    private fun sessionObserver(generation: Long): RtcSession.Observer = object : RtcSession.Observer {
+        override fun onStatus(message: String) = postSessionUi(generation) { showStatus(message) }
 
-    override fun onStatus(message: String) = postUi { showStatus(message) }
-
-    override fun onVideoTrack(track: VideoTrack) = postUi {
-        if (session == null) return@postUi
-        detachRemoteTrack()
-        remoteTrack = track
-        firstSinkFrame.set(false)
-        track.addSink(remoteVideoSink)
-        showStatus("VideoTrack 已连接，等待 StreamHeader…")
-    }
-
-    override fun onStreamHeader(header: top.ozaoza.remoe.protocol.StreamHeader) = postUi {
-        val rate = if (header.rateControl == VideoRateControl.FIXED_QUALITY) {
-            "固定质量 ${header.quality} · 网络 ${header.bitrateBps / 1_000_000.0} Mbps"
-        } else {
-            "${header.bitrateBps / 1_000_000.0} Mbps CBR"
+        override fun onVideoTrack(track: VideoTrack) = postSessionUi(generation) {
+            if (session?.isClosed != false) return@postSessionUi
+            val currentRenderer = renderer ?: return@postSessionUi
+            detachRemoteTrack()
+            val firstFrame = AtomicBoolean(false)
+            val sink = VideoSink { frame ->
+                if (sessionPolicy.isCurrent(generation)) {
+                    if (firstFrame.compareAndSet(false, true)) {
+                        app.diagnosticLog.append("renderer",
+                            "first sink frame=${frame.buffer.width}x${frame.buffer.height} rotation=${frame.rotation}")
+                    }
+                    currentRenderer.onFrame(frame)
+                }
+            }
+            remoteTrack = track
+            remoteVideoSink = sink
+            try {
+                track.addSink(sink)
+            } catch (error: IllegalStateException) {
+                if (session?.isClosed != true) endSession(generation, "无法附加视频轨道", SessionEnd.UNKNOWN)
+                return@postSessionUi
+            }
+            showStatus("VideoTrack 已连接，等待 StreamHeader…")
         }
-        showStatus("${header.codec} ${header.width}×${header.height} · ${header.fpsNum} FPS · $rate")
-        touchController?.syncPointerPosition()
+
+        override fun onStreamHeader(header: StreamHeader) = postSessionUi(generation) {
+            sessionPolicy.established(generation)
+            val rate = if (header.rateControl == VideoRateControl.FIXED_QUALITY) {
+                "固定质量 ${header.quality} · 网络 ${header.bitrateBps / 1_000_000.0} Mbps"
+            } else {
+                "${header.bitrateBps / 1_000_000.0} Mbps CBR"
+            }
+            showStatus("${header.codec} ${header.width}×${header.height} · ${header.fpsNum} FPS · $rate")
+            touchController?.syncPointerPosition()
+        }
+
+        override fun onPerformanceStats(stats: RtcPerformanceStats) = postSessionUi(generation) {
+            renderPerformanceStats(stats)
+        }
+
+        override fun onDiagnostics(summary: String) = postSessionUi(generation) {
+            diagnosticsView.text = "$summary\n\n${app.diagnosticLog.snapshot()}"
+        }
+
+        override fun onError(message: String, cause: SessionEnd) = postSessionUi(generation) {
+            endSession(generation, message, cause)
+        }
     }
 
-    override fun onPerformanceStats(stats: RtcPerformanceStats) = postUi {
-        renderPerformanceStats(stats)
+    private fun endSession(generation: Long, message: String, cause: SessionEnd) {
+        if (!sessionPolicy.isCurrent(generation)) return
+        val scheduled = sessionPolicy.end(generation, cause, sessionSettings.load())
+        if (!scheduled) sessionVideoSettings = null
+        clearSession(message)
+        when {
+            scheduled -> {
+                showStatus("$message；将在前台尝试安全恢复。")
+                scheduleResume()
+            }
+            cause == SessionEnd.BACKGROUND_SUSPEND || cause == SessionEnd.TRANSPORT_LOST ->
+                showStatus("$message；请点按电脑重新连接，或使用新的邀请。",
+                    error = cause != SessionEnd.BACKGROUND_SUSPEND)
+            else -> showStatus(message, true)
+        }
     }
 
-    override fun onDiagnostics(summary: String) = postUi {
-        diagnosticsView.text = "$summary\n\n${app.diagnosticLog.snapshot()}"
+    private fun scheduleResume() {
+        bindingHandler.removeCallbacks(tryResume)
+        if (sessionPolicy.foreground && sessionPolicy.hasPending()) {
+            // Give the managed host time to release and re-register its signaling socket.
+            bindingHandler.postDelayed(tryResume, 2_500)
+        }
     }
 
-    override fun onError(message: String) = postUi {
-        connectionPreparing = false
-        hideRemoteKeyboard()
-        touchController?.cancel()
-        detachRemoteTrack()
-        session = null
-        RemoteSessionService.stop(this)
-        setPerformanceStatsVisible(false)
-        connectButton.isEnabled = true
-        disconnectButton.isEnabled = false
-        codecProbeButton.isEnabled = true
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        releaseRemoteRenderer()
-        leaveRemoteMode()
-        showStatus(message, true)
+    private fun cancelBackgroundSuspend() {
+        suspendTask?.let { bindingHandler.removeCallbacks(it) }
+        suspendTask = null
     }
 
-    override fun onFirstFrameRendered() = postUi { showStatus("第一帧已渲染") }
-
-    override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) = postUi {
-        app.diagnosticLog.append("renderer", "resolution=${width}x$height rotation=$rotation")
-        touchController?.refreshPointerPosition()
+    private fun suspendBackgroundSession(generation: Long) {
+        if (session != null && !sessionPolicy.foreground && sessionSettings.load().smartSuspend) {
+            endSession(generation, "连接已在后台挂起", SessionEnd.BACKGROUND_SUSPEND)
+        }
     }
 
     override fun onStop() {
         bindingForeground = false
+        sessionPolicy.foregroundChanged(false)
         bindingHandler.removeCallbacks(bindingPoll)
+        bindingHandler.removeCallbacks(tryResume)
+        cancelBackgroundSuspend()
         touchController?.cancel()
+        if (connectionPreparing) {
+            finishConnectionAttempt(sessionPolicy.generation, "连接准备已取消，请点按电脑重新连接。", error = false)
+        }
+        backgroundSince = SystemClock.elapsedRealtime()
+        val settings = sessionSettings.load()
         if (session != null) {
             app.diagnosticLog.append("lifecycle", "Activity stopped; retaining RtcSession")
+            if (settings.smartSuspend) {
+                val generation = sessionPolicy.generation
+                suspendTask = Runnable { suspendBackgroundSession(generation) }.also {
+                    bindingHandler.postDelayed(it, settings.suspendMillis)
+                }
+            }
         }
         super.onStop()
     }
@@ -938,19 +1077,34 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     override fun onStart() {
         super.onStart()
         bindingForeground = true
+        cancelBackgroundSuspend()
+        val settings = sessionSettings.load()
+        // Handler uses uptime; elapsed realtime also counts time spent asleep or frozen.
+        val elapsed = backgroundSince?.let { SystemClock.elapsedRealtime() - it }
+        if (settings.smartSuspend && elapsed != null && elapsed >= settings.suspendMillis) {
+            suspendBackgroundSession(sessionPolicy.generation)
+        }
+        backgroundSince = null
+        sessionPolicy.foregroundChanged(true)
         if (session != null) {
             app.diagnosticLog.append("lifecycle", "Activity started; resuming retained RtcSession")
         }
         if (activeBinding != null) scheduleBindingPoll(0)
+        scheduleResume()
     }
 
     override fun onDestroy() {
+        sessionPolicy.destroy()
+        sessionVideoSettings = null
+        bindingHandler.removeCallbacks(tryResume)
+        cancelBackgroundSuspend()
+        managedConnector.cancel()
         connectionPreparing = false
         releaseKeyboardInput()
+        detachRemoteTrack()
         session?.close("界面已销毁，连接已断开")
         session = null
         RemoteSessionService.stop(this)
-        detachRemoteTrack()
         releaseRemoteRenderer()
         probeExecutor.shutdownNow()
         bindingHandler.removeCallbacks(bindingPoll)
@@ -968,9 +1122,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     }
 
     private fun detachRemoteTrack() {
-        remoteTrack?.removeSink(remoteVideoSink)
+        // RtcSession may already have disposed the track on a transport failure.
+        remoteVideoSink?.let { sink -> runCatching { remoteTrack?.removeSink(sink) } }
         remoteTrack = null
-        firstSinkFrame.set(false)
+        remoteVideoSink = null
     }
 
     private fun showStatus(message: String, error: Boolean = false) {
@@ -980,6 +1135,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
 
     private fun postUi(action: () -> Unit) {
         runOnUiThread { if (!isDestroyed) action() }
+    }
+
+    private fun postSessionUi(generation: Long, action: () -> Unit) = postUi {
+        if (sessionPolicy.isCurrent(generation)) action()
     }
 
     private fun enterRemoteMode() {

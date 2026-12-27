@@ -32,9 +32,30 @@ data class ActiveBinding(
 data class DeviceChallenge(val ceremonyId: String, val challenge: String)
 data class AccessGrant(val accessToken: String, val expiresIn: Int)
 data class HostSummary(val id: String, val name: String, val online: Boolean)
+internal data class ManagedHostInvite(val invite: String, val connectionId: String?)
+internal sealed class ManagedHostRequest(val path: String, val expectedConnectionId: String?) {
+    data object Connect : ManagedHostRequest("connect", null)
+    class Resume(connectionId: String) : ManagedHostRequest("resume", connectionId)
+    class Takeover(connectionId: String) : ManagedHostRequest("takeover", connectionId)
+}
+internal class BindingHttpFailure(
+    message: String,
+    val status: Int,
+    val code: String?,
+    val takeoverAllowed: Boolean,
+    val connectionId: String?,
+) : IOException(message) {
+    fun takeoverTarget(operation: ManagedHostRequest): String? = connectionId?.takeIf {
+        operation is ManagedHostRequest.Connect && status == 409 && code == "host-in-use" &&
+            takeoverAllowed && it.isNotBlank()
+    }
+}
 
 class AndroidBindingClient(private val httpClient: OkHttpClient) {
     private val jsonType = "application/json; charset=utf-8".toMediaType()
+    private val conditionalClient by lazy {
+        httpClient.newBuilder().followRedirects(false).retryOnConnectionFailure(false).build()
+    }
 
     fun claim(invite: BindInvite, callback: (Result<Pair<ActiveBinding, BindingState>>) -> Unit) {
         val secret = createSecret()
@@ -148,21 +169,31 @@ class AndroidBindingClient(private val httpClient: OkHttpClient) {
         })
     }
 
-    fun connectHost(
+    internal fun connectHost(
         hostId: String,
         accessToken: String,
-        callback: (Result<String>) -> Unit,
-    ) {
+        operation: ManagedHostRequest,
+        callback: (Result<ManagedHostInvite>) -> Unit,
+    ): Call {
+        val url = DEFAULT_SERVER.newBuilder()
+            .addPathSegments("api/client/hosts")
+            .addPathSegment(hostId)
+            .addPathSegment(operation.path)
+            .apply {
+                operation.expectedConnectionId?.let { addQueryParameter("expectedConnectionId", it) }
+            }
+            .build()
         val request = Request.Builder()
-            .url(DEFAULT_SERVER.newBuilder()
-                .addPathSegments("api/client/hosts")
-                .addPathSegment(hostId)
-                .addPathSegment("connect")
-                .build())
+            .url(url)
             .header("Authorization", "Bearer $accessToken")
             .post(JSONObject().toString().toRequestBody(jsonType))
             .build()
-        httpClient.newCall(request).enqueue(jsonCallback(callback) { it.getString("invite") })
+        val client = if (operation is ManagedHostRequest.Connect) httpClient else conditionalClient
+        return client.newCall(request).also { call ->
+            call.enqueue(jsonCallback(callback) {
+                ManagedHostInvite(it.getString("invite"), it.opt("connectionId") as? String)
+            })
+        }
     }
 
     fun logout(refreshToken: String, callback: (Result<Unit>) -> Unit) {
@@ -201,7 +232,13 @@ class AndroidBindingClient(private val httpClient: OkHttpClient) {
             response.use {
                 try {
                     val json = JSONObject(it.body.string())
-                    if (!it.isSuccessful) throw IOException(json.optString("error", "请求失败 (${it.code})"))
+                    if (!it.isSuccessful) throw BindingHttpFailure(
+                        message = json.optString("error", "请求失败 (${it.code})"),
+                        status = it.code,
+                        code = json.opt("code") as? String,
+                        takeoverAllowed = json.opt("takeoverAllowed") == true,
+                        connectionId = json.opt("connectionId") as? String,
+                    )
                     callback(Result.success(transform(json)))
                 } catch (error: Exception) {
                     callback(Result.failure(error))
