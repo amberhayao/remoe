@@ -3,6 +3,7 @@ package top.ozaoza.remoe.input
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import androidx.core.view.OneShotPreDrawListener
 import top.ozaoza.remoe.protocol.RemoteInputEvent
 
 class RemoteTouchController(
@@ -16,15 +17,37 @@ class RemoteTouchController(
         touchSlopPx = ViewConfiguration.get(view.context).scaledTouchSlop.toFloat(),
         emit = send,
         relativeCoordinates = viewport::moveRemotePointer,
+        absoluteCoordinates = viewport::remoteCoordinates,
         onPointerMoved = ::positionPointer,
         panViewport = ::panViewport,
         zoomViewport = ::zoomViewport,
         tapDistancePx = 18f * view.resources.displayMetrics.density,
         doubleTapDistancePx = 28f * view.resources.displayMetrics.density,
-    )
+    ).apply { configureGestures(scrollStep = 3, classicTrackpad = false) }
     private var gestureAccepted = false
-    private val layoutChangeListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-        engine.refreshPointer()
+    private var panBeforeTouch: ViewportTransform.Point? = null
+    private var pendingLayout: OneShotPreDrawListener? = null
+    private var pendingViewport: ViewportTransform.Snapshot? = null
+    private val layoutChangeListener = View.OnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+        if (engine.inDirectMode && (l != oldL || t != oldT || r != oldR || b != oldB)) {
+            // Do not turn a press from the previous geometry into a click on a different target.
+            cancel()
+        }
+        // The other layer may still have its previous size in this callback.
+        scheduleLayoutRefresh()
+    }
+
+    private fun scheduleLayoutRefresh() {
+        pendingLayout?.removeListener()
+        pendingLayout = OneShotPreDrawListener.add(view) {
+            pendingLayout = null
+            viewport.onLayoutChanged()
+            if (viewport.hasLayout()) {
+                pendingViewport?.let(viewport::restore)
+                pendingViewport = null
+            }
+            engine.refreshPointer()
+        }
     }
 
     init {
@@ -40,17 +63,25 @@ class RemoteTouchController(
                 val index = event.actionIndex
                 val pointerId = event.getPointerId(index)
                 val point = event.point(index)
-                if (viewport.remoteCoordinates(point) == null) {
+                // A relative trackpad can pinch or scroll from the letterbox; direct touch cannot
+                // target pixels outside the desktop.
+                val acceptsDown = if (engine.usesCustomTrackpad) viewport.hasLayout()
+                    else viewport.remoteCoordinates(point) != null
+                if (!acceptsDown) {
                     gestureAccepted = false
                     return false
                 }
                 gestureAccepted = true
+                panBeforeTouch = if (engine.inDirectMode) viewport.panOffset() else null
                 engine.down(pointerId, point)
             }
             else -> if (!gestureAccepted) return false
         }
         when (event.actionMasked) {
             MotionEvent.ACTION_POINTER_DOWN -> {
+                // The first finger can briefly pan before a second one joins a pinch.
+                panBeforeTouch?.let { if (viewport.restorePan(it)) engine.refreshPointer() }
+                panBeforeTouch = null
                 pointerDown(event)
             }
             MotionEvent.ACTION_MOVE -> move(event)
@@ -63,6 +94,7 @@ class RemoteTouchController(
                     event.getPointerId(index),
                     event.point(index),
                 )
+                panBeforeTouch = null
                 touchedView.performClick()
                 gestureAccepted = false
             }
@@ -72,22 +104,62 @@ class RemoteTouchController(
         return true
     }
 
+    fun setDirectInput(enabled: Boolean, freePan: Boolean = false) {
+        val modeChanged = engine.inDirectMode != enabled
+        if (modeChanged) {
+            gestureAccepted = false
+            panBeforeTouch = null
+            engine.setDirectInput(enabled)
+        }
+        // Keep trackpad pan/scroll routing unchanged, even if direct-touch free pan is saved.
+        if (viewport.setFreePan(enabled && freePan)) {
+            if (!modeChanged) cancel()
+            engine.refreshPointer()
+        }
+    }
+
     fun cancel() {
         engine.cancel()
+        panBeforeTouch = null
         gestureAccepted = false
     }
 
+    fun configureGestures(scrollStep: Int, classicTrackpad: Boolean) {
+        if (engine.configureGestures(scrollStep, classicTrackpad)) {
+            gestureAccepted = false
+            panBeforeTouch = null
+        }
+    }
+
     fun resetViewport() {
+        pendingViewport = null
         viewport.reset()
         engine.resetPointer()
+    }
+
+    /** Fit the desktop without sending a remote move or changing the current pointer. */
+    fun fitViewport() {
+        pendingViewport = null
+        viewport.reset()
+        engine.refreshPointer()
     }
 
     fun refreshPointerPosition() = engine.refreshPointer()
 
     fun syncPointerPosition() = engine.syncPointer()
 
+    internal fun snapshotViewport() = viewport.snapshot()
+
+    internal fun restoreViewportAfterLayout(snapshot: ViewportTransform.Snapshot) {
+        pendingViewport = snapshot
+        scheduleLayoutRefresh()
+    }
+
     fun dispose() {
         cancel()
+        pendingLayout?.removeListener()
+        pendingLayout = null
+        pendingViewport = null
         view.setOnTouchListener(null)
         view.removeOnLayoutChangeListener(layoutChangeListener)
         contentView.removeOnLayoutChangeListener(layoutChangeListener)

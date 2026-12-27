@@ -1,7 +1,9 @@
 package top.ozaoza.remoe
 
 import android.content.Intent
+import android.app.AlertDialog
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -12,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
@@ -27,6 +30,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
@@ -37,37 +41,59 @@ import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
 import top.ozaoza.remoe.auth.AndroidDeviceProtocol
 import top.ozaoza.remoe.auth.DeviceIdentityStore
+import top.ozaoza.remoe.auth.NativeAccess
+import top.ozaoza.remoe.auth.NativeBindingAttempt
+import top.ozaoza.remoe.auth.NativeSessionScope
 import top.ozaoza.remoe.auth.NativeSessionStore
 import top.ozaoza.remoe.binding.ActiveBinding
 import top.ozaoza.remoe.binding.AndroidBindingClient
+import top.ozaoza.remoe.binding.BindInvite
 import top.ozaoza.remoe.binding.BindInviteParser
+import top.ozaoza.remoe.binding.BindingHttpFailure
 import top.ozaoza.remoe.binding.BindingState
+import top.ozaoza.remoe.binding.ManagedHostConnector
+import top.ozaoza.remoe.binding.ManagedHostRequest
 import top.ozaoza.remoe.binding.QrScannerActivity
+import top.ozaoza.remoe.clipboard.ClipboardPanel
 import top.ozaoza.remoe.input.RemoteCursorView
+import top.ozaoza.remoe.input.RemoteKeyPanels
+import top.ozaoza.remoe.input.RemoteStatsView
+import top.ozaoza.remoe.input.RemoteToolbar
 import top.ozaoza.remoe.input.RemoteTouchController
 import top.ozaoza.remoe.input.RemoteKeyboardController
 import top.ozaoza.remoe.input.RemoteKeyboardView
+import top.ozaoza.remoe.input.ViewportTransform
 import top.ozaoza.remoe.rtc.RtcCodecProbe
 import top.ozaoza.remoe.rtc.RtcPerformanceStats
 import top.ozaoza.remoe.rtc.RtcRuntime
 import top.ozaoza.remoe.rtc.RtcSession
+import top.ozaoza.remoe.rtc.SessionEnd
+import top.ozaoza.remoe.rtc.SessionFrameHealth
+import top.ozaoza.remoe.rtc.SessionResumePolicy
 import top.ozaoza.remoe.rtc.TextureViewVideoRenderer
+import top.ozaoza.remoe.signaling.ConnectionInvite
 import top.ozaoza.remoe.signaling.InviteParser
+import top.ozaoza.remoe.protocol.StreamHeader
 import top.ozaoza.remoe.protocol.VideoRateControl
+import top.ozaoza.remoe.settings.RemoteControlSettings
+import top.ozaoza.remoe.settings.RemoteOrientation
+import top.ozaoza.remoe.settings.SessionConnectionSettingsView
 import top.ozaoza.remoe.settings.VideoConnectionSettings
 import top.ozaoza.remoe.settings.VideoSettingsStore
-import java.util.Locale
+import top.ozaoza.remoe.settings.showControlSettings
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.RendererEvents {
+class MainActivity : ComponentActivity() {
     private val probeExecutor = Executors.newSingleThreadExecutor()
     private lateinit var app: RemoeApplication
     private lateinit var remoteRoot: FrameLayout
+    private lateinit var remoteViewport: FrameLayout
     private lateinit var remoteTouchLayer: RemoteKeyboardView
     private val keyboardController = RemoteKeyboardController { session?.sendInput(it) == true }
     private lateinit var keyboardButton: Button
     private lateinit var keyboardBar: HorizontalScrollView
+    private lateinit var clipboardPanel: ClipboardPanel
     private val modifierButtons = mutableMapOf<Int, Button>()
     private var keyboardVisible = false
     private var renderer: TextureViewVideoRenderer? = null
@@ -91,36 +117,62 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     private lateinit var hostListView: LinearLayout
     private lateinit var controlPanel: ScrollView
     private lateinit var remoteStopButton: Button
-    private lateinit var remoteToolbar: LinearLayout
+    private lateinit var remoteToolbar: RemoteToolbar
     private lateinit var remoteMenuButton: Button
-    private lateinit var remoteActionsPanel: LinearLayout
+    private lateinit var touchModeButton: Button
     private lateinit var performanceButton: Button
-    private lateinit var performanceStatsView: TextView
+    private lateinit var performanceStatsView: RemoteStatsView
+    private lateinit var keyPanels: RemoteKeyPanels
+    private lateinit var controls: RemoteControlSettings
     private lateinit var developerPanel: LinearLayout
     private lateinit var bindingClient: AndroidBindingClient
+    private lateinit var managedConnector: ManagedHostConnector
     private lateinit var deviceIdentityStore: DeviceIdentityStore
     private lateinit var nativeSessionStore: NativeSessionStore
     private lateinit var videoSettingsStore: VideoSettingsStore
+    private lateinit var sessionSettings: SessionConnectionSettingsView
     private val bindingHandler = Handler(Looper.getMainLooper())
+    private val sessionPolicy = SessionResumePolicy()
+    private var backgroundSince: Long? = null
+    private var suspendTask: Runnable? = null
+    private var firstFrameTask: Runnable? = null
+    private var streamHeader: StreamHeader? = null
+    private data class ReconnectViewport(
+        val target: SessionResumePolicy.Desktop,
+        val width: Int,
+        val height: Int,
+        val snapshot: ViewportTransform.Snapshot,
+    )
+    private var reconnectViewport: ReconnectViewport? = null
+    private var sessionVideoSettings: VideoConnectionSettings? = null
+    private val tryResume = Runnable {
+        val pending = sessionPolicy.hasPending()
+        val resume = sessionPolicy.takeResume(sessionSettings.load(), nativeSessionStore.current())
+        val video = sessionVideoSettings
+        if (resume != null && video != null) {
+            requestManagedInvite(resume.generation, resume.owner.hostId, resume.owner.account, video,
+                ManagedHostRequest.Resume(resume.owner.connectionId))
+        } else if (pending && sessionPolicy.foreground) {
+            reconnectViewport = reconnectViewport?.takeIf { nativeSessionStore.isCurrent(it.target.account) }
+            showStatus("请在「我的电脑」中点按电脑重新连接。")
+        }
+    }
+    private var bindingAttempt: NativeBindingAttempt? = null
     private var activeBinding: ActiveBinding? = null
     private var bindingForeground = false
     private var session: RtcSession? = null
     private var remoteTrack: VideoTrack? = null
+    private var remoteVideoSink: VideoSink? = null
     private var selectedRateControl = VideoRateControl.CBR
     private var showPerformanceStats = false
-    private var remoteMenuExpanded = false
+    private val closeOverlay = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            setRemoteMenuExpanded(false)
+            closeKeyPanel()
+        }
+    }
     private var remoteModeActive = false
     private var connectionPreparing = false
-    private val firstSinkFrame = AtomicBoolean(false)
-    private val remoteVideoSink = VideoSink { frame ->
-        if (firstSinkFrame.compareAndSet(false, true)) {
-            app.diagnosticLog.append(
-                "renderer",
-                "first sink frame=${frame.buffer.width}x${frame.buffer.height} rotation=${frame.rotation}",
-            )
-        }
-        renderer?.onFrame(frame)
-    }
     private val qrScannerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -132,10 +184,14 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         app = application as RemoeApplication
-        bindingClient = AndroidBindingClient(app.httpClient)
+        nativeSessionStore = app.nativeSessionStore
+        bindingClient = AndroidBindingClient(app.httpClient, nativeSessionStore)
+        managedConnector = ManagedHostConnector(this, bindingClient, ::postUi, nativeSessionStore::isCurrent, ::withAccess)
         deviceIdentityStore = DeviceIdentityStore(this)
-        nativeSessionStore = NativeSessionStore(this)
         videoSettingsStore = VideoSettingsStore(this)
+        controls = RemoteControlSettings.load(this)
+        onBackPressedDispatcher.addCallback(this, closeOverlay)
+        sessionSettings = SessionConnectionSettingsView(this)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
 
         remoteTouchLayer = RemoteKeyboardView(this).apply {
@@ -151,12 +207,17 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             isFocusable = false
         }
         keyboardBar = createKeyboardBar()
+        clipboardPanel = ClipboardPanel(this)
         remoteCursor = RemoteCursorView(this).apply { visibility = View.GONE }
+        updateCursorSize()
+        keyPanels = RemoteKeyPanels(this, keyboardController, ::closeKeyPanel).apply {
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> reserveKeyboardSpace() }
+        }
 
         controlPanel = createControlPanel()
         remoteStopButton = secondaryButton("断开").apply {
             isFocusable = false
-            setOnClickListener { disconnect("用户断开") }
+            setOnClickListener { disconnect("用户断开", rememberViewport = true) }
         }
         performanceButton = secondaryButton("性能").apply {
             isFocusable = false
@@ -170,44 +231,54 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             }
         }
         remoteMenuButton = circularIconButton("⋮", "展开远程操作").apply { isFocusable = false }
-        remoteActionsPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
+        touchModeButton = action(touchModeAction()) {
+            updateControls(controls.copy(direct = !controls.direct))
         }
-        addRemoteAction(keyboardButton)
-        addRemoteAction(performanceButton)
-        addRemoteAction(remoteStopButton)
-        remoteToolbar = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
-            visibility = View.GONE
-            addView(remoteMenuButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-                gravity = Gravity.END
-            })
-            addView(remoteActionsPanel, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(6) })
-        }
-        remoteMenuButton.setOnClickListener { setRemoteMenuExpanded(!remoteMenuExpanded) }
-        performanceStatsView = textView(13f, Color.WHITE).apply {
-            typeface = Typeface.MONOSPACE
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            setBackgroundColor(Color.argb(210, 8, 11, 16))
-            visibility = View.GONE
-        }
+        remoteToolbar = RemoteToolbar(this, remoteMenuButton, listOf(
+            keyboardButton,
+            action("屏幕键盘") { openKeyPanel(shortcuts = false) },
+            action("快捷键") { openKeyPanel(shortcuts = true) },
+            touchModeButton,
+            action("旋转画面") {
+                val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                val direction = if (landscape) RemoteOrientation.PORTRAIT else RemoteOrientation.LANDSCAPE
+                updateControls(controls.copy(orientation = direction))
+            },
+            action("适应窗口") { touchController?.fitViewport() },
+            action("手势与画面") { editControls() },
+            performanceButton,
+            action("工具栏设置") { remoteToolbar.showSettings() },
+            remoteStopButton,
+            action("剪贴板") {
+                hideRemoteKeyboard()
+                session?.let { clipboardPanel.show(it.clipboard, it::sendClipboardText) }
+            },
+        ), ::setRemoteMenuExpanded).apply { visibility = View.GONE }
+        performanceStatsView = RemoteStatsView(this).apply { visibility = View.GONE }
         renderPerformanceStats(RtcPerformanceStats())
 
-        remoteRoot = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
+        // Keep video, input and the cursor in one coordinate space above the IME toolbar.
+        remoteViewport = FrameLayout(this).apply {
             addView(remoteTouchLayer, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ))
             addView(remoteCursor, FrameLayout.LayoutParams(dp(38), dp(52), Gravity.TOP or Gravity.START))
+        }
+        remoteRoot = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(remoteViewport, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
             addView(controlPanel, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
+            addView(keyPanels, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM,
             ))
             addView(remoteToolbar, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -236,16 +307,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             remoteRoot.setPadding(0, 0, 0, if (imeVisible) {
                 insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             } else 0)
-            val bottomMargin = if (imeVisible) dp(48) else 0
-            listOfNotNull(renderer, remoteTouchLayer).forEach { view ->
-                val params = view.layoutParams as FrameLayout.LayoutParams
-                if (params.bottomMargin != bottomMargin) {
-                    params.bottomMargin = bottomMargin
-                    view.layoutParams = params
-                }
-            }
+            reserveKeyboardSpace()
             insets
         }
+        remoteRoot.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> performanceStatsView.place() }
         setContentView(remoteRoot)
         showStatus("登录后选择一台在线电脑")
         restoreNativeSession()
@@ -255,6 +320,9 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         val storedVideoSettings = videoSettingsStore.load()
         inviteInput = editText(getString(R.string.invite_hint), InputType.TYPE_CLASS_TEXT).apply {
             isSingleLine = true
+            isSaveEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            imeOptions = imeOptions or android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         }
         fpsInput = editText("", InputType.TYPE_CLASS_NUMBER).apply {
             setText(storedVideoSettings.fps.toString())
@@ -294,7 +362,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         connectButton = primaryButton(getString(R.string.connect)).apply { setOnClickListener { connect() } }
         disconnectButton = secondaryButton(getString(R.string.disconnect)).apply {
             isEnabled = false
-            setOnClickListener { disconnect("用户断开") }
+            setOnClickListener { disconnect("用户断开", rememberViewport = true) }
         }
         codecProbeButton = secondaryButton(getString(R.string.run_codec_probe)).apply {
             setOnClickListener { runCodecProbe() }
@@ -335,6 +403,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             orientation = LinearLayout.VERTICAL
             addView(primaryVideoSettings, matchWrap())
             addView(qualityVideoSettings, matchWrap(top = 8))
+            addView(secondaryButton("").also(sessionSettings::attach), matchWrap(top = 8))
         }
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -343,8 +412,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         }
         developerPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(inviteInput, matchWrap(top = 10))
-            addView(actions, matchWrap(top = 6))
             addView(codecProbeButton, matchWrap(top = 6))
             addView(diagnosticsView, matchWrap(top = 10))
             visibility = View.GONE
@@ -367,6 +434,44 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             addView(deviceLoginButton, matchWrap(top = 8))
             addView(bindingStatusView, matchWrap(top = 12))
             addView(textView(20f, Color.WHITE).apply {
+                text = "我的电脑"
+                typeface = Typeface.DEFAULT_BOLD
+            }, matchWrap(top = 30))
+            addView(accountActions, matchWrap(top = 8))
+            addView(hostListView, matchWrap(top = 12))
+            val invitePanel = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(inviteInput, matchWrap(top = 10))
+                addView(actions, matchWrap(top = 6))
+                visibility = View.GONE
+            }
+            addView(secondaryButton("使用临时邀请").apply {
+                setOnClickListener {
+                    val open = invitePanel.visibility != View.VISIBLE
+                    invitePanel.visibility = if (open) View.VISIBLE else View.GONE
+                    text = if (open) "收起临时邀请" else "使用临时邀请"
+                    if (!open) inviteInput.text.clear()
+                }
+            }, matchWrap(top = 10))
+            addView(invitePanel, matchWrap())
+            addView(statusView, matchWrap(top = 20))
+            addView(textView(20f, Color.WHITE).apply {
+                text = "远程操作"
+                typeface = Typeface.DEFAULT_BOLD
+            }, matchWrap(top = 30))
+            addView(textView(14f, Color.rgb(166, 183, 197)).apply {
+                text = "连接后点 ⋮ 打开操作栏。轻点定位，长按右击，双指捏合缩放。可切换触控板、选择画面方向和调节滚轮速度。"
+            }, matchWrap(top = 8))
+            addView(secondaryButton("手势与画面").apply {
+                setOnClickListener { editControls() }
+            }, matchWrap(top = 8))
+            addView(secondaryButton("工具栏设置").apply {
+                setOnClickListener { remoteToolbar.showSettings() }
+            }, matchWrap(top = 8))
+            addView(secondaryButton("性能面板设置").apply {
+                setOnClickListener { performanceStatsView.showSettings() }
+            }, matchWrap(top = 8))
+            addView(textView(20f, Color.WHITE).apply {
                 text = "视频参数"
                 typeface = Typeface.DEFAULT_BOLD
             }, matchWrap(top = 30))
@@ -374,13 +479,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
                 text = "与 Web 端一致；固定质量模式下数值越小画质越高"
             }, matchWrap(top = 4))
             addView(videoSettings, matchWrap(top = 10))
-            addView(textView(20f, Color.WHITE).apply {
-                text = "我的电脑"
-                typeface = Typeface.DEFAULT_BOLD
-            }, matchWrap(top = 30))
-            addView(accountActions, matchWrap(top = 8))
-            addView(hostListView, matchWrap(top = 12))
-            addView(statusView, matchWrap(top = 20))
             addView(secondaryButton("开发工具").apply {
                 setOnClickListener {
                     developerPanel.visibility =
@@ -404,22 +502,42 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             bindingStatusView.text = error.message
             return
         }
+        val current = nativeSessionStore.current()
+        if (current.server != invite.server || nativeSessionStore.requiresTargetConfirmation(current)) {
+            AlertDialog.Builder(this)
+                .setTitle("确认绑定服务器")
+                .setMessage("将向以下服务器发送绑定请求。请核对它是你信任的服务器：\n${invite.server}\n\n只有设备注册成功后才会切换账号服务器。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("继续绑定") { _, _ -> claimBinding(invite) }
+                .show()
+        } else {
+            claimBinding(invite)
+        }
+    }
+
+    private fun claimBinding(invite: BindInvite) {
+        val attempt = nativeSessionStore.beginBinding(invite.server)
+        bindingAttempt = attempt
         scanBindButton.isEnabled = false
         bindingStatusView.setTextColor(Color.rgb(205, 214, 228))
         bindingStatusView.text = "正在安全认领绑定…"
-        bindingClient.claim(invite) { result ->
-            postUi {
+        bindingClient.claim(attempt, invite.token) { result ->
+            postBindingUi(attempt) {
                 result.onSuccess { (active, state) ->
                     activeBinding = active
                     renderBindingState(state)
                     scheduleBindingPoll()
                 }.onFailure { error ->
-                    scanBindButton.isEnabled = true
+                    finishBindingPolling()
                     bindingStatusView.setTextColor(Color.rgb(255, 130, 130))
                     bindingStatusView.text = "绑定失败：${error.message}"
                 }
             }
         }
+    }
+
+    private fun postBindingUi(attempt: NativeBindingAttempt, action: () -> Unit) = postUi {
+        if (bindingAttempt === attempt && nativeSessionStore.isPending(attempt)) action()
     }
 
     private fun scheduleBindingPoll(delayMs: Long = 1_500) {
@@ -433,7 +551,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         override fun run() {
             val binding = activeBinding ?: return
             bindingClient.status(binding) { result ->
-                postUi {
+                postBindingUi(binding.attempt) {
+                    if (activeBinding !== binding) return@postBindingUi
                     result.onSuccess(::renderBindingState).onFailure { error ->
                         bindingStatusView.setTextColor(Color.rgb(255, 130, 130))
                         bindingStatusView.text = "检查绑定状态失败：${error.message}"
@@ -465,6 +584,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     }
 
     private fun finishBindingPolling() {
+        bindingAttempt?.let(nativeSessionStore::abandonBinding)
+        bindingAttempt = null
         activeBinding = null
         bindingHandler.removeCallbacks(bindingPoll)
         scanBindButton.isEnabled = true
@@ -490,7 +611,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
                                 identity.publicKey,
                             )
                             val signature = deviceIdentityStore.sign(message)
-                            postUi { bindingStatusView.text = "正在验证设备密钥…" }
+                            postBindingUi(binding.attempt) { bindingStatusView.text = "正在验证设备密钥…" }
                             bindingClient.verifyRegistration(
                                 binding,
                                 challenge.ceremonyId,
@@ -498,52 +619,73 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
                                 identity.publicKey,
                                 signature,
                             ) { verification ->
-                                postUi {
-                                    verification.onSuccess { tokens ->
-                                        nativeSessionStore.save(tokens)
+                                postBindingUi(binding.attempt) {
+                                    val committed = verification.mapCatching {
+                                        nativeSessionStore.completeBinding(binding.attempt, it)
+                                    }
+                                    finishBindingPolling()
+                                    committed.onSuccess {
+                                        if (!it) return@postBindingUi
+                                        onAccountChanged()
+                                        deviceLoginButton.isEnabled = true
                                         bindingStatusView.setTextColor(Color.rgb(90, 225, 175))
-                                        bindingStatusView.text = "本机已安全绑定到账号。"
+                                        bindingStatusView.text = "本机已安全绑定到账号：${binding.server}"
                                         loadHosts()
                                     }.onFailure(::showBindingFailure)
-                                    scanBindButton.isEnabled = true
                                 }
                             }
                         } catch (error: Exception) {
-                            postUi {
+                            postBindingUi(binding.attempt) {
                                 showBindingFailure(error)
-                                scanBindButton.isEnabled = true
+                                finishBindingPolling()
                             }
                         }
                     }.onFailure { error ->
-                        postUi {
+                        postBindingUi(binding.attempt) {
                             showBindingFailure(error)
-                            scanBindButton.isEnabled = true
+                            finishBindingPolling()
                         }
                     }
                 }
             } catch (error: Exception) {
-                postUi {
+                postBindingUi(binding.attempt) {
                     showBindingFailure(error)
-                    scanBindButton.isEnabled = true
+                    finishBindingPolling()
                 }
             }
         }
     }
 
     private fun loginWithDeviceKey() {
+        val scope = nativeSessionStore.current()
+        if (nativeSessionStore.requiresTargetConfirmation(scope)) {
+            AlertDialog.Builder(this)
+                .setTitle("确认登录服务器")
+                .setMessage("旧版本记录了以下服务器。请核对地址，确认后才使用本机密钥登录：\n${scope.server}")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("登录") { _, _ ->
+                    if (nativeSessionStore.isCurrent(scope)) loginWithDeviceKey(scope)
+                }
+                .show()
+        } else {
+            loginWithDeviceKey(scope)
+        }
+    }
+
+    private fun loginWithDeviceKey(scope: NativeSessionScope) {
         deviceLoginButton.isEnabled = false
         bindingStatusView.setTextColor(Color.rgb(205, 214, 228))
         bindingStatusView.text = "正在验证本机身份…"
         probeExecutor.execute {
             val identity = deviceIdentityStore.current()
             if (identity == null) {
-                postUi {
+                postSessionUi(scope) {
                     showBindingFailure(IllegalStateException("本机尚未绑定，请先扫描网页二维码"))
                     deviceLoginButton.isEnabled = true
                 }
                 return@execute
             }
-            bindingClient.loginOptions(identity.deviceId) { result ->
+            bindingClient.loginOptions(scope, identity.deviceId) { result ->
                 result.onSuccess { challenge ->
                     try {
                         val signature = deviceIdentityStore.sign(
@@ -552,11 +694,12 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
                             ),
                         )
                         bindingClient.verifyLogin(
-                            challenge.ceremonyId, identity.deviceId, signature,
+                            scope, challenge.ceremonyId, identity.deviceId, signature,
                         ) { verification ->
-                            postUi {
-                                verification.onSuccess { tokens ->
-                                    nativeSessionStore.save(tokens)
+                            postSessionUi(scope) {
+                                verification.mapCatching { nativeSessionStore.completeLogin(scope, it) }.onSuccess {
+                                    if (!it) return@postSessionUi
+                                    onAccountChanged()
                                     bindingStatusView.setTextColor(Color.rgb(90, 225, 175))
                                     bindingStatusView.text = "本机密钥登录成功。"
                                     loadHosts()
@@ -565,13 +708,13 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
                             }
                         }
                     } catch (error: Exception) {
-                        postUi {
+                        postSessionUi(scope) {
                             showBindingFailure(error)
                             deviceLoginButton.isEnabled = true
                         }
                     }
                 }.onFailure { error ->
-                    postUi {
+                    postSessionUi(scope) {
                         showBindingFailure(error)
                         deviceLoginButton.isEnabled = true
                     }
@@ -585,57 +728,84 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         bindingStatusView.text = "账号验证失败：${error.message ?: error.javaClass.simpleName}"
     }
 
+    private fun postSessionUi(scope: NativeSessionScope, action: () -> Unit) = postUi {
+        if (nativeSessionStore.isCurrent(scope)) action()
+    }
+
     private fun restoreNativeSession() {
-        val refreshToken = nativeSessionStore.refreshToken() ?: return
+        val scope = nativeSessionStore.current()
+        val refresh = nativeSessionStore.refresh(scope)
+        if (refresh == null) {
+            if (nativeSessionStore.requiresLoginAfterUpgrade()) {
+                bindingStatusView.text = "旧登录无法确认签发服务器，请重新登录或重新扫码。"
+            }
+            return
+        }
         deviceLoginButton.isEnabled = false
         bindingStatusView.text = "正在恢复 Android 登录…"
-        bindingClient.refresh(refreshToken) { result ->
-            postUi {
+        bindingClient.refresh(refresh) { result ->
+            postSessionUi(scope) {
                 result.onSuccess { grant ->
-                    nativeSessionStore.updateAccess(grant.accessToken, grant.expiresIn)
+                    nativeSessionStore.updateAccess(scope, grant.accessToken, grant.expiresIn)
                     bindingStatusView.setTextColor(Color.rgb(90, 225, 175))
                     bindingStatusView.text = "Android 登录已恢复。"
                     loadHosts()
-                }.onFailure {
-                    nativeSessionStore.clear()
-                    showBindingFailure(it)
-                }
+                }.onFailure { showRefreshFailure(scope, it, ::showBindingFailure) }
                 deviceLoginButton.isEnabled = true
             }
         }
     }
 
-    private fun withAccess(action: (String) -> Unit) {
-        val current = nativeSessionStore.accessToken
-        if (current != null && nativeSessionStore.accessExpiresAt > System.currentTimeMillis() + 30_000) {
+    private fun withAccess(
+        scope: NativeSessionScope = nativeSessionStore.current(),
+        isCurrent: () -> Boolean = { true },
+        onFailure: (Throwable) -> Unit = ::showBindingFailure,
+        action: (NativeAccess) -> Unit,
+    ) {
+        if (!nativeSessionStore.isCurrent(scope) || !isCurrent()) return
+        val current = nativeSessionStore.access(scope)
+        if (current != null) {
             action(current)
             return
         }
-        val refreshToken = nativeSessionStore.refreshToken()
-        if (refreshToken == null) {
-            showBindingFailure(IllegalStateException("请先使用本机密钥登录"))
+        val refresh = nativeSessionStore.refresh(scope)
+        if (refresh == null) {
+            onFailure(IllegalStateException("请先使用本机密钥登录"))
             return
         }
-        bindingClient.refresh(refreshToken) { result ->
-            postUi {
+        bindingClient.refresh(refresh) { result ->
+            postSessionUi(scope) {
+                if (!isCurrent()) return@postSessionUi
                 result.onSuccess { grant ->
-                    nativeSessionStore.updateAccess(grant.accessToken, grant.expiresIn)
-                    action(grant.accessToken)
-                }.onFailure {
-                    nativeSessionStore.clear()
-                    showBindingFailure(it)
-                }
+                    nativeSessionStore.updateAccess(scope, grant.accessToken, grant.expiresIn)?.let(action)
+                }.onFailure { showRefreshFailure(scope, it, onFailure) }
             }
         }
     }
 
-    private fun loadHosts() = withAccess { accessToken ->
+    private fun showRefreshFailure(scope: NativeSessionScope, error: Throwable, onFailure: (Throwable) -> Unit) {
+        if (error is BindingHttpFailure && error.status == 401 && nativeSessionStore.clear(scope) != null) {
+            onAccountChanged()
+            hostListView.removeAllViews()
+            deviceLoginButton.isEnabled = true
+            showBindingFailure(IllegalStateException("登录已过期，请重新登录"))
+        } else {
+            onFailure(error)
+        }
+    }
+
+    private fun onAccountChanged() {
+        reconnectViewport = null
+        if (sessionPolicy.hasManagedIntent()) disconnect("账号会话已变更，请重新选择电脑。")
+    }
+
+    private fun loadHosts() = withAccess { access ->
         hostListView.removeAllViews()
         hostListView.addView(textView(13f, Color.rgb(145, 154, 170)).apply {
             text = "正在载入电脑…"
         })
-        bindingClient.hosts(accessToken) { result ->
-            postUi {
+        bindingClient.hosts(access) { result ->
+            postSessionUi(access.scope) {
                 hostListView.removeAllViews()
                 result.onSuccess { hosts ->
                     if (hosts.isEmpty()) {
@@ -648,7 +818,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
                             "${if (host.online) "●" else "○"} ${host.name}",
                         ).apply {
                             isEnabled = host.online && session == null
-                            setOnClickListener { connectManagedHost(host.id) }
+                            setOnClickListener { connectManagedHost(host.id, access.scope) }
                         }, matchWrap(top = 4))
                     }
                 }.onFailure(::showBindingFailure)
@@ -656,30 +826,61 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         }
     }
 
-    private fun connectManagedHost(hostId: String) = withAccess { accessToken ->
-        bindingStatusView.text = "正在请求 Host 连接…"
-        bindingClient.connectHost(hostId, accessToken) { result ->
-            postUi {
-                result.onSuccess { managedInvite ->
-                    inviteInput.setText(managedInvite)
-                    connect()
-                }.onFailure(::showBindingFailure)
-            }
-        }
+    private fun connectManagedHost(hostId: String, account: NativeSessionScope) {
+        if (!nativeSessionStore.isCurrent(account) || session != null || connectionPreparing) return
+        val video = readConnectionSettings() ?: return
+        val generation = sessionPolicy.start(hostId, account) ?: return
+        reconnectViewport = reconnectViewport?.takeIf { it.target.matches(sessionPolicy.desktop(generation)) }
+        bindingHandler.removeCallbacks(tryResume)
+        requestManagedInvite(generation, hostId, account, video, ManagedHostRequest.Connect)
+    }
+
+    private fun requestManagedInvite(
+        generation: Long,
+        hostId: String,
+        account: NativeSessionScope,
+        video: VideoConnectionSettings,
+        operation: ManagedHostRequest,
+    ) {
+        fun current() = sessionPolicy.isCurrent(generation) && sessionPolicy.foreground
+        if (!current() || !nativeSessionStore.isCurrent(account)) return
+        val recovering = operation is ManagedHostRequest.Resume
+        updateConnectionControls(busy = true)
+        connectionPreparing = true
+        showStatus(if (recovering) "正在请求安全恢复…" else "正在请求电脑连接…")
+        managedConnector.request(
+            hostId = hostId,
+            account = account,
+            operation = operation,
+            current = ::current,
+            onInvite = { response ->
+                val invite = response.invite
+                if (sessionPolicy.acceptManagedInvite(generation, response.connectionId, invite.sessionId)) {
+                    startRtc(generation, invite, video, account)
+                } else {
+                    val message = if (recovering) ManagedHostConnector.RECOVERY_FAILED else "没有收到有效的新邀请"
+                    finishConnectionAttempt(generation, message)
+                }
+            },
+            onEnd = { message, error -> finishConnectionAttempt(generation, message, error) },
+        )
     }
 
     private fun logoutNativeSession() {
-        val refreshToken = nativeSessionStore.refreshToken()
-        if (refreshToken == null) {
-            nativeSessionStore.clear()
-            hostListView.removeAllViews()
+        val scope = nativeSessionStore.current()
+        val refresh = nativeSessionStore.refresh(scope)
+        val loggedOut = nativeSessionStore.clear(scope, cancelBinding = true) ?: return
+        disconnect("已停止当前连接和自动恢复")
+        finishBindingPolling()
+        deviceLoginButton.isEnabled = true
+        hostListView.removeAllViews()
+        if (refresh == null) {
             bindingStatusView.text = "当前没有 Android 登录。"
             return
         }
-        bindingClient.logout(refreshToken) { result ->
-            postUi {
-                nativeSessionStore.clear()
-                hostListView.removeAllViews()
+        bindingStatusView.text = "已清除本地登录，正在通知服务器…"
+        bindingClient.logout(refresh) { result ->
+            postSessionUi(loggedOut) {
                 if (result.isSuccess) {
                     bindingStatusView.text = "已退出 Android 账号。"
                 } else {
@@ -696,6 +897,14 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         } catch (error: IllegalArgumentException) {
             return showStatus(error.message ?: "邀请无效", true)
         }
+        val video = readConnectionSettings() ?: return
+        val generation = sessionPolicy.start() ?: return
+        reconnectViewport = null
+        bindingHandler.removeCallbacks(tryResume)
+        startRtc(generation, invite, video)
+    }
+
+    private fun readConnectionSettings(): VideoConnectionSettings? {
         val fps = fpsInput.text.toString().toIntOrNull()
         val bitrateMbps = bitrateInput.text.toString().toIntOrNull()
         val audioBitrateKbps = audioBitrateInput.text.toString().toIntOrNull()
@@ -704,9 +913,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         if (fps !in 1..240 || bitrateMbps !in 1..1000 || scale !in 10..100 ||
             quality !in 1..51 || audioBitrateKbps !in 6..510
         ) {
-            return showStatus("FPS/码率/缩放/质量参数无效；Opus 码率范围 6–510 kbps", true)
+            showStatus("FPS/码率/缩放/质量参数无效；Opus 码率范围 6–510 kbps", true)
+            return null
         }
-        val videoSettings = VideoConnectionSettings(
+        return VideoConnectionSettings(
             fps = fps!!,
             bitrateMbps = bitrateMbps!!,
             scalePercent = scale!!,
@@ -714,46 +924,79 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             quality = quality!!,
             audioBitrateKbps = audioBitrateKbps!!,
         )
+    }
+
+    private fun startRtc(
+        generation: Long,
+        invite: ConnectionInvite,
+        videoSettings: VideoConnectionSettings,
+        account: NativeSessionScope? = null,
+    ) {
+        sessionVideoSettings = videoSettings
         val config = videoSettings.toClientConfig()
         videoSettingsStore.save(videoSettings)
         diagnosticsView.text = "log: ${app.diagnosticLog.path()}"
-        connectButton.isEnabled = false
-        disconnectButton.isEnabled = true
-        codecProbeButton.isEnabled = false
+        updateConnectionControls(busy = true)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         connectionPreparing = true
         enterRemoteMode()
         showStatus("正在准备 WebRTC 解码器…")
         probeExecutor.execute {
             val runtime = runCatching { app.rtcRuntime }
-            postUi {
-                if (!connectionPreparing) return@postUi
+            postSessionUi(generation) {
+                if (account != null && !nativeSessionStore.isCurrent(account)) {
+                    finishConnectionAttempt(generation, "账号会话已变更，请重新选择电脑。")
+                    return@postSessionUi
+                }
                 runtime.onSuccess { readyRuntime ->
                     try {
-                        ensureRemoteRenderer(readyRuntime)
+                        ensureRemoteRenderer(generation, readyRuntime)
                         val readySession = RtcSession(
                             runtime = readyRuntime,
-                            httpClient = app.httpClient,
+                            httpClient = if (account == null) app.httpClient else bindingClient.managedSignalTransport,
                             invite = invite,
                             clientConfig = config,
                             audioBitrateKbps = videoSettings.audioBitrateKbps,
                             diagnostics = app.diagnosticLog,
-                            observer = this,
+                            observer = sessionObserver(generation),
                         )
                         session = readySession
                         connectionPreparing = false
                         RemoteSessionService.start(this)
                         readySession.connect()
                     } catch (error: Throwable) {
-                        failConnectionPreparation(error)
+                        finishConnectionAttempt(generation, "WebRTC 初始化失败：${error.message ?: error.javaClass.simpleName}")
                     }
-                }.onFailure(::failConnectionPreparation)
+                }.onFailure { error ->
+                    finishConnectionAttempt(generation, "WebRTC 初始化失败：${error.message ?: error.javaClass.simpleName}")
+                }
             }
         }
     }
 
-    private fun disconnect(reason: String) {
+    private fun disconnect(reason: String, rememberViewport: Boolean = false) {
+        reconnectViewport = if (rememberViewport) viewportForCurrentDesktop() else null
+        sessionPolicy.cancel()
+        sessionVideoSettings = null
+        bindingHandler.removeCallbacks(tryResume)
+        clearSession(reason)
+        showStatus(reason)
+    }
+
+    private fun finishConnectionAttempt(generation: Long, message: String, error: Boolean = true) {
+        if (!sessionPolicy.isCurrent(generation)) return
+        reconnectViewport = viewportForCurrentDesktop()
+        sessionPolicy.cancel()
+        sessionVideoSettings = null
+        clearSession(message)
+        showStatus(message, error)
+    }
+
+    private fun clearSession(reason: String) {
+        cancelBackgroundSuspend()
+        managedConnector.cancel()
         connectionPreparing = false
+        clipboardPanel.dismiss()
         hideRemoteKeyboard()
         touchController?.cancel()
         detachRemoteTrack()
@@ -761,12 +1004,16 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         session?.close(reason)
         session = null
         RemoteSessionService.stop(this)
-        connectButton.isEnabled = true
-        disconnectButton.isEnabled = false
-        codecProbeButton.isEnabled = true
+        updateConnectionControls(busy = false)
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         releaseRemoteRenderer()
-        leaveRemoteMode()
+        if (remoteModeActive) leaveRemoteMode()
+    }
+
+    private fun updateConnectionControls(busy: Boolean) {
+        connectButton.isEnabled = !busy
+        disconnectButton.isEnabled = busy
+        codecProbeButton.isEnabled = !busy
     }
 
     private fun runCodecProbe() {
@@ -784,10 +1031,22 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         }
     }
 
-    private fun ensureRemoteRenderer(runtime: RtcRuntime) {
+    private fun ensureRemoteRenderer(generation: Long, runtime: RtcRuntime) {
         if (renderer != null) return
         val readyRenderer = TextureViewVideoRenderer(this).apply {
-            init(runtime.eglBase.eglBaseContext, this@MainActivity)
+            init(runtime.eglBase.eglBaseContext, object : RendererCommon.RendererEvents {
+                override fun onFirstFrameRendered() = postSessionUi(generation) {
+                    sessionPolicy.rendered(generation)
+                    cancelFirstFrameCheck()
+                    restoreViewportAfterReconnect()
+                    showStatus("第一帧已渲染")
+                }
+                override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) =
+                    postSessionUi(generation) {
+                        app.diagnosticLog.append("renderer", "resolution=${width}x$height rotation=$rotation")
+                        touchController?.refreshPointerPosition()
+                    }
+            })
             setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
             setMirror(false)
         }
@@ -797,8 +1056,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             contentView = readyRenderer,
             send = { input -> session?.sendInput(input) == true },
             onPointerMoved = ::positionRemoteCursor,
-        )
-        remoteRoot.addView(readyRenderer, 0, FrameLayout.LayoutParams(
+        ).apply { applyControls() }
+        remoteViewport.addView(readyRenderer, 0, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER,
@@ -806,93 +1065,199 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     }
 
     private fun releaseRemoteRenderer() {
+        cancelFirstFrameCheck()
+        streamHeader = null
         touchController?.dispose()
         touchController = null
         renderer?.let { readyRenderer ->
-            remoteRoot.removeView(readyRenderer)
+            remoteViewport.removeView(readyRenderer)
             readyRenderer.release()
         }
         renderer = null
     }
 
-    private fun failConnectionPreparation(error: Throwable) {
-        connectionPreparing = false
-        session?.close("WebRTC 初始化失败")
-        session = null
-        RemoteSessionService.stop(this)
-        connectButton.isEnabled = true
-        disconnectButton.isEnabled = false
-        codecProbeButton.isEnabled = true
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        releaseRemoteRenderer()
-        leaveRemoteMode()
-        showStatus("WebRTC 初始化失败：${error.message ?: error.javaClass.simpleName}", true)
-    }
+    private fun sessionObserver(generation: Long): RtcSession.Observer = object : RtcSession.Observer {
+        override fun onStatus(message: String) = postSessionUi(generation) { showStatus(message) }
 
-    override fun onStatus(message: String) = postUi { showStatus(message) }
-
-    override fun onVideoTrack(track: VideoTrack) = postUi {
-        if (session == null) return@postUi
-        detachRemoteTrack()
-        remoteTrack = track
-        firstSinkFrame.set(false)
-        track.addSink(remoteVideoSink)
-        showStatus("VideoTrack 已连接，等待 StreamHeader…")
-    }
-
-    override fun onStreamHeader(header: top.ozaoza.remoe.protocol.StreamHeader) = postUi {
-        val rate = if (header.rateControl == VideoRateControl.FIXED_QUALITY) {
-            "固定质量 ${header.quality} · 网络 ${header.bitrateBps / 1_000_000.0} Mbps"
-        } else {
-            "${header.bitrateBps / 1_000_000.0} Mbps CBR"
+        override fun onVideoTrack(track: VideoTrack) = postSessionUi(generation) {
+            if (session?.isClosed != false) return@postSessionUi
+            val currentRenderer = renderer ?: return@postSessionUi
+            detachRemoteTrack()
+            val firstFrame = AtomicBoolean(false)
+            val sink = VideoSink { frame ->
+                if (sessionPolicy.isCurrent(generation)) {
+                    if (firstFrame.compareAndSet(false, true)) {
+                        app.diagnosticLog.append("renderer",
+                            "first sink frame=${frame.buffer.width}x${frame.buffer.height} rotation=${frame.rotation}")
+                    }
+                    currentRenderer.onFrame(frame)
+                }
+            }
+            remoteTrack = track
+            remoteVideoSink = sink
+            try {
+                track.addSink(sink)
+            } catch (error: IllegalStateException) {
+                if (session?.isClosed != true) endSession(generation, "无法附加视频轨道", SessionEnd.UNKNOWN)
+                return@postSessionUi
+            }
+            showStatus("VideoTrack 已连接，等待 StreamHeader…")
         }
-        showStatus("${header.codec} ${header.width}×${header.height} · ${header.fpsNum} FPS · $rate")
-        touchController?.syncPointerPosition()
+
+        override fun onStreamHeader(header: StreamHeader) = postSessionUi(generation) {
+            streamHeader = header
+            sessionPolicy.established(generation)
+            renderer?.frameHealth?.streamHeader(SystemClock.elapsedRealtime())
+            armFirstFrameCheck(generation)
+            val restoringViewport = reconnectViewport != null
+            restoreViewportAfterReconnect()
+            val rate = if (header.rateControl == VideoRateControl.FIXED_QUALITY) {
+                "固定质量 ${header.quality} · 网络 ${header.bitrateBps / 1_000_000.0} Mbps"
+            } else {
+                "${header.bitrateBps / 1_000_000.0} Mbps CBR"
+            }
+            showStatus("${header.codec} ${header.width}×${header.height} · ${header.fpsNum} FPS · $rate")
+            if (restoringViewport) touchController?.refreshPointerPosition()
+            else touchController?.syncPointerPosition()
+        }
+
+        override fun onPerformanceStats(stats: RtcPerformanceStats) = postSessionUi(generation) {
+            renderPerformanceStats(stats)
+        }
+
+        override fun onClipboardChanged() = postSessionUi(generation) {
+            clipboardPanel.onClipboardChanged()
+        }
+
+        override fun onDiagnostics(summary: String) = postSessionUi(generation) {
+            diagnosticsView.text = "$summary\n\n${app.diagnosticLog.snapshot()}"
+        }
+
+        override fun onError(message: String, cause: SessionEnd) = postSessionUi(generation) {
+            endSession(generation, message, cause)
+        }
     }
 
-    override fun onPerformanceStats(stats: RtcPerformanceStats) = postUi {
-        renderPerformanceStats(stats)
+    private fun endSession(generation: Long, message: String, cause: SessionEnd) {
+        if (!sessionPolicy.isCurrent(generation)) return
+        val recoverable = cause == SessionEnd.BACKGROUND_SUSPEND || cause == SessionEnd.TRANSPORT_LOST ||
+            cause == SessionEnd.VIDEO_STALLED
+        reconnectViewport = if (recoverable) viewportForCurrentDesktop() else null
+        val scheduled = sessionPolicy.end(generation, cause, sessionSettings.load())
+        if (!scheduled) sessionVideoSettings = null
+        clearSession(message)
+        when {
+            scheduled -> {
+                showStatus("$message；将在前台尝试安全恢复。")
+                scheduleResume()
+            }
+            recoverable ->
+                showStatus("$message；请点按电脑重新连接，或使用新的邀请。",
+                    error = cause != SessionEnd.BACKGROUND_SUSPEND)
+            else -> showStatus(message, true)
+        }
     }
 
-    override fun onDiagnostics(summary: String) = postUi {
-        diagnosticsView.text = "$summary\n\n${app.diagnosticLog.snapshot()}"
+    private fun viewportForCurrentDesktop(): ReconnectViewport? {
+        val target = sessionPolicy.desktop()?.takeIf { nativeSessionStore.isCurrent(it.account) } ?: return null
+        val header = streamHeader
+        if (header != null && renderer?.frameHealth?.hasDrawn() == true) {
+            val snapshot = touchController?.snapshotViewport()
+            if (snapshot != null) return ReconnectViewport(target, header.width, header.height, snapshot)
+        }
+        return reconnectViewport?.takeIf { it.target.matches(target) }
     }
 
-    override fun onError(message: String) = postUi {
-        connectionPreparing = false
-        hideRemoteKeyboard()
-        touchController?.cancel()
-        detachRemoteTrack()
-        session = null
-        RemoteSessionService.stop(this)
-        setPerformanceStatsVisible(false)
-        connectButton.isEnabled = true
-        disconnectButton.isEnabled = false
-        codecProbeButton.isEnabled = true
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        releaseRemoteRenderer()
-        leaveRemoteMode()
-        showStatus(message, true)
+    private fun restoreViewportAfterReconnect() {
+        val saved = reconnectViewport ?: return
+        val header = streamHeader ?: return
+        if (!saved.target.matches(sessionPolicy.desktop()) || !nativeSessionStore.isCurrent(saved.target.account) ||
+            header.width != saved.width || header.height != saved.height
+        ) {
+            reconnectViewport = null
+            return
+        }
+        if (renderer?.frameHealth?.hasDrawn() != true) return
+        reconnectViewport = null
+        // The laid-out view must still agree before replaying pixel-based pan offsets.
+        touchController?.restoreViewportAfterLayout(saved.snapshot)
     }
 
-    override fun onFirstFrameRendered() = postUi { showStatus("第一帧已渲染") }
+    private fun cancelFirstFrameCheck() {
+        firstFrameTask?.let { bindingHandler.removeCallbacks(it) }
+        firstFrameTask = null
+    }
 
-    override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) = postUi {
-        app.diagnosticLog.append("renderer", "resolution=${width}x$height rotation=$rotation")
-        touchController?.refreshPointerPosition()
+    private fun armFirstFrameCheck(generation: Long) {
+        cancelFirstFrameCheck()
+        if (!sessionPolicy.foreground) return
+        val delay = renderer?.frameHealth?.firstFrameDelay(SystemClock.elapsedRealtime()) ?: return
+        firstFrameTask = Runnable {
+            firstFrameTask = null
+            checkFrameHealth(generation, returning = false)
+        }.also { bindingHandler.postDelayed(it, delay) }
+    }
+
+    private fun checkFrameHealth(generation: Long, returning: Boolean) {
+        if (!sessionPolicy.isCurrent(generation) || !sessionPolicy.foreground) return
+        val current = session?.takeUnless { it.isClosed } ?: return
+        val failure = renderer?.frameHealth?.failure(
+            SystemClock.elapsedRealtime(), returning, current.videoRequestedAtMs, current.videoTransportInterrupted,
+        ) ?: return
+        app.diagnosticLog.append("renderer", "session video health: $failure")
+        val message = when (failure) {
+            SessionFrameHealth.Failure.NO_FIRST_FRAME -> "已连接，但未渲染首帧"
+            SessionFrameHealth.Failure.STALLED -> "远程画面已停止更新"
+        }
+        endSession(generation, message, SessionEnd.VIDEO_STALLED)
+    }
+
+    private fun scheduleResume() {
+        bindingHandler.removeCallbacks(tryResume)
+        if (sessionPolicy.foreground && sessionPolicy.hasPending()) {
+            // Give the managed host time to release and re-register its signaling socket.
+            bindingHandler.postDelayed(tryResume, 2_500)
+        }
+    }
+
+    private fun cancelBackgroundSuspend() {
+        suspendTask?.let { bindingHandler.removeCallbacks(it) }
+        suspendTask = null
+    }
+
+    private fun suspendBackgroundSession(generation: Long) {
+        if (session != null && !sessionPolicy.foreground && sessionSettings.load().smartSuspend) {
+            endSession(generation, "连接已在后台挂起", SessionEnd.BACKGROUND_SUSPEND)
+        }
     }
 
     override fun onStop() {
         bindingForeground = false
+        sessionPolicy.foregroundChanged(false)
         bindingHandler.removeCallbacks(bindingPoll)
+        bindingHandler.removeCallbacks(tryResume)
+        cancelBackgroundSuspend()
+        cancelFirstFrameCheck()
         touchController?.cancel()
+        if (connectionPreparing) {
+            finishConnectionAttempt(sessionPolicy.generation, "连接准备已取消，请点按电脑重新连接。", error = false)
+        }
+        backgroundSince = SystemClock.elapsedRealtime()
+        val settings = sessionSettings.load()
         if (session != null) {
             app.diagnosticLog.append("lifecycle", "Activity stopped; retaining RtcSession")
+            if (settings.smartSuspend) {
+                val generation = sessionPolicy.generation
+                suspendTask = Runnable { suspendBackgroundSession(generation) }.also {
+                    bindingHandler.postDelayed(it, settings.suspendMillis)
+                }
+            }
         }
         super.onStop()
     }
 
     override fun onPause() {
+        clipboardPanel.dismiss()
         hideRemoteKeyboard()
         touchController?.cancel()
         super.onPause()
@@ -901,21 +1266,41 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     override fun onStart() {
         super.onStart()
         bindingForeground = true
+        cancelBackgroundSuspend()
+        val settings = sessionSettings.load()
+        // Handler uses uptime; elapsed realtime also counts time spent asleep or frozen.
+        val elapsed = backgroundSince?.let { SystemClock.elapsedRealtime() - it }
+        if (settings.smartSuspend && elapsed != null && elapsed >= settings.suspendMillis) {
+            suspendBackgroundSession(sessionPolicy.generation)
+        }
+        backgroundSince = null
+        sessionPolicy.foregroundChanged(true)
         if (session != null) {
             app.diagnosticLog.append("lifecycle", "Activity started; resuming retained RtcSession")
+            val generation = sessionPolicy.generation
+            if (elapsed != null) checkFrameHealth(generation, returning = true)
+            if (sessionPolicy.isCurrent(generation)) armFirstFrameCheck(generation)
         }
         if (activeBinding != null) scheduleBindingPoll(0)
+        scheduleResume()
     }
 
     override fun onDestroy() {
+        sessionPolicy.destroy()
+        reconnectViewport = null
+        sessionVideoSettings = null
+        bindingHandler.removeCallbacks(tryResume)
+        cancelBackgroundSuspend()
+        managedConnector.cancel()
         connectionPreparing = false
         releaseKeyboardInput()
+        detachRemoteTrack()
         session?.close("界面已销毁，连接已断开")
         session = null
         RemoteSessionService.stop(this)
-        detachRemoteTrack()
         releaseRemoteRenderer()
         probeExecutor.shutdownNow()
+        bindingAttempt?.let(nativeSessionStore::abandonBinding)
         bindingHandler.removeCallbacks(bindingPoll)
         super.onDestroy()
     }
@@ -931,9 +1316,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     }
 
     private fun detachRemoteTrack() {
-        remoteTrack?.removeSink(remoteVideoSink)
+        // RtcSession may already have disposed the track on a transport failure.
+        remoteVideoSink?.let { sink -> runCatching { remoteTrack?.removeSink(sink) } }
         remoteTrack = null
-        firstSinkFrame.set(false)
+        remoteVideoSink = null
     }
 
     private fun showStatus(message: String, error: Boolean = false) {
@@ -945,12 +1331,16 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         runOnUiThread { if (!isDestroyed) action() }
     }
 
+    private fun postSessionUi(generation: Long, action: () -> Unit) = postUi {
+        if (sessionPolicy.isCurrent(generation)) action()
+    }
+
     private fun enterRemoteMode() {
         remoteModeActive = true
         remoteCursor.visibility = View.INVISIBLE
         touchController?.resetViewport()
         setRemoteMenuExpanded(false)
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        requestedOrientation = controls.orientation.requested
         controlPanel.visibility = View.GONE
         remoteTouchLayer.isFocusableInTouchMode = true
         remoteTouchLayer.requestFocus()
@@ -964,6 +1354,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     }
 
     private fun leaveRemoteMode() {
+        clipboardPanel.dismiss()
         hideRemoteKeyboard()
         remoteModeActive = false
         remoteTouchLayer.clearFocus()
@@ -993,9 +1384,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
 
     private fun showRemoteKeyboard() {
         if (!remoteModeActive || session == null) return
+        closeKeyPanel()
         remoteTouchLayer.requestFocus()
         remoteTouchLayer.post {
-            if (remoteModeActive && remoteTouchLayer.hasWindowFocus()) {
+            if (remoteModeActive && !keyPanels.active && remoteTouchLayer.hasWindowFocus()) {
                 getSystemService(InputMethodManager::class.java)
                     .apply {
                         restartInput(remoteTouchLayer)
@@ -1007,12 +1399,14 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
 
     private fun hideRemoteKeyboard() {
         if (!::remoteTouchLayer.isInitialized) return
+        closeKeyPanel()
         releaseKeyboardInput()
         getSystemService(InputMethodManager::class.java)
             .hideSoftInputFromWindow(remoteTouchLayer.windowToken, 0)
         keyboardVisible = false
         if (::keyboardBar.isInitialized) keyboardBar.visibility = View.GONE
         if (::keyboardButton.isInitialized) keyboardButton.text = "键盘"
+        if (::remoteViewport.isInitialized) reserveKeyboardSpace()
     }
 
     private fun releaseKeyboardInput() {
@@ -1169,33 +1563,85 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         showPerformanceStats = visible
         performanceButton.text = if (visible) "隐藏性能" else "性能"
         performanceStatsView.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) remoteToolbar.bringToFront()
         if (!visible) renderPerformanceStats(RtcPerformanceStats())
         session?.setPerformanceStatsEnabled(visible)
     }
 
-    private fun setRemoteMenuExpanded(expanded: Boolean) {
-        remoteMenuExpanded = expanded
-        remoteActionsPanel.visibility = if (expanded) View.VISIBLE else View.GONE
-        remoteMenuButton.text = if (expanded) "×" else "⋮"
-        remoteMenuButton.contentDescription = if (expanded) "收起远程操作" else "展开远程操作"
+    private fun action(label: String, run: () -> Unit): Button = secondaryButton(label).apply {
+        isFocusable = false
+        setOnClickListener {
+            setRemoteMenuExpanded(false)
+            run()
+        }
     }
 
-    /** Keeps every remote-session action in the expandable top-right menu. */
-    private fun addRemoteAction(button: Button) {
-        remoteActionsPanel.addView(button, LinearLayout.LayoutParams(dp(120), dp(48)).apply {
-            if (remoteActionsPanel.childCount > 0) topMargin = dp(6)
-        })
+    private fun touchModeAction() = if (controls.direct) "改用触控板" else "改用直触"
+
+    private fun editControls() = showControlSettings(this, controls, ::updateControls)
+
+    private fun updateControls(value: RemoteControlSettings) {
+        controls = value
+        controls.save(this)
+        touchModeButton.text = touchModeAction()
+        touchController?.applyControls()
+        updateCursorSize()
+        if (remoteModeActive) requestedOrientation = controls.orientation.requested
+    }
+
+    private fun RemoteTouchController.applyControls() {
+        setDirectInput(controls.direct, freePan = controls.freePan)
+        configureGestures(controls.scrollStep, controls.classicTrackpad)
+    }
+
+    private fun updateCursorSize() {
+        remoteCursor.pivotX = dp(3).toFloat()
+        remoteCursor.pivotY = dp(2).toFloat()
+        remoteCursor.scaleX = controls.cursorPercent / 100f
+        remoteCursor.scaleY = remoteCursor.scaleX
+    }
+
+    private fun setRemoteMenuExpanded(expanded: Boolean) {
+        remoteToolbar.setExpanded(expanded)
+        remoteMenuButton.text = if (expanded) "×" else "⋮"
+        remoteMenuButton.contentDescription = if (expanded) "收起远程操作" else "展开远程操作"
+        closeOverlay.isEnabled = expanded || keyPanels.active
+    }
+
+    private fun openKeyPanel(shortcuts: Boolean) {
+        if (!remoteModeActive || session == null) return
+        hideRemoteKeyboard()
+        if (shortcuts) keyPanels.showShortcuts() else keyPanels.showKeyboard()
+        closeOverlay.isEnabled = true
+        reserveKeyboardSpace()
+    }
+
+    private fun closeKeyPanel() {
+        if (!::keyPanels.isInitialized || !keyPanels.active) return
+        keyPanels.hidePanels()
+        closeOverlay.isEnabled = false
+        reserveKeyboardSpace()
+    }
+
+    private fun reserveKeyboardSpace() {
+        val height = when {
+            keyboardVisible -> dp(48)
+            keyPanels.active -> keyPanels.height
+            else -> 0
+        }
+        val layout = remoteViewport.layoutParams as FrameLayout.LayoutParams
+        if (layout.bottomMargin == height) return
+        layout.bottomMargin = height
+        remoteViewport.layoutParams = layout
+        for (overlay in listOf(remoteToolbar, performanceStatsView)) {
+            val params = overlay.layoutParams as FrameLayout.LayoutParams
+            params.bottomMargin = height + dp(12)
+            overlay.layoutParams = params
+        }
     }
 
     private fun renderPerformanceStats(stats: RtcPerformanceStats) {
-        performanceStatsView.text = String.format(
-            Locale.US,
-            "解码 FPS   %.1f\n接收码率   %.1f Mbps\n实际网速   %.1f KB/s\n丢帧事件   %d",
-            stats.fps,
-            stats.bitrateMbps,
-            stats.dataRateKBps,
-            stats.lossEvents,
-        )
+        performanceStatsView.render(stats)
     }
 
     private fun positionRemoteCursor(x: Float, y: Float) {

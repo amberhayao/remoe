@@ -5,6 +5,7 @@ object Protocol {
 
     const val CLIENT_CONFIG_MAGIC = 0x46434d52
     const val STREAM_MAGIC = 0x454f4d52
+    const val STREAM_STATUS_MAGIC = 0x54534d52
     const val STREAM_READY_MAGIC = 0x59445253
     const val CLOCK_SYNC_MAGIC = 0x4b4c4343
     const val INPUT_MAGIC = 0x54504e49
