@@ -82,6 +82,7 @@ import top.ozaoza.remoe.protocol.DisplayTarget
 import top.ozaoza.remoe.protocol.SessionDisplayCodec
 import top.ozaoza.remoe.protocol.StreamHeader
 import top.ozaoza.remoe.protocol.VideoRateControl
+import top.ozaoza.remoe.settings.ConnectionOrientation
 import top.ozaoza.remoe.settings.RemoteControlSettings
 import top.ozaoza.remoe.settings.RemoteOrientation
 import top.ozaoza.remoe.settings.SessionConnectionSettingsView
@@ -184,6 +185,7 @@ class MainActivity : ComponentActivity() {
             closeKeyPanel()
         }
     }
+    private val connectionOrientation = ConnectionOrientation()
     private var remoteModeActive = false
     private var connectionPreparing = false
     private val qrScannerLauncher = registerForActivityResult(
@@ -1326,6 +1328,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         bindingForeground = false
+        trackConnectionOrientation()
         sessionPolicy.foregroundChanged(false)
         bindingHandler.removeCallbacks(bindingPoll)
         bindingHandler.removeCallbacks(tryResume)
@@ -1359,6 +1362,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         bindingForeground = true
+        trackConnectionOrientation()
         cancelBackgroundSuspend()
         val settings = sessionSettings.load()
         // Handler uses uptime; elapsed realtime also counts time spent asleep or frozen.
@@ -1428,12 +1432,18 @@ class MainActivity : ComponentActivity() {
         if (sessionPolicy.isCurrent(generation)) action()
     }
 
+    private fun trackConnectionOrientation() {
+        connectionOrientation.watch(this,
+            bindingForeground && !remoteModeActive && controls.orientation == RemoteOrientation.AT_CONNECT)
+    }
+
     private fun enterRemoteMode() {
         remoteModeActive = true
+        trackConnectionOrientation()
         remoteCursor.visibility = View.INVISIBLE
         touchController?.resetViewport()
         setRemoteMenuExpanded(false)
-        requestedOrientation = controls.orientation.requested
+        requestedOrientation = connectionOrientation.requested(controls.orientation)
         controlPanel.visibility = View.GONE
         remoteTouchLayer.isFocusableInTouchMode = true
         remoteTouchLayer.requestFocus()
@@ -1450,6 +1460,7 @@ class MainActivity : ComponentActivity() {
         clipboardPanel.dismiss()
         hideRemoteKeyboard()
         remoteModeActive = false
+        trackConnectionOrientation()
         remoteTouchLayer.clearFocus()
         remoteTouchLayer.isFocusable = false
         remoteCursor.visibility = View.GONE
@@ -1757,6 +1768,7 @@ class MainActivity : ComponentActivity() {
         val textModeChanged = controls.mirroredText != value.mirroredText
         controls = value
         controls.save(this)
+        trackConnectionOrientation()
         if (textModeChanged) {
             remoteTouchLayer.discardComposition()
             if (keyboardVisible) {
@@ -1767,7 +1779,7 @@ class MainActivity : ComponentActivity() {
         touchModeButton.text = touchModeAction()
         touchController?.applyControls()
         updateCursorSize()
-        if (remoteModeActive) requestedOrientation = controls.orientation.requested
+        if (remoteModeActive) requestedOrientation = connectionOrientation.requested(controls.orientation)
     }
 
     private fun RemoteTouchController.applyControls() {

@@ -13,7 +13,8 @@ import android.widget.TextView
 import androidx.core.content.edit
 
 internal enum class RemoteOrientation(val label: String, val requested: Int) {
-    AUTO("自动", ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR),
+    AT_CONNECT("连接时锁定", ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT),
+    AUTO("自动旋转", ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR),
     LANDSCAPE("横屏", ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE),
     PORTRAIT("竖屏", ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT),
 }
@@ -22,7 +23,7 @@ internal data class RemoteControlSettings(
     val direct: Boolean = true,
     val scrollStep: Int = 3,
     val classicTrackpad: Boolean = false,
-    val orientation: RemoteOrientation = RemoteOrientation.AUTO,
+    val orientation: RemoteOrientation = RemoteOrientation.AT_CONNECT,
     val cursorPercent: Int = 100,
     val freePan: Boolean = false,
     val mirroredText: Boolean = true,
@@ -50,7 +51,7 @@ internal data class RemoteControlSettings(
                 classicTrackpad = saved.getBoolean("classic_trackpad", false),
                 orientation = RemoteOrientation.entries.firstOrNull {
                     it.name == saved.getString("orientation", null)
-                } ?: RemoteOrientation.AUTO,
+                } ?: RemoteOrientation.AT_CONNECT,
                 cursorPercent = saved.getInt("cursor_percent",
                     video.getInt("virtual_cursor_scale_percent", 100),
                 ).coerceIn(50, 200),
@@ -116,18 +117,19 @@ internal fun showControlSettings(
     val cursor = slider(50, 200, current.cursorPercent) { "指针大小  $it%" }
     label("远程画面方向（不改变电脑显示设置）")
     val directions = RadioGroup(context).apply {
-        orientation = RadioGroup.HORIZONTAL
+        orientation = RadioGroup.VERTICAL
         RemoteOrientation.entries.forEach { option ->
             val item = RadioButton(context).apply {
                 id = android.view.View.generateViewId()
                 text = option.label
                 tag = option
             }
-            addView(item, RadioGroup.LayoutParams(0, RadioGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(item)
             if (option == current.orientation) check(item.id)
         }
         body.addView(this)
     }
+    label("连接时锁定：连接那一刻按握持方向选横屏或竖屏；自动旋转：持续跟随设备。")
     val mirror = CheckBox(context).apply {
         text = "键盘使用中文镜像差分"
         isChecked = current.mirroredText
