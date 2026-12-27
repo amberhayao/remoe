@@ -1,6 +1,7 @@
 #pragma once
 
 #include "opus_bitrate.h"
+#include "session_extension.h"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -165,6 +166,8 @@ public:
         std::function<void(std::string)> on_diagnostic;
 #endif
         std::function<void(std::string)> on_error;
+        // Only a host with installed on_binary handlers may answer these offers.
+        std::vector<SessionExtension> control_extensions;
     };
 
     WebRtcTransport(Configuration configuration, Callbacks callbacks);
@@ -195,6 +198,7 @@ public:
     [[nodiscard]] bool is_audio_open() const noexcept;
     [[nodiscard]] bool has_video_repair() const noexcept;
     [[nodiscard]] bool has_stream_status_v12() const noexcept;
+    [[nodiscard]] bool supports_extension(SessionExtension extension) const noexcept;
     // Selected maxaveragebitrate from SDP (0 if no accepted Opus track).
     [[nodiscard]] std::uint32_t audio_bitrate_bps() const noexcept;
     // Sends one complete encoded access unit through the configured RTP

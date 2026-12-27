@@ -34,6 +34,7 @@ import top.ozaoza.remoe.protocol.SignalFrameCodec
 import top.ozaoza.remoe.protocol.SignalType
 import top.ozaoza.remoe.protocol.StreamHeader
 import top.ozaoza.remoe.protocol.StreamHeaderCodec
+import top.ozaoza.remoe.protocol.SessionExtension
 import top.ozaoza.remoe.protocol.StreamReadyCodec
 import top.ozaoza.remoe.protocol.StreamStatusCodec
 import top.ozaoza.remoe.protocol.TextInputCodec
@@ -83,6 +84,10 @@ class RtcSession(
     @Volatile
     private var offeredStreamStatusV12 = false
     private var streamStatusV12Agreed = false
+    @Volatile
+    private var offeredExtensions = emptySet<SessionExtension>()
+    @Volatile
+    private var agreedExtensions = emptySet<SessionExtension>()
     @Volatile
     private var hostEncodeMs: Double? = null
     private var controlOpen = false
@@ -262,7 +267,13 @@ class RtcSession(
             diagnostics.append("audio", "Requested Opus bitrate kbps=" + audioBitrateKbps)
             currentPeer.setLocalDescription(object : SimpleSdpObserver() {
                 override fun onSetSuccess() {
-                    val signaledSdp = StreamStatusCodec.advertiseInSdp(offer.description)
+                    val enabled = buildSet {
+                        add(SessionExtension.TEXT_EDITS)
+                        if (clipboardTextEnabled) add(SessionExtension.CLIPBOARD_HISTORY)
+                        add(SessionExtension.DISPLAYS)
+                    }
+                    val signaledSdp = SessionExtension.offer(StreamStatusCodec.advertiseInSdp(offer.description), enabled)
+                    offeredExtensions = enabled.intersect(SessionExtension.advertised(signaledSdp))
                     offeredStreamStatusV12 = StreamStatusCodec.isAdvertised(signaledSdp)
                     sendSignal(
                         SignalFrame(
@@ -531,8 +542,11 @@ class RtcSession(
                 )
                 val callback = object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
-                        onRemoteDescriptionSet(description.type == SessionDescription.Type.ANSWER &&
-                            offeredStreamStatusV12 && StreamStatusCodec.isAdvertised(frame.value))
+                        val answer = description.type == SessionDescription.Type.ANSWER
+                        onRemoteDescriptionSet(
+                            answer && offeredStreamStatusV12 && StreamStatusCodec.isAdvertised(frame.value),
+                            if (answer) offeredExtensions.intersect(SessionExtension.advertised(frame.value)) else emptySet(),
+                        )
                     }
 
                     override fun onSetFailure(error: String) {
@@ -577,10 +591,11 @@ class RtcSession(
     }
 
     @Synchronized
-    private fun onRemoteDescriptionSet(streamStatusV12: Boolean) {
+    private fun onRemoteDescriptionSet(streamStatusV12: Boolean, extensions: Set<SessionExtension>) {
         if (stopped) return
         remoteSdpObserver = null
         streamStatusV12Agreed = streamStatusV12
+        agreedExtensions = extensions
         remoteDescriptionSet = true
         val candidates = pendingCandidates.toList()
         pendingCandidates.clear()
@@ -633,6 +648,9 @@ class RtcSession(
             fail("WSS 信令连接未打开")
         }
     }
+
+    internal fun supportsExtension(extension: SessionExtension): Boolean =
+        !stopped && extension in agreedExtensions
 
     private fun sendControl(bytes: ByteArray): Boolean {
         val channel = control ?: return false

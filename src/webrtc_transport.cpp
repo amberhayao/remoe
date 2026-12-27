@@ -929,6 +929,8 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
     std::atomic_bool repair_agreed{false};
     std::atomic_bool offered_stream_status_v12{false};
     std::atomic_bool stream_status_v12_agreed{false};
+    std::atomic_uint pending_extensions{0};
+    std::atomic_uint agreed_extensions{0};
     std::shared_ptr<rtc::Track> video_track;
     std::shared_ptr<rtc::Track> audio_track;
     std::atomic_bool audio_open{false};
@@ -1023,6 +1025,12 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
                     const bool supported = self->offered_stream_status_v12.load();
                     if (supported) description.addAttribute(protocol::kStreamStatusV12Attribute);
                     self->stream_status_v12_agreed = supported;
+                    const auto accepted = self->pending_extensions.load();
+                    for (const auto& [flag, attribute] : kControlExtensions) {
+                        if (accepted & static_cast<unsigned>(flag))
+                            description.addAttribute(std::string(attribute));
+                    }
+                    self->agreed_extensions = accepted;
                 }
                 invoke_callback(self->callbacks.on_local_description,
                     LocalDescription{std::string(description), type});
@@ -1585,13 +1593,19 @@ void WebRtcTransport::set_remote_description(std::string_view sdp, std::string_v
         }
     }
     const bool accepting_offer = type == "offer" && impl_->configuration.role == Role::Answerer;
-    if (accepting_offer) impl_->offered_stream_status_v12 = peer_supports_stream_status_v12;
+    if (accepting_offer) {
+        impl_->offered_stream_status_v12 = peer_supports_stream_status_v12;
+        impl_->agreed_extensions = 0;
+        impl_->pending_extensions = accepted_control_extensions(attributes, impl_->callbacks.control_extensions);
+    }
     try {
         impl_->peer_connection->setRemoteDescription(std::move(remote));
     } catch (...) {
         if (accepting_offer) {
             impl_->offered_stream_status_v12 = false;
             impl_->stream_status_v12_agreed = false;
+            impl_->pending_extensions = 0;
+            impl_->agreed_extensions = 0;
         }
         throw;
     }
@@ -1605,6 +1619,10 @@ void WebRtcTransport::set_remote_description(std::string_view sdp, std::string_v
         init.reliability.maxRetransmits = 0;
         impl_->attach_repair(impl_->peer_connection->createDataChannel(weak::label, std::move(init)));
     }
+}
+
+bool WebRtcTransport::supports_extension(SessionExtension extension) const noexcept {
+    return !impl_->closing.load() && (impl_->agreed_extensions.load() & static_cast<unsigned>(extension)) != 0;
 }
 
 bool WebRtcTransport::has_stream_status_v12() const noexcept {

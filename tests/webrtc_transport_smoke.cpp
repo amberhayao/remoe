@@ -31,6 +31,7 @@ struct SignalingEvent {
 
 struct SharedState {
     bool legacy_sdp = false;
+    bool mobile_control_offer = false;
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<SignalingEvent> signaling_events;
@@ -172,6 +173,23 @@ bool pump_until(SharedState& state, remoe::WebRtcTransport& offerer,
                     event.value.erase(status, event.value.find('\n', status) + 1 - status);
                 }
             }
+            // The native receiver does not request these Android-only extensions.
+            // Insert a mobile offer into the real signaling exchange; the response
+            // must confirm only the unambiguous intersection with host handlers.
+            if (state.mobile_control_offer && event.from_offerer) {
+                const auto media = event.value.find("m=");
+                event.value.insert(media, "a=x-remoe-text-edits:1\r\n"
+                                          "a=x-remoe-displays:1\r\n"
+                                          "a=x-remoe-displays:2\r\n"
+                                          "a=x-remoe-clipboard-history:1\r\n");
+            } else if (!event.from_offerer) {
+                const auto session = event.value.substr(0, event.value.find("m="));
+                if ((session.find("a=x-remoe-text-edits:1") != std::string::npos) != state.mobile_control_offer ||
+                    session.find("a=x-remoe-displays:") != std::string::npos ||
+                    session.find("a=x-remoe-clipboard-history:") != std::string::npos) {
+                    throw std::runtime_error("unexpected control extension in answer");
+                }
+            }
             destination.set_remote_description(event.value, event.metadata);
         } else {
             destination.add_remote_candidate(event.value, event.metadata);
@@ -236,13 +254,20 @@ int main() {
         SharedState state;
 
         remoe::WebRtcTransport::Configuration answerer_config;
+        answerer_config.bind_address = "127.0.0.1";
         answerer_config.role = remoe::WebRtcTransport::Role::Answerer;
         answerer_config.video_direction = remoe::WebRtcTransport::VideoDirection::SendOnly;
         answerer_config.video_codec = remoe::WebRtcTransport::VideoCodec::H264;
         answerer_config.enable_video_data_channel = true;
-        remoe::WebRtcTransport answerer(answerer_config, callbacks_for(state, false));
+        using Extension = remoe::SessionExtension;
+        state.mobile_control_offer = true;
+        auto handlers = callbacks_for(state, false);
+        handlers.control_extensions = {Extension::TextEdits, Extension::Displays};
+        remoe::WebRtcTransport answerer(answerer_config, std::move(handlers));
+        if (answerer.supports_extension(Extension::TextEdits)) return 1;
 
         remoe::WebRtcTransport::Configuration offerer_config;
+        offerer_config.bind_address = "127.0.0.1";
         offerer_config.role = remoe::WebRtcTransport::Role::Offerer;
         offerer_config.video_direction = remoe::WebRtcTransport::VideoDirection::ReceiveOnly;
         offerer_config.video_codec = remoe::WebRtcTransport::VideoCodec::H264;
@@ -303,6 +328,9 @@ int main() {
             return 1;
         }
         check_stream_status(state, offerer, answerer, true);
+        if (!answerer.supports_extension(Extension::TextEdits) ||
+            answerer.supports_extension(Extension::Displays) ||
+            answerer.supports_extension(Extension::ClipboardHistory)) return 1;
 
         // Fixed-quality screen content can produce an access unit larger than
         // the pacer's nominal byte budget. It must be admitted as one complete
@@ -357,14 +385,17 @@ int main() {
         // AV1 packetization but does not ship an AV1 depacketizer in 0.24.x.
         SharedState av1_state;
         remoe::WebRtcTransport::Configuration av1_answerer_config;
+        av1_answerer_config.bind_address = "127.0.0.1";
         av1_answerer_config.role = remoe::WebRtcTransport::Role::Answerer;
         av1_answerer_config.video_direction =
             remoe::WebRtcTransport::VideoDirection::SendOnly;
         av1_answerer_config.video_codec = remoe::WebRtcTransport::VideoCodec::AV1;
         av1_state.legacy_sdp = true;
-        remoe::WebRtcTransport av1_answerer(
-            av1_answerer_config, callbacks_for(av1_state, false));
+        auto legacy_handlers = callbacks_for(av1_state, false);
+        legacy_handlers.control_extensions = {Extension::TextEdits, Extension::ClipboardHistory, Extension::Displays};
+        remoe::WebRtcTransport av1_answerer(av1_answerer_config, std::move(legacy_handlers));
         remoe::WebRtcTransport::Configuration av1_offerer_config;
+        av1_offerer_config.bind_address = "127.0.0.1";
         av1_offerer_config.role = remoe::WebRtcTransport::Role::Offerer;
         av1_offerer_config.video_direction =
             remoe::WebRtcTransport::VideoDirection::ReceiveOnly;
@@ -383,6 +414,9 @@ int main() {
         }
         if (av1_answerer.has_video_repair() || av1_offerer.has_video_repair()) return 1;
         check_stream_status(av1_state, av1_offerer, av1_answerer, false);
+        for (const auto& extension : remoe::kControlExtensions) {
+            if (av1_answerer.supports_extension(extension.flag)) return 1;
+        }
         if (!av1_answerer.configure_video_pacing(10'000'000)) {
             std::cerr << "AV1 sender rejected RTP pacing setup\n";
             return 1;

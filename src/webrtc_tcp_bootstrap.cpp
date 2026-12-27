@@ -154,6 +154,7 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_tcp(
     state->application_callbacks = std::move(callbacks);
 
     WebRtcTransport::Callbacks transport_callbacks;
+    transport_callbacks.control_extensions = state->application_callbacks.control_extensions;
     transport_callbacks.on_local_description = [state](WebRtcTransport::LocalDescription value) {
         state->send_signal(SignalType::Description, value.sdp, value.type);
         invoke_callback(state->application_callbacks.on_local_description, std::move(value));
