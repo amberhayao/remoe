@@ -82,13 +82,15 @@ protocol::ClientConfig make_client_config(const ClientOptions& options) {
                                                  : protocol::VideoRateControl::Cbr;
     request.quality = options.fixed_quality ? options.quality : 0;
     request.scale_percent = options.scale_percent;
-    request.flags = protocol::kClientClipboardFile | protocol::kClientClipboardText |
+    request.flags = protocol::kClientClipboardText |
         (weak_network ? protocol::kClientStreamStatus : protocol::kClientLowLatencyVideo);
+    if (options.clipboard_files) request.flags |= protocol::kClientClipboardFile;
     return request;
 }
 
 std::unique_ptr<WebRtcTransport> connect_client_transport(const ClientOptions& options,
                                                          WebRtcTransport::Callbacks callbacks) {
+    if (!options.receive_audio) callbacks.on_audio_frame = {};
     if (options.video_mode == ClientVideoMode::WeakNetwork) {
         // Both callbacks opt the offerer into a video DataChannel. Leave the
         // RTP track, the control DataChannel and independent Opus untouched.

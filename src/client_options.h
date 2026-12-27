@@ -18,6 +18,9 @@ constexpr const char* client_video_mode_name(ClientVideoMode mode) noexcept {
 
 struct ClientOptions : VideoPreferences {
     ClientVideoMode video_mode = ClientVideoMode::LowLatency;
+    // Command-line connections retain the original behavior. The launcher opts in per session.
+    bool receive_audio = true;
+    bool clipboard_files = true;
     std::string signaling_url;
     std::string direct_host;
     std::uint16_t direct_port = 5000;

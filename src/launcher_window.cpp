@@ -42,6 +42,8 @@ constexpr int kRememberDirect = 116;
 constexpr int kForgetDirect = 117;
 constexpr int kAudioBitrateEdit = 118;
 constexpr int kWeakNetworkCheck = 119;
+constexpr int kReceiveAudioCheck = 120;
+constexpr int kClipboardFilesCheck = 121;
 
 std::wstring widen(std::string_view value) {
     if (value.empty()) return {};
@@ -118,7 +120,7 @@ public:
             throw std::runtime_error("could not register the client launcher window");
         }
         constexpr DWORD window_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        RECT rectangle{0, 0, scale(620), scale(650)};
+        RECT rectangle{0, 0, scale(620), scale(686)};
         AdjustWindowRectExForDpi(&rectangle, window_style, FALSE, 0, dpi_);
         window_ = CreateWindowExW(0, window_class.lpszClassName, L"remoe client", window_style,
                                   CW_USEDEFAULT, CW_USEDEFAULT,
@@ -206,23 +208,30 @@ private:
         refresh_ = add_control(L"BUTTON", L"刷新", BS_PUSHBUTTON, 20, 395, 80, 28, kRefreshButton);
         connect_ = add_control(L"BUTTON", L"连接", BS_DEFPUSHBUTTON, 110, 395, 100, 28, kConnectButton);
         logout_ = add_control(L"BUTTON", L"退出登录", BS_PUSHBUTTON, 220, 395, 90, 28, kLogoutButton);
-        add_control(L"STATIC", L"Opus kbps", 0, 330, 398, 85, 22);
-        audio_bitrate_ = add_control(L"EDIT", L"96", WS_BORDER | ES_NUMBER, 425, 395, 75, 25, kAudioBitrateEdit);
+        receive_audio_ = add_control(L"BUTTON", L"接收声音（仅本次）", BS_AUTOCHECKBOX | WS_TABSTOP,
+                                     20, 434, 165, 25, kReceiveAudioCheck);
+        add_control(L"STATIC", L"Opus kbps", 0, 195, 437, 85, 22);
+        audio_bitrate_ = add_control(L"EDIT", L"96", WS_BORDER | ES_NUMBER,
+                                     285, 434, 70, 25, kAudioBitrateEdit);
+        clipboard_files_ = add_control(L"BUTTON", L"允许单文件收发（仅本次）", BS_AUTOCHECKBOX | WS_TABSTOP,
+                                       370, 434, 225, 25, kClipboardFilesCheck);
         status_ = add_control(L"STATIC", L"请输入服务器地址并使用 passkey 登录。", SS_LEFT,
-                              20, 440, 575, 40, kStatusText);
-        add_control(L"STATIC", L"IP 直连（无需登录；双方使用相同的 64 位十六进制密钥）", 0, 20, 490, 575, 22);
-        add_control(L"STATIC", L"IP/域名", 0, 20, 523, 65, 22);
-        direct_host_ = add_control(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 90, 520, 275, 25, kDirectHost);
-        add_control(L"STATIC", L"端口", 0, 385, 523, 40, 22);
-        direct_port_ = add_control(L"EDIT", L"5000", WS_BORDER | ES_NUMBER, 435, 520, 75, 25, kDirectPort);
-        add_control(L"STATIC", L"密钥", 0, 20, 563, 60, 22);
-        direct_key_ = add_control(L"EDIT", L"", WS_BORDER | ES_PASSWORD | ES_AUTOHSCROLL, 90, 560, 355, 25, kDirectKey);
+                              20, 476, 575, 40, kStatusText);
+        add_control(L"STATIC", L"IP 直连（无需登录；双方使用相同的 64 位十六进制密钥）", 0, 20, 526, 575, 22);
+        add_control(L"STATIC", L"IP/域名", 0, 20, 559, 65, 22);
+        direct_host_ = add_control(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 90, 556, 275, 25, kDirectHost);
+        add_control(L"STATIC", L"端口", 0, 385, 559, 40, 22);
+        direct_port_ = add_control(L"EDIT", L"5000", WS_BORDER | ES_NUMBER, 435, 556, 75, 25, kDirectPort);
+        add_control(L"STATIC", L"密钥", 0, 20, 599, 60, 22);
+        direct_key_ = add_control(L"EDIT", L"", WS_BORDER | ES_PASSWORD | ES_AUTOHSCROLL, 90, 596, 355, 25, kDirectKey);
         SendMessageW(direct_key_, EM_SETLIMITTEXT, 64, 0);
-        direct_connect_ = add_control(L"BUTTON", L"IP 直连", BS_PUSHBUTTON, 465, 558, 130, 28, kDirectConnect);
-        remember_direct_ = add_control(L"BUTTON", L"记住地址和密钥（本机加密）", BS_AUTOCHECKBOX, 90, 603, 340, 25, kRememberDirect);
+        direct_connect_ = add_control(L"BUTTON", L"IP 直连", BS_PUSHBUTTON, 465, 594, 130, 28, kDirectConnect);
+        remember_direct_ = add_control(L"BUTTON", L"记住地址和密钥（本机加密）", BS_AUTOCHECKBOX, 90, 639, 340, 25, kRememberDirect);
         SendMessageW(remember_direct_, BM_SETCHECK, BST_CHECKED, 0);
-        forget_direct_ = add_control(L"BUTTON", L"忘记密钥", BS_PUSHBUTTON, 465, 600, 130, 28, kForgetDirect);
-        apply_video_preferences(video_controls(), load_video_preferences());
+        forget_direct_ = add_control(L"BUTTON", L"忘记密钥", BS_PUSHBUTTON, 465, 636, 130, 28, kForgetDirect);
+        const auto preferences = load_video_preferences();
+        audio_bitrate_kbps_ = preferences.audio_bitrate_kbps;
+        apply_video_preferences(video_controls(), preferences);
         update_controls();
         if (const auto identity = load_client_identity()) {
             identity_ = identity;
@@ -244,7 +253,16 @@ private:
         return {fps_, bitrate_, scale_, fixed_quality_, quality_, audio_bitrate_};
     }
 
+    [[nodiscard]] bool receive_audio() const noexcept {
+        return SendMessageW(receive_audio_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    }
+
+    [[nodiscard]] VideoPreferences read_session_preferences() const {
+        return read_video_preferences(video_controls(), receive_audio() ? 0 : audio_bitrate_kbps_);
+    }
+
     void remember_video_settings(const VideoPreferences& settings) noexcept {
+        audio_bitrate_kbps_ = settings.audio_bitrate_kbps;
         if (!save_video_preferences(settings)) {
             OutputDebugStringW(L"remoe: video settings could not be saved; current connection is unaffected.\n");
         }
@@ -255,8 +273,10 @@ private:
             ? ClientVideoMode::WeakNetwork : ClientVideoMode::LowLatency;
     }
 
-    void read_session_video_options(ClientOptions& selection) {
-        const auto preferences = read_video_preferences(video_controls());
+    void read_session_options(ClientOptions& selection) {
+        const auto preferences = read_session_preferences();
+        selection.receive_audio = receive_audio();
+        selection.clipboard_files = SendMessageW(clipboard_files_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         remember_video_settings(preferences);
         selection.video_mode = selected_video_mode();
         static_cast<VideoPreferences&>(selection) = session_video_preferences(preferences, selection.video_mode);
@@ -283,7 +303,9 @@ private:
         EnableWindow(remember_direct_, idle);
         EnableWindow(forget_direct_, idle);
         EnableWindow(bitrate_, idle);
-        EnableWindow(audio_bitrate_, idle);
+        EnableWindow(receive_audio_, idle);
+        EnableWindow(audio_bitrate_, idle && receive_audio());
+        EnableWindow(clipboard_files_, idle);
         const bool weak_network = selected_video_mode() == ClientVideoMode::WeakNetwork;
         EnableWindow(weak_network_, idle);
         EnableWindow(fixed_quality_, idle && !weak_network);
@@ -368,7 +390,7 @@ private:
         if (selected < 0 || static_cast<std::size_t>(selected) >= hosts_.size()) return;
         try {
             ClientOptions selection;
-            read_session_video_options(selection);
+            read_session_options(selection);
             pending_selection_ = std::move(selection);
         } catch (const std::exception& error) {
             set_status(error.what());
@@ -395,7 +417,7 @@ private:
             selection.direct_key = narrow(control_text(direct_key_));
             if (!valid_direct_address(selection.direct_host)) throw std::runtime_error("请输入 IP 或域名；不要填写 https://、端口或方括号（端口单独填写）");
             if (!valid_direct_key(selection.direct_key)) throw std::runtime_error("密钥必须为双方相同的 64 位十六进制随机密钥");
-            read_session_video_options(selection);
+            read_session_options(selection);
             if (SendMessageW(remember_direct_, BM_GETCHECK, 0, 0) == BST_CHECKED) {
                 save_direct_client_profile({selection.direct_host, selection.direct_port, selection.direct_key});
                 saved_direct_key_loaded_ = true;
@@ -449,6 +471,8 @@ private:
     void start_remote_session(std::string invite) {
         pending_selection_.signaling_url = std::move(invite);
         const ClientOptions selection = pending_selection_;
+        SendMessageW(receive_audio_, BM_SETCHECK, BST_UNCHECKED, 0);
+        SendMessageW(clipboard_files_, BM_SETCHECK, BST_UNCHECKED, 0);
         session_running_ = true;
         set_status("远程会话已在最大化窗口中启动；关闭播放窗口即可断开。");
         update_controls();
@@ -606,6 +630,7 @@ private:
                     break;
                 case kLogoutButton: begin_logout(); break;
                 case kFixedQualityCheck:
+                case kReceiveAudioCheck:
                 case kWeakNetworkCheck: update_controls(); break;
                 }
             }
@@ -615,7 +640,7 @@ private:
                 set_status("请先关闭远程播放窗口，再退出 remoe client。");
                 return 0;
             }
-            try { remember_video_settings(read_video_preferences(video_controls())); } catch (...) {}
+            try { remember_video_settings(read_session_preferences()); } catch (...) {}
             DestroyWindow(window_);
             return 0;
         case WM_DESTROY:
@@ -645,7 +670,10 @@ private:
     HWND scale_ = nullptr;
     HWND fixed_quality_ = nullptr;
     HWND quality_ = nullptr;
+    HWND receive_audio_ = nullptr;
     HWND audio_bitrate_ = nullptr;
+    std::uint32_t audio_bitrate_kbps_ = 96;
+    HWND clipboard_files_ = nullptr;
     HWND status_ = nullptr;
     HWND direct_host_ = nullptr, direct_port_ = nullptr, direct_key_ = nullptr, direct_connect_ = nullptr;
     HWND remember_direct_ = nullptr, forget_direct_ = nullptr;

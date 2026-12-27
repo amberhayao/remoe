@@ -621,12 +621,14 @@ int run(const remoe::ClientOptions& options) {
         diagnostic_log().write("Control DataChannel opened");
         std::cout << "WebRTC control DataChannel connected\n";
     };
-    auto audio_playback = std::make_shared<remoe::AudioPlayback>([](const char* error) {
-        diagnostic_log().write(std::string("Audio playback: ") + error);
-    });
-    control_callbacks.on_audio_frame = [audio_playback](auto packet, std::uint32_t timestamp) {
-        audio_playback->enqueue(std::move(packet), timestamp);
-    };
+    if (options.receive_audio) {
+        auto audio_playback = std::make_shared<remoe::AudioPlayback>([](const char* error) {
+            diagnostic_log().write(std::string("Audio playback: ") + error);
+        });
+        control_callbacks.on_audio_frame = [audio_playback](auto packet, std::uint32_t timestamp) {
+            audio_playback->enqueue(std::move(packet), timestamp);
+        };
+    }
     control_callbacks.on_video_open = [] {
         diagnostic_log().write("Standard video track opened");
         std::cout << "WebRTC standard video track connected\n";
@@ -635,8 +637,8 @@ int run(const remoe::ClientOptions& options) {
         diagnostic_log().write("Low-latency video DataChannel opened");
         std::cout << "WebRTC low-latency video DataChannel connected\n";
     };
-    control_callbacks.on_binary = [state, fail, weak_network, ceiling_bps = request.bitrate_bps](
-                                      std::vector<std::uint8_t> message) {
+    control_callbacks.on_binary = [state, fail, weak_network, ceiling_bps = request.bitrate_bps,
+                                   clipboard_files = options.clipboard_files](std::vector<std::uint8_t> message) {
         const auto client_receive_us = FrameAgeTracker::now_us();
         if (message.size() >= sizeof(std::uint32_t)) {
             std::uint32_t magic = 0;
@@ -682,6 +684,7 @@ int run(const remoe::ClientOptions& options) {
             remoe::FileClipboardHeader h;
             std::memcpy(&h, message.data(), sizeof(h));
             if (h.magic == remoe::kFileClipboardMagic) {
+                if (!clipboard_files) return;
                 std::lock_guard lock(state->clipboard_mutex);
                 if (h.kind == 1) state->file_receive_sequence = GetClipboardSequenceNumber();
                 if (auto path = state->file_clipboard.receive(message)) {
@@ -1015,15 +1018,20 @@ int run(const remoe::ClientOptions& options) {
                 const DWORD current = GetClipboardSequenceNumber();
                 const DWORD previous = state->clipboard_sequence.exchange(current);
                 if (current != previous) {
-                    state->file_clipboard.cancel_send();
+                    if (options.clipboard_files) state->file_clipboard.cancel_send();
                     if (remoe::clipboard_has_files()) {
-                        if (auto path = remoe::read_clipboard_file(state->file_clipboard_log)) state->file_clipboard.offer(*path);
+                        if (options.clipboard_files) {
+                            if (auto path = remoe::read_clipboard_file(state->file_clipboard_log))
+                                state->file_clipboard.offer(*path);
+                        }
                     } else if (auto text = remoe::read_clipboard_text(); text &&
                         !send_clipboard_text(*control_channel, *text, state->outbound_clipboard_sequence++)) break;
                 }
-                if (!state->file_clipboard.pump_batch([&](auto bytes) { return control_channel->send_binary(bytes); },
-                                                       [&] { return control_channel->buffered_amount(); })) clipboard_running = false;
-                sending = state->file_clipboard.sending();
+                if (options.clipboard_files) {
+                    if (!state->file_clipboard.pump_batch([&](auto bytes) { return control_channel->send_binary(bytes); },
+                                                           [&] { return control_channel->buffered_amount(); })) clipboard_running = false;
+                    sending = state->file_clipboard.sending();
+                }
             }
             std::this_thread::sleep_for(sending ? remoe::kClipboardFileActivePoll : remoe::kClipboardFileIdlePoll);
         }

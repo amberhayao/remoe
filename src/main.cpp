@@ -4,6 +4,7 @@
 #else
 #include "dd_capture_recovery.h"
 #include "desktop_capture.h"
+#include "host_display_panel.h"
 #include "video_encoder.h"
 #endif
 #include "adaptive_stream_controller.h"
@@ -158,6 +159,7 @@ BOOL WINAPI console_handler(DWORD event) {
 struct Options {
     std::optional<std::uint32_t> output;
     std::optional<std::uint32_t> physical_display;
+    std::wstring panel_display_monitor_path;
     // Zero means the operator did not configure a server-side limit.
     std::uint32_t max_fps = 0;
     std::uint32_t max_bitrate_mbps = 0;
@@ -550,6 +552,9 @@ void print_help() {
         "  --list-displays    List active physical displays and exit; read-only, use alone\n"
         "  --display <index>  Select a physical display from that list instead of --output\n"
         "                     List again after a display topology change\n"
+#if !defined(REMOE_X264_HOST)
+        "  --display-panel   Open startup display settings before an interactive launch\n"
+#endif
         "  --max-fps <1-240>  Optional maximum client frame rate (default: unlimited)\n"
         "  --max-bitrate <Mbps> Optional maximum client bitrate (default: unlimited)\n"
         "  --signal-url <ws(s)://...> WebSocket signaling URL (account mode)\n"
@@ -585,6 +590,7 @@ Options parse_options(int argc, char** argv) {
             if (++i >= argc) throw std::runtime_error("missing value after " + std::string(arg));
             continue;
         }
+        if (arg == "--display-panel") continue; // Consumed by the startup UI.
         if (arg == "--direct") { options.direct = true; continue; }
         if (arg == "--clipboard-history") { options.clipboard_history = true; continue; }
         if (arg == "--repair") {
@@ -878,8 +884,8 @@ void release_remote_inputs(std::unordered_set<std::uint32_t>& pressed_keys,
 int run(const Options& options) {
     SetConsoleCtrlHandler(console_handler, TRUE);
     const std::uint32_t output = options.output.value_or(0);
-    std::wstring physical_monitor_path;
-    if (options.physical_display) {
+    std::wstring physical_monitor_path = options.panel_display_monitor_path;
+    if (physical_monitor_path.empty() && options.physical_display) {
         const auto displays = remoe::enumerate_physical_displays();
         physical_monitor_path = remoe::select_physical_display(displays, *options.physical_display).monitor_path;
     }
@@ -2108,6 +2114,23 @@ int main(int argc, char** argv) {
             if (argc != 2) throw std::runtime_error("--list-displays must be used on its own");
             return print_physical_displays();
         }
+        const bool display_panel = has_argument(argc, argv, "--display-panel");
+        if (display_panel) {
+#if defined(REMOE_X264_HOST)
+            throw std::runtime_error("--display-panel is available on the Desktop Duplication Host only");
+#else
+            for (const auto* incompatible : {"--output", "--check-encoder", "--repair", "--install-service",
+                                             "--uninstall-service", "--service", "--system-worker",
+                                             "--service-stop-event", "--install-firewall-rule"}) {
+                if (has_argument(argc, argv, incompatible)) {
+                    throw std::runtime_error(std::string("--display-panel cannot be combined with ") + incompatible);
+                }
+            }
+            if (remoe::is_running_as_local_system()) {
+                throw std::runtime_error("--display-panel is for an interactive Windows user only");
+            }
+#endif
+        }
         for (int index = 1; index < argc; ++index) {
             if (std::string_view(argv[index]) == "--install-firewall-rule") {
                 return install_firewall_rule();
@@ -2143,7 +2166,19 @@ int main(int argc, char** argv) {
             return remoe::run_host_service(service_worker_arguments());
         }
 
-        const Options options = parse_options(argc, argv);
+        Options options = parse_options(argc, argv);
+#if !defined(REMOE_X264_HOST)
+        if (display_panel) {
+            auto selected = remoe::show_host_display_panel(options.physical_display, options.manage_vdd,
+                options.vdd_device, options.clipboard_history);
+            if (!selected) return 0;
+            options.physical_display = selected->physical_display;
+            options.panel_display_monitor_path = std::move(selected->monitor_path);
+            options.vdd_device = std::move(selected->vdd_device);
+            options.manage_vdd = !options.vdd_device.empty();
+            options.clipboard_history = selected->clipboard_history;
+        }
+#endif
         if (system_worker) {
             if (!remoe::is_running_as_local_system()) {
                 throw std::runtime_error("the service worker is not running as LocalSystem");

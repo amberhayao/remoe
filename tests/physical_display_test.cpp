@@ -1,4 +1,5 @@
 #include "physical_display.h"
+#include "host_display_panel.h"
 
 #include <algorithm>
 #include <iostream>
@@ -75,6 +76,34 @@ void check_selection() {
     require_rejected([&] { (void)find_physical_display(original, L"panel-a"); }, "disconnected physical monitor fell back");
 }
 
+void check_panel_selection() {
+    using remoe::HostDisplayMode;
+    using remoe::PhysicalDisplay;
+    const std::vector<PhysicalDisplay> refreshed{
+        {L"other-display", L"DISPLAY3", L"same label"},
+        {L"panel-A", L"DISPLAY7", L"same label"},
+    };
+    const auto fixed = remoe::choose_host_display(HostDisplayMode::FixedPhysical, refreshed,
+        L"PANEL-a", L"unused-instance", true);
+    require(fixed.physical_display == 1u && fixed.monitor_path == L"panel-A" &&
+            fixed.vdd_device.empty() && fixed.clipboard_history,
+            "A reordered list changed the pinned monitor or leaked a virtual choice");
+    require_rejected([&] { (void)remoe::choose_host_display(HostDisplayMode::FixedPhysical,
+        refreshed, L"disconnected-panel", {}, false); }, "A missing pinned display fell back");
+    const auto automatic = remoe::choose_host_display(HostDisplayMode::Automatic, {},
+        fixed.monitor_path, L"unused-instance", false);
+    require(!automatic.physical_display && automatic.monitor_path.empty() &&
+            automatic.vdd_device.empty() && !automatic.clipboard_history,
+            "Switching back to automatic retained another mode or history");
+    const auto virtual_display = remoe::choose_host_display(HostDisplayMode::ManageVirtual,
+        refreshed, fixed.monitor_path, L"instance-fixture", false);
+    require(!virtual_display.physical_display && virtual_display.monitor_path.empty() &&
+            virtual_display.vdd_device == L"instance-fixture" && !virtual_display.clipboard_history,
+            "Virtual management retained the fixed physical selection");
+    require_rejected([&] { (void)remoe::choose_host_display(HostDisplayMode::ManageVirtual,
+        {}, {}, {}, true); }, "Virtual management without a selected instance was accepted");
+}
+
 void check_index_parsing() {
     using remoe::parse_physical_display_index;
     require(parse_physical_display_index("0") == 0, "first display must be selectable");
@@ -91,6 +120,7 @@ int main() {
     try {
         check_physical_path_filter();
         check_selection();
+        check_panel_selection();
         check_index_parsing();
         return 0;
     } catch (const std::exception& error) {

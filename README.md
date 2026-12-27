@@ -219,6 +219,9 @@ LocalSystem 服务模式，而不是仅添加 `--admin`。
 |---|---:|---|
 | `--signal-url` | 必填 | WSS 信令服务基础 URL；host 会注册到账号设备列表 |
 | `--output` | `0` | 显示器索引（跨所有 DXGI adapter 顺序编号） |
+| `--list-displays` | 关闭 | 单独使用，列出当前活动实体屏后退出 |
+| `--display <index>` | 不固定 | 固定到 `--list-displays` 中的实体屏，不能与 `--output` 一起使用 |
+| `--display-panel` | 关闭 | DD 主机以前台方式启动前，显示启动设置 |
 | `--max-fps` | 不限制 | 可选的 client 最大帧率 |
 | `--max-bitrate` | 不限制 | 可选的 client 最大 CBR 码率，单位 Mbps |
 | `--admin` | 关闭 | 通过 UAC `runas` 重新启动为管理员进程 |
@@ -227,6 +230,16 @@ LocalSystem 服务模式，而不是仅添加 `--admin`。
 | `--legacy-invite` | 关闭 | 兼容模式：自动生成并打印匿名邀请 URL |
 | `--install-service` | 关闭 | 注册并启动自动启动的 LocalSystem Host 服务；其余参数保存到服务配置 |
 | `--uninstall-service` | 关闭 | 停止并删除 LocalSystem Host 服务 |
+
+给平常的前台启动命令加 `--display-panel`（仍使用原有连接参数），可选**自动、不固定屏幕**、
+**固定当前活动实体屏**或**管理已安装的虚拟显示适配器**。固定目标支持刷新，已拔掉的目标不会
+自动换成另一块屏；虚拟屏管理须填设备管理器中该已装适配器的「设备实例路径」，仍需满足既有
+设备和权限校验。切回自动不会管理虚拟适配器。面板不能与 `--output` 或服务管理参数一起使用；
+取消不启动主机，不修改已运行的主机。
+
+启动设置也能选择是否记录这台电脑的剪贴板历史：仅当前 Windows 用户的前台主机，普通文本在本机
+加密保存，无连接时也会记录，只有支持此功能的客户端主动请求才会接收。不影响普通会话内的手动
+剪贴板同步；不勾选则下次启动不再记录或分享历史，不会删除已保存的记录。
 
 ### LocalSystem 服务与锁屏/安全桌面
 
@@ -306,6 +319,9 @@ WebRTC 会为 ICE 使用本机随机 UDP 端口；Windows Defender Firewall 首�
 `--bitrate` 设置编码目标上限，不能同时指定 `--quality`。两端都更新后可自动协商纠错与动态分辨率，
 无需升级信令服务。网络不稳时画面可能变模糊，恢复清晰度也需要时间。
 详见[弱网模式的实测结果与已知限制](docs/windows-client-weak-network.md)。
+
+启动器的 **接收声音** 和 **允许单文件收发** 分别控制本次连接，默认不勾选；不影响文本剪贴板。
+声音须主机支持 Opus，文件收发须对端支持单文件协议。直接通过命令行提供连接地址时保留原行为。
 
 原生 Client 获得的长期 refresh token 使用当前 Windows 用户的 DPAPI 加密，保存在
 `%LOCALAPPDATA%\remoe\client-identity.bin`。短期 access token 只保存在内存；点击“退出登录”会撤销

@@ -206,6 +206,9 @@ target_compile_options(remoe_physical_display PRIVATE $<$<CXX_COMPILER_ID:MSVC>:
 target_link_libraries(remoe_physical_display PRIVATE user32)
 
 add_executable(remoe_host
+    src/host_display_panel.cpp
+    src/host_display_panel.h
+    src/host_display_panel.rc
     src/text_input.cpp
     src/text_input.h
     src/remoe.rc

@@ -1,0 +1,22 @@
+#include <windows.h>
+#include "resource.h"
+#pragma code_page(65001)
+
+IDD_HOST_DISPLAY_PANEL DIALOGEX 0, 0, 300, 204
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "remoe 主机 - 启动设置"
+FONT 9, "Segoe UI"
+BEGIN
+    CONTROL "自动（不固定屏幕、不管理虚拟屏）(&A)", IDC_HOST_DISPLAY_AUTO, "Button", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 12, 12, 276, 12
+    CONTROL "固定到当前活动实体屏(&F)", IDC_HOST_DISPLAY_FIXED, "Button", BS_AUTORADIOBUTTON, 12, 29, 276, 12
+    CONTROL "管理已安装的虚拟显示适配器(&V)", IDC_HOST_DISPLAY_VIRTUAL, "Button", BS_AUTORADIOBUTTON, 12, 46, 276, 12
+    LTEXT "当前活动实体屏：", -1, 12, 66, 276, 10, WS_GROUP
+    COMBOBOX IDC_HOST_DISPLAY_LIST, 12, 78, 223, 72, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "刷新(&R)", IDC_HOST_DISPLAY_REFRESH, 241, 77, 47, 15
+    LTEXT "虚拟适配器的设备实例路径（设备管理器 → 详细信息）：", -1, 12, 102, 276, 10
+    EDITTEXT IDC_HOST_VDD_DEVICE, 12, 115, 276, 14, ES_AUTOHSCROLL
+    CONTROL "记录电脑剪贴板历史（仅当前 Windows 用户）(&H)", IDC_HOST_CLIP_HISTORY, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 140, 276, 12
+    LTEXT "无连接时也在本机记录普通文本；兼容客户端须主动请求。关闭不删除旧记录，不影响普通剪贴板同步。", -1, 12, 155, 276, 22
+    DEFPUSHBUTTON "启动主机(&S)", IDOK, 178, 182, 53, 14
+    PUSHBUTTON "取消", IDCANCEL, 236, 182, 52, 14
+END
