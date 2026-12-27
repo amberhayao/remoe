@@ -37,6 +37,15 @@ struct PhysicalDisplay {
                                                           const std::wstring& instance);
 
 namespace display_detail {
+
+// Initialization and access-loss recovery must resolve the same kind of target.
+inline std::wstring resolve_capture_source(const std::wstring& path, const std::wstring& instance,
+        decltype(&resolve_physical_display_source) physical = resolve_physical_display_source,
+        decltype(&resolve_virtual_display_source) managed = resolve_virtual_display_source) {
+    if (path.empty()) return {};
+    return instance.empty() ? physical(path) : managed(path, instance);
+}
+
 [[nodiscard]] bool is_active_physical_path(const DISPLAYCONFIG_PATH_INFO& path) noexcept;
 [[nodiscard]] bool same_display_name(const wchar_t* a, const wchar_t* b) noexcept;
 void normalize_physical_displays(std::vector<PhysicalDisplay>& displays);

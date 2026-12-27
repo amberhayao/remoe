@@ -78,6 +78,7 @@ import top.ozaoza.remoe.protocol.InputType as RemoteInputType
 import top.ozaoza.remoe.protocol.RemoteInputEvent
 import top.ozaoza.remoe.protocol.SessionExtension
 import top.ozaoza.remoe.protocol.DisplayCatalog
+import top.ozaoza.remoe.protocol.DisplayTarget
 import top.ozaoza.remoe.protocol.SessionDisplayCodec
 import top.ozaoza.remoe.protocol.StreamHeader
 import top.ozaoza.remoe.protocol.VideoRateControl
@@ -152,6 +153,7 @@ class MainActivity : ComponentActivity() {
         val target: SessionResumePolicy.Desktop,
         val width: Int,
         val height: Int,
+        val display: DisplayTarget?,
         val snapshot: ViewportTransform.Snapshot,
     )
     private var reconnectViewport: ReconnectViewport? = null
@@ -519,7 +521,7 @@ class MainActivity : ComponentActivity() {
                 typeface = Typeface.DEFAULT_BOLD
             }, matchWrap(top = 30))
             addView(textView(12f, Color.rgb(145, 154, 170)).apply {
-                text = "与 Web 端一致；固定质量模式下数值越小画质越高"
+                text = "固定质量仅使用 AV1；数值越小画质越高"
             }, matchWrap(top = 4))
             addView(videoSettings, matchWrap(top = 10))
             addView(secondaryButton("开发工具").apply {
@@ -977,6 +979,7 @@ class MainActivity : ComponentActivity() {
     ) {
         sessionVideoSettings = videoSettings
         val config = videoSettings.toClientConfig()
+        val videoCodecPreference = sessionSettings.load().videoCodecPreference
         videoSettingsStore.save(videoSettings)
         diagnosticsView.text = "log: ${app.diagnosticLog.path()}"
         updateConnectionControls(busy = true)
@@ -1000,6 +1003,7 @@ class MainActivity : ComponentActivity() {
                             invite = invite,
                             clientConfig = config,
                             audioBitrateKbps = videoSettings.audioBitrateKbps,
+                            videoCodecPreference = videoCodecPreference,
                             diagnostics = app.diagnosticLog,
                             observer = sessionObserver(generation),
                         )
@@ -1195,6 +1199,9 @@ class MainActivity : ComponentActivity() {
             if (catalog.generation != renderedDisplayGeneration) {
                 touchController?.cancel()
                 remoteTouchLayer.breakTextMirror()
+                reconnectViewport = null
+            } else {
+                restoreViewportAfterReconnect()
             }
             val autoOpen = getPreferences(MODE_PRIVATE).getBoolean("auto_virtual_display", false)
             if (autoOpen && !autoVirtualRequested && catalog.canOpenVirtual &&
@@ -1242,8 +1249,11 @@ class MainActivity : ComponentActivity() {
         val target = sessionPolicy.desktop()?.takeIf { nativeSessionStore.isCurrent(it.account) } ?: return null
         val header = streamHeader
         if (header != null && renderer?.frameHealth?.hasDrawn() == true) {
+            val catalog = session?.displayCatalog()
+            if (catalog != null && (catalog.currentTarget == null || catalog.generation != renderedDisplayGeneration)) return null
+            if (catalog == null && session?.supportsExtension(SessionExtension.DISPLAYS) == true) return null
             val snapshot = touchController?.snapshotViewport()
-            if (snapshot != null) return ReconnectViewport(target, header.width, header.height, snapshot)
+            if (snapshot != null) return ReconnectViewport(target, header.width, header.height, catalog?.currentTarget, snapshot)
         }
         return reconnectViewport?.takeIf { it.target.matches(target) }
     }
@@ -1251,7 +1261,10 @@ class MainActivity : ComponentActivity() {
     private fun restoreViewportAfterReconnect() {
         val saved = reconnectViewport ?: return
         val header = streamHeader ?: return
-        if (!saved.target.matches(sessionPolicy.desktop()) || !nativeSessionStore.isCurrent(saved.target.account) ||
+        val catalog = session?.displayCatalog()
+        if (catalog == null && session?.supportsExtension(SessionExtension.DISPLAYS) == true) return
+        if (catalog?.currentTarget != saved.display || (catalog != null && catalog.currentTarget == null) ||
+            !saved.target.matches(sessionPolicy.desktop()) || !nativeSessionStore.isCurrent(saved.target.account) ||
             header.width != saved.width || header.height != saved.height
         ) {
             reconnectViewport = null

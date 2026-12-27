@@ -14,6 +14,17 @@ class SessionDisplayTest {
                 1, 1, 9, 1920, 1080, 1, 1280, 720).forEach { putInt(it) }
         }.array()
 
+    @Test fun viewportFollowsTheActiveTargetNotItsSizeOrListPosition() {
+        val first = SessionDisplayCodec.catalog(catalog())!!
+        val saved = first.currentTarget!!
+        val other = saved.copy(id = saved.id + 1)
+        val refreshed = first.copy(token = 8, targets = listOf(other, saved))
+        assertEquals(saved, refreshed.currentTarget)
+        assertNotEquals(saved, refreshed.copy(active = other.id).currentTarget)
+        assertNull(refreshed.copy(active = 0).currentTarget)
+        assertNotEquals(saved, first.copy(targets = listOf(saved.copy(virtual = false))).currentTarget)
+    }
+
     @Test fun catalogMatchesHostFixtureAndChecksLengths() {
         val wire = catalog()
         val decoded = SessionDisplayCodec.catalog(wire)!!

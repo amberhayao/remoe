@@ -1,5 +1,7 @@
 #pragma once
 
+#include "video_codec.h"
+
 #include "opus_bitrate.h"
 #include "session_extension.h"
 #include <chrono>
@@ -31,10 +33,7 @@ public:
         Answerer,
     };
 
-    enum class VideoCodec {
-        H264,
-        AV1,
-    };
+    using VideoCodec = remoe::VideoCodec;
 
     enum class VideoDirection {
         Disabled,
@@ -76,6 +75,7 @@ public:
         std::string video_data_channel_label = "remoe-video";
         VideoDirection video_direction = VideoDirection::Disabled;
         VideoCodec video_codec = VideoCodec::H264;
+        std::optional<std::vector<VideoCodec>> video_codecs;
         // Optional host-to-client Opus RTP track, independent of video.
         VideoDirection audio_direction = VideoDirection::Disabled;
         std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate;
@@ -183,6 +183,7 @@ public:
     void start();
 
     void set_remote_description(std::string_view sdp, std::string_view type);
+    [[nodiscard]] VideoCodec negotiated_video_codec() const noexcept;
     void add_remote_candidate(std::string_view candidate, std::string_view mid);
 
     // Returns true when the message was accepted. libdatachannel may queue it

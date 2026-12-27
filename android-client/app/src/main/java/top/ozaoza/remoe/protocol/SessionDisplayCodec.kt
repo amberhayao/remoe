@@ -15,7 +15,9 @@ data class DisplayCatalog(
     val encoded: DisplayMode,
     val targets: List<DisplayTarget>,
     val modes: List<DisplayMode>,
-)
+) {
+    internal val currentTarget get() = targets.singleOrNull { it.id == active }
+}
 
 /** RDSP: optional display controls, independent of StreamHeader and client flags. */
 internal object SessionDisplayCodec {

@@ -1,4 +1,5 @@
 #include "video_encoder.h"
+#include "h264_profile.h"
 
 #include "NvEncoder/NvEncoderD3D11.h"
 
@@ -47,30 +48,40 @@ bool is_key_picture(NV_ENC_PIC_TYPE type) {
            type == NV_ENC_PIC_TYPE_SWITCH;
 }
 
-std::vector<EncodedVideoFrame> convert_packets(std::vector<NvEncOutputFrame>& packets) {
+std::vector<EncodedVideoFrame> convert_packets(VideoCodec codec, std::vector<NvEncOutputFrame>& packets) {
     std::vector<EncodedVideoFrame> frames;
     frames.reserve(packets.size());
     for (auto& packet : packets) {
-        const auto av1 = unwrap_av1_ivf(packet.frame);
+        const auto payload = codec == VideoCodec::AV1 ? unwrap_av1_ivf(packet.frame) :
+            std::span<const std::uint8_t>(packet.frame);
         EncodedVideoFrame frame;
-        frame.data.assign(av1.begin(), av1.end());
+        frame.data.assign(payload.begin(), payload.end());
         frame.key_frame = is_key_picture(packet.pictureType);
         frames.push_back(std::move(frame));
     }
     return frames;
 }
 
-class NvencAv1Encoder final : public Av1Encoder {
+GUID codec_guid(VideoCodec codec) {
+    switch (codec) {
+    case VideoCodec::AV1: return NV_ENC_CODEC_AV1_GUID;
+    case VideoCodec::H265: return NV_ENC_CODEC_HEVC_GUID;
+    case VideoCodec::H264: return NV_ENC_CODEC_H264_GUID;
+    }
+    throw std::invalid_argument("Unsupported NVENC codec");
+}
+
+class NvencEncoder final : public VideoEncoder {
 public:
-    NvencAv1Encoder(ID3D11Device* device, std::uint32_t width, std::uint32_t height,
+    NvencEncoder(VideoCodec codec, ID3D11Device* device, std::uint32_t width, std::uint32_t height,
                     std::uint32_t fps, std::uint32_t bitrate_bps,
                     protocol::VideoRateControl rate_control, std::uint32_t quality)
-        : device_(device), encoder_(device, width, height, NV_ENC_BUFFER_FORMAT_ARGB, 0),
+        : codec_(codec), device_(device), encoder_(device, width, height, NV_ENC_BUFFER_FORMAT_ARGB, 0),
           fps_(fps), bitrate_bps_(bitrate_bps), rate_control_(rate_control) {
         NV_ENC_INITIALIZE_PARAMS init{NV_ENC_INITIALIZE_PARAMS_VER};
         NV_ENC_CONFIG config{NV_ENC_CONFIG_VER};
         init.encodeConfig = &config;
-        encoder_.CreateDefaultEncoderParams(&init, NV_ENC_CODEC_AV1_GUID,
+        encoder_.CreateDefaultEncoderParams(&init, codec_guid(codec_),
                                             NV_ENC_PRESET_P1_GUID,
                                             NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
         init.frameRateNum = fps;
@@ -91,12 +102,34 @@ public:
             init.encodeConfig->rcParams.vbvInitialDelay =
                 init.encodeConfig->rcParams.vbvBufferSize;
         }
-        init.encodeConfig->encodeCodecConfig.av1Config.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-        init.encodeConfig->encodeCodecConfig.av1Config.repeatSeqHdr = 1;
+        switch (codec_) {
+        case VideoCodec::AV1:
+            config.encodeCodecConfig.av1Config.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+            config.encodeCodecConfig.av1Config.repeatSeqHdr = 1;
+            break;
+        case VideoCodec::H265:
+            config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+            config.encodeCodecConfig.hevcConfig.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+            config.encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
+            break;
+        case VideoCodec::H264:
+            config.profileGUID = NV_ENC_H264_PROFILE_BASELINE_GUID;
+            config.encodeCodecConfig.h264Config.entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC;
+            config.encodeCodecConfig.h264Config.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+            config.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
+            break;
+        }
         encoder_.CreateEncoder(&init);
+        if (codec_ == VideoCodec::H264) {
+            std::vector<std::uint8_t> sequence;
+            encoder_.GetSequenceParams(sequence);
+            profile_level_id_ = h264_profile_level_id(sequence);
+            if (!h264_constrained_baseline(profile_level_id_))
+                throw std::runtime_error("NVENC H.264 did not produce a constrained-baseline SPS");
+        }
     }
 
-    ~NvencAv1Encoder() override {
+    ~NvencEncoder() override {
         try {
             encoder_.DestroyEncoder();
         } catch (...) {
@@ -119,13 +152,13 @@ public:
         }
         std::vector<NvEncOutputFrame> packets;
         encoder_.EncodeFrame(packets, &picture);
-        return convert_packets(packets);
+        return convert_packets(codec_, packets);
     }
 
     std::vector<EncodedVideoFrame> drain() override {
         std::vector<NvEncOutputFrame> packets;
         encoder_.EndEncode(packets);
-        return convert_packets(packets);
+        return convert_packets(codec_, packets);
     }
 
     bool reconfigure_bitrate(std::uint32_t bitrate_bps) override {
@@ -155,9 +188,19 @@ public:
         return true;
     }
 
-    std::string_view name() const noexcept override { return "NVIDIA NVENC hardware AV1"; }
+    std::string_view name() const noexcept override {
+        switch (codec_) {
+        case VideoCodec::AV1: return "NVIDIA NVENC hardware AV1";
+        case VideoCodec::H265: return "NVIDIA NVENC hardware H.265";
+        case VideoCodec::H264: return "NVIDIA NVENC hardware H.264";
+        }
+        return {};
+    }
+    std::uint32_t profile_level_id() const noexcept override { return profile_level_id_; }
 
 private:
+    VideoCodec codec_;
+    std::uint32_t profile_level_id_ = 0;
     ID3D11Device* device_;
     NvEncoderD3D11 encoder_;
     std::uint32_t fps_ = 0;
@@ -167,12 +210,12 @@ private:
 
 } // namespace
 
-std::unique_ptr<Av1Encoder> create_nvenc_av1_encoder(
-    ID3D11Device* device, std::uint32_t width, std::uint32_t height,
+std::unique_ptr<VideoEncoder> create_nvenc_encoder(
+    VideoCodec codec, ID3D11Device* device, std::uint32_t width, std::uint32_t height,
     std::uint32_t fps, std::uint32_t bitrate_bps,
     protocol::VideoRateControl rate_control, std::uint32_t quality) {
-    return std::make_unique<NvencAv1Encoder>(
-        device, width, height, fps, bitrate_bps, rate_control, quality);
+    return std::make_unique<NvencEncoder>(
+        codec, device, width, height, fps, bitrate_bps, rate_control, quality);
 }
 
 } // namespace remoe

@@ -141,7 +141,7 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_tcp(
     WebRtcTransport::Role role, WebRtcTcpBootstrapIo io,
     WebRtcTransport::Callbacks callbacks, std::chrono::milliseconds timeout,
     std::vector<std::string> ice_servers,
-    std::optional<WebRtcTransport::VideoCodec> video_codec, std::uint32_t audio_bitrate_bps) {
+    std::optional<VideoCodecs> video_codec, std::uint32_t audio_bitrate_bps) {
     if (!io.send_all || !io.receive_all) {
         throw std::invalid_argument("WebRTC TCP bootstrap requires send and receive functions");
     }
@@ -253,7 +253,8 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_tcp(
             : (state->application_callbacks.on_audio_frame
                 ? WebRtcTransport::VideoDirection::ReceiveOnly
                 : WebRtcTransport::VideoDirection::Disabled);
-        configuration.video_codec = *video_codec;
+        configuration.video_codec = video_codec->legacy;
+        configuration.video_codecs = std::move(video_codec->candidates);
         configuration.video_direction = role == WebRtcTransport::Role::Offerer
             ? WebRtcTransport::VideoDirection::ReceiveOnly
             : WebRtcTransport::VideoDirection::SendOnly;

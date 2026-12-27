@@ -42,6 +42,20 @@ Microsoft::WRL::ComPtr<IDXGIAdapter1> find_intel_adapter(IDXGIFactory2* factory)
     throw IntelGraphicsAdapterNotFound();
 }
 
+Microsoft::WRL::ComPtr<ID3D11Device> create_intel_video_device(IDXGIFactory2* factory) {
+    const auto adapter = find_intel_adapter(factory);
+    constexpr D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
+    };
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    check_hr(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                               D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                               levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                               &device, nullptr, nullptr), "D3D11CreateDevice(Intel)");
+    return device;
+}
+
 RECT fitted_video_rectangle(std::uint32_t input_width, std::uint32_t input_height,
                             std::uint32_t output_width, std::uint32_t output_height) {
     RECT destination{0, 0, static_cast<LONG>(output_width), static_cast<LONG>(output_height)};
@@ -64,8 +78,8 @@ RECT fitted_video_rectangle(std::uint32_t input_width, std::uint32_t input_heigh
 
 } // namespace
 
-VideoWindow::VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_network)
-    : weak_network_(weak_network) {
+VideoWindow::VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_network, VideoCodec codec)
+    : weak_network_(weak_network), codec_(codec) {
     video_width_ = width;
     video_height_ = height;
     HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -119,21 +133,17 @@ VideoWindow::~VideoWindow() {
     if (window_ && IsWindow(window_)) DestroyWindow(window_);
 }
 
+Microsoft::WRL::ComPtr<ID3D11Device> VideoWindow::create_probe_device() {
+    Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
+    check_hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
+    return create_intel_video_device(factory.Get());
+}
+
 void VideoWindow::create_device_and_swapchain(std::uint32_t width, std::uint32_t height) {
     Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
     check_hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
-    const auto adapter = find_intel_adapter(factory.Get());
-
-    constexpr D3D_FEATURE_LEVEL levels[] = {
-        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
-    };
-    D3D_FEATURE_LEVEL selected{};
-    check_hr(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                               D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                               levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-                               &device_, &selected, &context_),
-             "D3D11CreateDevice(Intel)");
+    device_ = create_intel_video_device(factory.Get());
+    device_->GetImmediateContext(&context_);
 
     Microsoft::WRL::ComPtr<ID3D10Multithread> multithread;
     if (SUCCEEDED(context_.As(&multithread))) multithread->SetMultithreadProtected(TRUE);
@@ -398,15 +408,16 @@ void VideoWindow::update_transfer_statistics(double video_mbps,
 
 void VideoWindow::refresh_title() noexcept {
     if (!running_ || !window_) return;
+    const wchar_t* codec = codec_ == VideoCodec::H265 ? L"H.265" : codec_ == VideoCodec::H264 ? L"H.264" : L"AV1";
     wchar_t mode[144]{};
     if (weak_network_) {
         const auto target_bps = host_target_bps_.load();
         if (!rtp_received_) {
-            swprintf_s(mode, L" | Weak network: waiting for AV1 RTP (try Low latency if unavailable)");
+            swprintf_s(mode, L" | Weak network: waiting for %ls RTP (try Low latency if unavailable)", codec);
         } else if (!target_bps) {
-            swprintf_s(mode, L" | AV1 RTP: no Host rate report (adaptation unconfirmed)");
+            swprintf_s(mode, L" | %ls RTP: no Host rate report (adaptation unconfirmed)", codec);
         } else {
-            swprintf_s(mode, L" | AV1 RTP: last Host target %.2f Mbps%ls", target_bps / 1'000'000.0,
+            swprintf_s(mode, L" | %ls RTP: last Host target %.2f Mbps%ls", codec, target_bps / 1'000'000.0,
                        host_target_changed_ ? L"" : L" (adaptation unconfirmed)");
         }
     }
@@ -414,8 +425,8 @@ void VideoWindow::refresh_title() noexcept {
     if (const auto us = host_encode_time_us_.load())
         swprintf_s(encode, L" | Host encode %.2f ms", us / 1000.0);
     wchar_t title[320]{};
-    swprintf_s(title, L"remoe client%ls | %lsAV1 %.2f Mbps | Network %.2f MB/s | Age +%.1f ms%ls",
-               mode, weak_network_ ? L"Received " : L"", video_mbps_.load(),
+    swprintf_s(title, L"remoe client%ls | %ls%ls %.2f Mbps | Network %.2f MB/s | Age +%.1f ms%ls",
+               mode, weak_network_ ? L"Received " : L"", codec, video_mbps_.load(),
                network_mb_per_second_.load(), frame_age_ms_.load(), encode);
     SetWindowTextW(window_, title);
 }

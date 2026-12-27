@@ -22,7 +22,6 @@ public:
     DesktopCapture& operator=(const DesktopCapture&) = delete;
 
     [[nodiscard]] std::wstring source_name() const;
-    void release_duplication();
     [[nodiscard]] ID3D11Device* device() const noexcept { return device_.Get(); }
     [[nodiscard]] ID3D11DeviceContext* context() const noexcept { return context_.Get(); }
     [[nodiscard]] std::uint32_t width() const noexcept { return width_; }

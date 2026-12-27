@@ -2,6 +2,7 @@
 
 #include "protocol.h"
 #include "presentation_gate.h"
+#include "video_codec.h"
 
 #include <Windows.h>
 #include <d3d11.h>
@@ -24,7 +25,9 @@ public:
 
 class VideoWindow {
 public:
-    VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_network = false);
+    VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_network = false,
+                VideoCodec codec = VideoCodec::AV1);
+    static Microsoft::WRL::ComPtr<ID3D11Device> create_probe_device();
     ~VideoWindow();
 
     VideoWindow(const VideoWindow&) = delete;
@@ -69,6 +72,7 @@ private:
     std::atomic_bool running_{true};
     const char* loop_exit_reason_ = "not started";
     const bool weak_network_ = false;
+    const VideoCodec codec_ = VideoCodec::AV1;
     std::atomic_bool rtp_received_{false};
     std::atomic_uint32_t host_target_bps_{0};
     std::atomic_bool host_target_changed_{false};

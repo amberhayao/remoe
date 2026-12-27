@@ -22,6 +22,7 @@ constexpr std::uint16_t kStreamStatusV12Version = 12;
 constexpr char kStreamStatusV12Attribute[] = "x-remoe-stream-status:12";
 constexpr std::uint32_t kCodecAv1 = 0x31305641;   // "AV01"
 constexpr std::uint32_t kCodecH264 = 0x34363248;  // "H264"
+constexpr std::uint32_t kCodecH265 = 0x35363248;  // "H265"
 constexpr std::size_t kMaxClipboardTextSize = 1024 * 1024;
 constexpr std::size_t kMaxTextInputSize = 4096;
 constexpr std::size_t kVideoChunkPayloadSize = 16 * 1024;

@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <random>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace remoe::display_session {
@@ -18,6 +21,21 @@ inline constexpr std::size_t max_rows = 64;
 enum class Op : std::uint8_t { List = 1, Select, OpenVirtual, ResizeVirtual, Resume, Arm, Catalog = 128, Resumed };
 enum class Result : std::uint32_t { Ok, Unavailable, Failed };
 inline constexpr std::uint16_t locked = 1, can_open_virtual = 2, can_resize_virtual = 4;
+
+// Keep opaque ids stable across catalog refreshes and reconnects in this host.
+// A different monitor with identical dimensions is not the same viewport.
+class TargetIds {
+public:
+    std::uint32_t get(const std::wstring& monitor_path) {
+        if (const auto found = ids_.find(monitor_path); found != ids_.end()) return found->second;
+        if (!next_) next_ = 1u + (std::random_device{}() & 0x3fffffffu);
+        return ids_.emplace(monitor_path, next_++).first->second;
+    }
+
+private:
+    std::map<std::wstring, std::uint32_t> ids_;
+    std::uint32_t next_ = 0;
+};
 
 struct Request {
     Op op;

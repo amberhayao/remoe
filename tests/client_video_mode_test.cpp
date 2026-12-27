@@ -1,4 +1,5 @@
 #include "client_options.h"
+#include "h264_profile.h"
 #include "direct_connection.h"
 #include "opus_audio.h"
 #include "video_chunk_assembler.h"
@@ -86,6 +87,21 @@ void test_modes() {
             rejects({"--quality", "23", "--video-mode", "weak-network"}, "CBR only") &&
             rejects({"--video-mode", "rtp"}, "must be low-latency or weak-network"),
             "Invalid mode or conflict accepted");
+    using Codec = remoe::VideoCodec;
+    using Preference = remoe::ClientCodecPreference;
+    const std::array decodable{Codec::H264, Codec::AV1, Codec::H265};
+    require(remoe::client_video_codecs(Preference::Automatic, decodable).candidates ==
+                std::vector{Codec::AV1, Codec::H265, Codec::H264}, "Unexpected auto codec order");
+    require(parse({"--video-mode", "weak-network", "--video-codec", "h265"}).codec_preference == Preference::H265 &&
+            remoe::client_video_codecs(Preference::H265, decodable).candidates ==
+                std::vector{Codec::H265, Codec::AV1, Codec::H264}, "Requested codec not first with fallback");
+    require(!remoe::client_video_codecs(Preference::Legacy, {}).candidates &&
+            remoe::client_video_codecs(Preference::Legacy, {}).legacy == Codec::AV1, "Legacy codec changed");
+    require(rejects({"--video-codec", "h264"}, "requires --video-mode weak-network"), "Codec accepted in DataChannel mode");
+    bool unavailable = false;
+    try { (void)remoe::client_video_codecs(Preference::H265, std::array{Codec::AV1}); }
+    catch (const std::runtime_error&) { unavailable = true; }
+    require(unavailable, "Undecodable preferred codec accepted");
 }
 
 void test_host_rate() {
@@ -322,8 +338,14 @@ int main(int argc, char** argv) {
     try {
         test_modes();
         test_host_rate();
+        constexpr std::array<std::uint8_t, 12> sps{0, 0, 1, 0x68, 0x12, 0, 0, 0, 1, 0x67, 0x42, 0xe0};
+        require(remoe::h264_profile_level_id(sps) == 0, "Truncated SPS was accepted");
+        constexpr std::array<std::uint8_t, 8> valid_sps{0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f};
+        const auto profile = remoe::h264_profile_level_id(valid_sps);
+        require(profile == 0x42e01f && remoe::h264_constrained_baseline(profile) &&
+                !remoe::h264_constrained_baseline(0x64001f), "Unexpected H.264 SDP profile detection");
         if (argc == 2 && std::string_view(argv[1]) == "--options-only") {
-            std::cout << "Client mode, clipboard flags, quality preferences and Host rate model passed\n";
+            std::cout << "Client codec, mode, clipboard, profile and Host rate options passed\n";
             return 0;
         }
         // WebSocket bootstrap derives STUN from the signal host on UDP 3478.

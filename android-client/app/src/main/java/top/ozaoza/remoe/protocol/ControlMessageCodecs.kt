@@ -100,7 +100,7 @@ object StreamHeaderCodec {
             throw ProtocolException("invalid StreamHeader dimensions, frame rate, or bitrate")
         }
         val profileValid = when (value.codec) {
-            VideoCodec.AV1 -> value.codecProfile == 0
+            VideoCodec.AV1, VideoCodec.H265 -> value.codecProfile == 0
             VideoCodec.H264 -> value.codecProfile in 1..0x00ff_ffff
         }
         val rateControlValid = when (value.rateControl) {

@@ -1053,6 +1053,26 @@ int run(const Options& options) {
         }
     }
     const bool clipboard_history_available = clipboard_history != nullptr;
+
+#if defined(REMOE_X264_HOST)
+    const remoe::VideoCodecs host_codecs{remoe::VideoCodec::H264, {remoe::VideoCodec::H264}};
+#else
+    remoe::VideoCodecs host_codecs{remoe::VideoCodec::AV1, {}};
+    // Test encoder initialization on this capture device before offering a fallback.
+    // Legacy clients still use the original AV1 path, even if a probe fails.
+    for (const auto codec : {remoe::VideoCodec::AV1, remoe::VideoCodec::H265, remoe::VideoCodec::H264}) {
+        try {
+            auto probe = remoe::create_hardware_video_encoder(codec, capture->device(), 1280, 720, 30, 8'000'000);
+            host_codecs.candidates->push_back(codec);
+        } catch (const std::exception& error) {
+            std::cerr << remoe::video_codec_name(codec) << " encoder unavailable for RTP negotiation: "
+                      << error.what() << '\n';
+        }
+    }
+#endif
+#if !defined(REMOE_X264_HOST)
+    remoe::display_session::TargetIds display_ids;
+#endif
     const auto epoch = Clock::now();
     bool first_registration = true;
     bool invite_printed = false;
@@ -1467,32 +1487,17 @@ int run(const Options& options) {
             if (options.direct) {
                 std::cout << "Waiting for authenticated direct client...\n" << std::flush;
                 control_channel = direct_listener->accept(direct_key, std::move(control_callbacks),
-                    [] { return !g_running.load(); },
-#if defined(REMOE_X264_HOST)
-                    remoe::WebRtcTransport::VideoCodec::H264);
-#else
-                    remoe::WebRtcTransport::VideoCodec::AV1);
-#endif
+                    [] { return !g_running.load(); }, host_codecs);
             } else if (options.legacy_invite) {
                 control_channel = remoe::establish_webrtc_over_websocket(
                     remoe::WebRtcTransport::Role::Answerer, signaling_invite,
                     std::move(control_callbacks), (std::chrono::milliseconds::max)(),
-                    [] { return !g_running.load(); }, std::move(on_registered),
-#if defined(REMOE_X264_HOST)
-                    remoe::WebRtcTransport::VideoCodec::H264);
-#else
-                    remoe::WebRtcTransport::VideoCodec::AV1);
-#endif
+                    [] { return !g_running.load(); }, std::move(on_registered), host_codecs);
             } else {
                 control_channel = remoe::establish_managed_host_webrtc(
                     options.signaling_url, *host_identity, std::move(control_callbacks),
                     (std::chrono::milliseconds::max)(),
-                    [] { return !g_running.load(); }, std::move(on_registered),
-#if defined(REMOE_X264_HOST)
-                    remoe::WebRtcTransport::VideoCodec::H264);
-#else
-                    remoe::WebRtcTransport::VideoCodec::AV1);
-#endif
+                    [] { return !g_running.load(); }, std::move(on_registered), host_codecs);
             }
             active_transport = control_channel.get();
         } catch (const std::exception& error) {
@@ -1525,6 +1530,14 @@ int run(const Options& options) {
         }
         const bool low_latency_video =
             (request.flags & remoe::protocol::kClientLowLatencyVideo) != 0;
+        const auto video_codec = control_channel->negotiated_video_codec();
+        if ((low_latency_video && video_codec != host_codecs.legacy) ||
+            (settings.rate_control == remoe::protocol::VideoRateControl::FixedQuality &&
+             video_codec != remoe::VideoCodec::AV1)) {
+            std::cerr << "Requested video mode is not supported with " << remoe::video_codec_name(video_codec) << '\n';
+            control_channel->close();
+            continue;
+        }
         if (low_latency_video) {
             std::unique_lock lock(handshake.mutex);
             while (g_running && session_running && !handshake.video_data_open) {
@@ -1596,16 +1609,27 @@ int run(const Options& options) {
         auto resolution_budget = settings.bitrate_bps;
 #endif
 
+        const auto create_session_encoder = [&](std::uint32_t width, std::uint32_t height) {
 #if defined(REMOE_X264_HOST)
-        auto encoder = remoe::create_x264_h264_encoder(
-            encoded_width, encoded_height, settings.fps, working_bitrate_bps);
+            return remoe::create_x264_h264_encoder(width, height, settings.fps, working_bitrate_bps);
 #else
-        auto encoder = remoe::create_preferred_av1_encoder(
-            capture->device(), encoded_width, encoded_height,
-            settings.fps, working_bitrate_bps,
-            settings.rate_control, settings.quality);
-        capture->use_device(encoder->device());
+            return remoe::create_hardware_video_encoder(video_codec, capture->device(), width, height,
+                settings.fps, working_bitrate_bps, settings.rate_control, settings.quality);
 #endif
+        };
+        decltype(create_session_encoder(encoded_width, encoded_height)) encoder;
+        try {
+            encoder = create_session_encoder(encoded_width, encoded_height);
+#if !defined(REMOE_X264_HOST)
+            capture->use_device(encoder->device());
+#endif
+        } catch (const std::exception& error) {
+            std::cerr << "Could not initialize the negotiated " << remoe::video_codec_name(video_codec)
+                      << " stream: " << error.what() << '\n';
+            control_channel->close();
+            continue; // Do not change the codec of an established RTP track.
+        }
+        std::cout << "Video encoder: " << encoder->name() << '\n';
         std::cout << "Client requested: " << settings.fps << " fps, ";
         if (settings.rate_control == remoe::protocol::VideoRateControl::FixedQuality) {
             std::cout << "fixed quality " << settings.quality;
@@ -1616,10 +1640,8 @@ int run(const Options& options) {
                   << encoded_width << 'x' << encoded_height << ")\n";
 
         remoe::protocol::StreamHeader stream_header;
-#if defined(REMOE_X264_HOST)
-        stream_header.codec = remoe::protocol::kCodecH264;
+        stream_header.codec = remoe::video_codec_wire_value(video_codec);
         stream_header.codec_profile = encoder->profile_level_id();
-#endif
         stream_header.width = encoded_width;
         stream_header.height = encoded_height;
         stream_header.fps_num = settings.fps;
@@ -1837,7 +1859,6 @@ int run(const Options& options) {
 #if !defined(REMOE_X264_HOST)
         const bool display_enabled = control_channel->supports_extension(remoe::SessionExtension::Displays);
         struct DisplayChoice { remoe::PhysicalDisplay target; bool virtual_display; std::uint32_t id = 0; };
-        std::uint32_t next_display_id = 1;
         std::vector<DisplayChoice> display_choices;
         std::wstring selected_monitor;
         bool selected_virtual = false;
@@ -1874,7 +1895,7 @@ int run(const Options& options) {
                     if (std::any_of(published.begin(), published.end(), [&](const auto& entry) {
                             return same_display(entry.target.source_name, choice.target.source_name);
                         })) continue;
-                    const auto id = next_display_id++;
+                    const auto id = display_ids.get(choice.target.monitor_path);
                     published.push_back({choice.target, choice.virtual_display, id});
                     rows.push_back({id, size, choice.virtual_display});
                     if (same_display(choice.target.source_name, source)) {
@@ -1920,7 +1941,7 @@ int run(const Options& options) {
                 throw std::runtime_error("virtual display mode did not settle to the requested size");
             const auto width = scaled_dimension(candidate_capture->width(), settings.scale_percent);
             const auto height = scaled_dimension(candidate_capture->height(), settings.scale_percent);
-            auto candidate = remoe::create_preferred_av1_encoder(candidate_capture->device(), width, height,
+            auto candidate = remoe::create_hardware_video_encoder(video_codec, candidate_capture->device(), width, height,
                 settings.fps, working_bitrate_bps, settings.rate_control, settings.quality);
             candidate_capture->use_device(candidate->device());
             if (candidate_capture->acquire_frame(candidate->input_texture(), width, height, std::chrono::milliseconds(200))
@@ -2156,13 +2177,8 @@ int run(const Options& options) {
                     std::lock_guard lock(input_mutex);
                     encoder.reset();
                     capture->reset_device();
-#if defined(REMOE_X264_HOST)
-                    encoder = remoe::create_x264_h264_encoder(
-                        encoded_width, encoded_height, settings.fps, working_bitrate_bps);
-#else
-                    encoder = remoe::create_preferred_av1_encoder(
-                        capture->device(), encoded_width, encoded_height, settings.fps,
-                        working_bitrate_bps, settings.rate_control, settings.quality);
+                    encoder = create_session_encoder(encoded_width, encoded_height);
+#if !defined(REMOE_X264_HOST)
                     capture->use_device(encoder->device());
 #endif
                     first_input = true;
@@ -2257,13 +2273,11 @@ int run(const Options& options) {
 #if !defined(REMOE_X264_HOST)
                     // Only a peer that acknowledged the repair extension can
                     // reset its AV1 decoder at an in-session sequence change.
-                    if (control_channel->has_video_repair()) {
+                    if (video_codec == remoe::VideoCodec::AV1 && control_channel->has_video_repair()) {
                         if (const auto size = resolution.poll(resolution_budget, now)) {
                             try {
                                 std::lock_guard lock(input_mutex);
-                                auto candidate = remoe::create_preferred_av1_encoder(
-                                    capture->device(), size->width, size->height, settings.fps,
-                                    working_bitrate_bps, settings.rate_control, settings.quality);
+                                auto candidate = create_session_encoder(size->width, size->height);
                                 capture->use_device(candidate->device());
                                 encoder.swap(candidate);
                                 encoded_width = size->width;

@@ -80,6 +80,19 @@ class ProtocolCodecTest {
     }
 
     @Test
+    fun h265StreamHeaderMatchesVersion11GoldenBytes() {
+        val expected = StreamHeader(VideoCodec.H265, 1280, 720, 30, bitrateBps = 8_000_000)
+        val golden = hex(
+            "524d4f450b002c004832363500050000d00200001e0000000100000000127a00" +
+                "000000000000000000000000",
+        )
+        assertArrayEquals(golden, StreamHeaderCodec.encode(expected))
+        assertEquals(expected, StreamHeaderCodec.decode(golden))
+        assertProtocolFailure(golden.mutatedInt(32, 1)) { StreamHeaderCodec.decode(it) }
+        assertProtocolFailure(golden.mutatedInt(36, 1).mutatedInt(40, 24)) { StreamHeaderCodec.decode(it) }
+    }
+
+    @Test
     fun streamHeaderRejectsUnsupportedOrInconsistentValues() {
         val valid = StreamHeaderCodec.encode(
             StreamHeader(VideoCodec.AV1, 1920, 1080, 60, bitrateBps = 20_000_000),

@@ -14,7 +14,7 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.WindowManager
 import android.widget.Button
-import android.widget.EditText
+import androidx.appcompat.widget.AppCompatEditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -203,7 +203,7 @@ internal class ClipboardPanel(private val context: Context) {
 
     private fun selectHostText(panel: OpenPanel, history: HostClipboardHistory, entry: HostClipboardHistory.Entry) {
         panel.detail?.dismiss()
-        fun copySelected(view: EditText) {
+        fun copySelected(view: AppCompatEditText) {
             if (openPanel !== panel || !history.isCurrent(entry)) return
             val start = minOf(view.selectionStart, view.selectionEnd)
             val end = maxOf(view.selectionStart, view.selectionEnd)
@@ -213,7 +213,7 @@ internal class ClipboardPanel(private val context: Context) {
                 entry.text
             })
         }
-        val text = object : EditText(context) {
+        val text = object : AppCompatEditText(context) {
             override fun onTextContextMenuItem(id: Int): Boolean = when (id) {
                 android.R.id.copy -> {
                     copySelected(this)

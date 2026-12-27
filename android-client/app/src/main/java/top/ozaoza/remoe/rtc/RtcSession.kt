@@ -43,6 +43,8 @@ import top.ozaoza.remoe.protocol.StreamReadyCodec
 import top.ozaoza.remoe.protocol.StreamStatusCodec
 import top.ozaoza.remoe.protocol.TextInputCodec
 import top.ozaoza.remoe.protocol.TextEditCodec
+import top.ozaoza.remoe.protocol.VideoCodec
+import top.ozaoza.remoe.protocol.VideoRateControl
 import top.ozaoza.remoe.signaling.ConnectionInvite
 import top.ozaoza.remoe.signaling.SignalWebSocket
 import java.nio.ByteBuffer
@@ -59,6 +61,7 @@ class RtcSession(
     private val diagnostics: DiagnosticLog,
     private val observer: Observer,
     private val audioBitrateKbps: Int = 96,
+    private val videoCodecPreference: VideoCodecPreference = VideoCodecPreference.AUTOMATIC,
 ) {
     interface Observer {
         fun onStatus(message: String)
@@ -94,6 +97,9 @@ class RtcSession(
     private var remoteDescriptionSet = false
     @Volatile
     private var offeredStreamStatusV12 = false
+    @Volatile
+    private var offeredVideo: VideoCodecSdp.Offer? = null
+    private var negotiatedVideoCodec: VideoCodec? = null
     private var streamStatusV12Agreed = false
     @Volatile
     private var offeredExtensions = emptySet<SessionExtension>()
@@ -166,7 +172,7 @@ class RtcSession(
 
     @Synchronized
     internal fun requestDisplay(op: Int, a: Int = 0, b: Int = 0): Boolean {
-        if (stopped || streamHeader == null || !supportsExtension(top.ozaoza.remoe.protocol.SessionExtension.DISPLAYS) || sessionDisplays.pending != 0) return false
+        if (stopped || streamHeader == null || !supportsExtension(SessionExtension.DISPLAYS) || sessionDisplays.pending != 0) return false
         val catalog = sessionDisplays.catalog
         if (op != SessionDisplayCodec.LIST && (catalog == null || catalog.locked || sessionDisplays.awaitingFrame != null)) return false
         if (op == SessionDisplayCodec.SELECT && catalog?.targets?.none { it.id == a } != false) return false
@@ -208,7 +214,7 @@ class RtcSession(
     @Synchronized
     internal fun sendTextEdit(backspaces: Int, text: String, base: UInt): UInt? {
         if (stopped || !bootstrapComplete || streamHeader == null ||
-            !supportsExtension(top.ozaoza.remoe.protocol.SessionExtension.TEXT_EDITS)
+            !supportsExtension(SessionExtension.TEXT_EDITS)
         ) return null
         // Zero means no dependency. Advance even on a failed send: the packet
         // must never be attempted again with a reused sequence.
@@ -317,17 +323,40 @@ class RtcSession(
             MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
             RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
         )
-        val preferredCodecs = runtime.peerConnectionFactory
-            .getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
-            .codecs
-            .filter { it.mimeType.equals("video/AV1", true) || it.mimeType.equals("video/H264", true) }
+        val receiverCodecs = runtime.peerConnectionFactory
+            .getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).codecs
+        val videoPolicy = videoCodecPreference.offerPolicy(clientConfig.rateControl)
+        val order = videoPolicy.order
+        val preferredCodecs = if (order == null) {
+            receiverCodecs.filter { it.mimeType.equals("video/AV1", true) || it.mimeType.equals("video/H264", true) }
+        } else {
+            val decoders = runtime.decoderFactory.supportedCodecs.mapNotNull { VideoCodecSdp.rtpCodec(it.name) }.toSet()
+            order.filter { it in decoders }.flatMap { codec ->
+                receiverCodecs.filter {
+                    it.mimeType.equals("video/${codec.name}", true) && it.clockRate == 90000 &&
+                        VideoCodecSdp.supportsParameters(codec, it.parameters)
+                }
+            }
+        }
+        if (order != null && preferredCodecs.isEmpty()) {
+            return fail(if (clientConfig.rateControl == VideoRateControl.FIXED_QUALITY) {
+                "固定质量需要本机支持 AV1；可切回 CBR"
+            } else {
+                "本机 WebRTC 没有可用的视频解码器"
+            })
+        }
         if (preferredCodecs.isNotEmpty()) {
             val result = transceiver.setCodecPreferences(preferredCodecs)
             diagnostics.append(
                 "codec",
-                "Set AV1/H264 preferences count=${preferredCodecs.size} success=${result.isSuccess}",
+                "Preference=$videoCodecPreference receiver codecs=${preferredCodecs.joinToString { it.mimeType }} " +
+                    "success=${result.isSuccess}",
             )
+            if (order != null && !result.isSuccess) return fail("无法设置 WebRTC 视频编码偏好")
         }
+        val offerPolicy = videoPolicy.copy(order = order?.filter { codec ->
+            preferredCodecs.any { it.mimeType.equals("video/${codec.name}", true) }
+        })
 
         val channel = created.createDataChannel("remoe-control", DataChannel.Init().apply {
             ordered = true
@@ -338,22 +367,26 @@ class RtcSession(
         channel.registerObserver(ControlObserver())
 
         status("正在交换 SDP/ICE…")
-        created.createOffer(CreateOfferObserver(), MediaConstraints())
+        created.createOffer(CreateOfferObserver(offerPolicy), MediaConstraints())
     }
 
-    private inner class CreateOfferObserver : SimpleSdpObserver() {
+    private inner class CreateOfferObserver(private val videoPolicy: VideoCodecOfferPolicy) : SimpleSdpObserver() {
         override fun onCreateSuccess(description: SessionDescription) {
             val currentPeer = peer ?: return
             val offer = SessionDescription(description.type, OpusSdp.withBitrate(description.description, audioBitrateKbps))
             diagnostics.append("audio", "Requested Opus bitrate kbps=" + audioBitrateKbps)
             currentPeer.setLocalDescription(object : SimpleSdpObserver() {
                 override fun onSetSuccess() {
+                    val video = runCatching {
+                        VideoCodecSdp.prepareOffer(offer.description, videoPolicy)
+                    }.getOrElse { return fail("视频 SDP 无效：${it.message}") }
+                    offeredVideo = video
                     val enabled = buildSet {
                         add(SessionExtension.TEXT_EDITS)
                         if (clipboardTextEnabled) add(SessionExtension.CLIPBOARD_HISTORY)
                         add(SessionExtension.DISPLAYS)
                     }
-                    val signaledSdp = SessionExtension.offer(StreamStatusCodec.advertiseInSdp(offer.description), enabled)
+                    val signaledSdp = SessionExtension.offer(StreamStatusCodec.advertiseInSdp(video.signaledSdp), enabled)
                     offeredExtensions = enabled.intersect(SessionExtension.advertised(signaledSdp))
                     offeredStreamStatusV12 = StreamStatusCodec.isAdvertised(signaledSdp)
                     sendSignal(
@@ -523,7 +556,7 @@ class RtcSession(
                 return
             }
             if (magic == SessionDisplayCodec.MAGIC) {
-                if (streamHeader != null && supportsExtension(top.ozaoza.remoe.protocol.SessionExtension.DISPLAYS)) {
+                if (streamHeader != null && supportsExtension(SessionExtension.DISPLAYS)) {
                     SessionDisplayCodec.resumed(bytes)?.let { (token, generation) ->
                         if (token == displayResumeToken) sessionDisplays.presented(generation)
                         return
@@ -553,6 +586,7 @@ class RtcSession(
             }
             if (streamHeader != null) throw IllegalArgumentException("重复的 StreamHeader")
             val header = StreamHeaderCodec.decode(bytes)
+            VideoCodecSdp.requireStreamCodec(negotiatedVideoCodec, header.codec)
             streamHeader = header
             diagnostics.append(
                 "stream",
@@ -647,12 +681,16 @@ class RtcSession(
                     SessionDescription.Type.fromCanonicalForm(frame.metadata),
                     frame.value,
                 )
+                if (description.type != SessionDescription.Type.ANSWER) return fail("Host 未返回 SDP answer")
+                val video = offeredVideo ?: return fail("尚未发送本地视频 SDP")
+                val selectedCodec = VideoCodecSdp.answerCodec(frame.value, video)
                 val callback = object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
                         val answer = description.type == SessionDescription.Type.ANSWER
                         onRemoteDescriptionSet(
                             answer && offeredStreamStatusV12 && StreamStatusCodec.isAdvertised(frame.value),
                             if (answer) offeredExtensions.intersect(SessionExtension.advertised(frame.value)) else emptySet(),
+                            selectedCodec,
                         )
                     }
 
@@ -698,11 +736,12 @@ class RtcSession(
     }
 
     @Synchronized
-    private fun onRemoteDescriptionSet(streamStatusV12: Boolean, extensions: Set<SessionExtension>) {
+    private fun onRemoteDescriptionSet(streamStatusV12: Boolean, extensions: Set<SessionExtension>, videoCodec: VideoCodec) {
         if (stopped) return
         remoteSdpObserver = null
         streamStatusV12Agreed = streamStatusV12
         agreedExtensions = extensions
+        negotiatedVideoCodec = videoCodec
         remoteDescriptionSet = true
         val candidates = pendingCandidates.toList()
         pendingCandidates.clear()

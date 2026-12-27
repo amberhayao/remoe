@@ -9,6 +9,8 @@
 #include <exception>
 #include <iostream>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -32,6 +34,8 @@ struct SignalingEvent {
 struct SharedState {
     bool legacy_sdp = false;
     bool mobile_control_offer = false;
+    std::optional<remoe::VideoCodec> expected_answer_codec;
+    std::string_view hevc_fmtp_override;
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<SignalingEvent> signaling_events;
@@ -44,6 +48,7 @@ struct SharedState {
     std::string answerer_text;
     std::vector<std::uint8_t> offerer_binary;
     std::vector<std::uint8_t> offerer_video_frame;
+    bool offerer_video_key_frame = false;
     std::vector<std::uint8_t> offerer_video_binary;
     bool answerer_keyframe_requested = false;
     std::vector<std::string> errors;
@@ -115,11 +120,12 @@ remoe::WebRtcTransport::Callbacks callbacks_for(SharedState& state, bool offerer
         state.changed.notify_all();
     };
     callbacks.on_video_frame = [&state, offerer](std::vector<std::uint8_t> message,
-                                                  std::uint64_t, bool) {
+                                                  std::uint64_t, bool key_frame) {
         if (!offerer) return;
         {
             std::lock_guard lock(state.mutex);
             state.offerer_video_frame = std::move(message);
+            state.offerer_video_key_frame = key_frame;
         }
         state.changed.notify_all();
     };
@@ -163,6 +169,18 @@ bool pump_until(SharedState& state, remoe::WebRtcTransport& offerer,
         if (!has_event) continue;
         auto& destination = event.from_offerer ? answerer : offerer;
         if (event.kind == EventKind::Description) {
+            if (event.from_offerer && !state.hevc_fmtp_override.empty()) {
+                const auto pos = event.value.find("profile-id=1");
+                if (pos == std::string::npos) throw std::runtime_error("Test offer did not contain its H.265 profile");
+                event.value.replace(pos, std::string_view("profile-id=1").size(), state.hevc_fmtp_override);
+            }
+            if (!event.from_offerer && state.expected_answer_codec) {
+                for (const auto codec : {remoe::VideoCodec::H265, remoe::VideoCodec::H264, remoe::VideoCodec::AV1}) {
+                    const auto rtpmap = " " + std::string(remoe::video_codec_name(codec)) + "/90000";
+                    if ((event.value.find(rtpmap) != std::string::npos) != (codec == *state.expected_answer_codec))
+                        throw std::runtime_error("Answer did not retain exactly the expected video codec");
+                }
+            }
             if (state.legacy_sdp) {
                 const auto pos = event.value.find("a=x-remoe-repair:1");
                 if (pos != std::string::npos)
@@ -233,6 +251,50 @@ void check_stream_status(SharedState& state, remoe::WebRtcTransport& offerer,
         if (remoe::protocol::decode_stream_status(expected, true))
             throw std::runtime_error("Accepted mismatched stream status size");
     }
+}
+
+void check_native_codecs(std::vector<remoe::VideoCodec> offered,
+                         std::optional<std::vector<remoe::VideoCodec>> available,
+                         remoe::VideoCodec legacy, std::optional<remoe::VideoCodec> expected,
+                         const std::vector<std::uint8_t>& frame = {}, std::string_view hevc_fmtp_override = {}) {
+    using Transport = remoe::WebRtcTransport;
+    SharedState state;
+    state.expected_answer_codec = expected;
+    state.hevc_fmtp_override = hevc_fmtp_override;
+    Transport::Configuration host;
+    host.bind_address = "127.0.0.1";
+    host.video_direction = Transport::VideoDirection::SendOnly;
+    host.video_codec = legacy;
+    host.video_codecs = std::move(available);
+    Transport answerer(host, callbacks_for(state, false));
+
+    Transport::Configuration client;
+    client.bind_address = "127.0.0.1";
+    client.role = Transport::Role::Offerer;
+    client.video_direction = Transport::VideoDirection::ReceiveOnly;
+    client.video_codec = remoe::VideoCodec::AV1;
+    if (!offered.empty()) client.video_codecs = std::move(offered);
+    Transport offerer(client, callbacks_for(state, true));
+    answerer.start();
+    offerer.start();
+
+    bool connected = false;
+    try {
+        connected = pump_until(state, offerer, answerer, std::chrono::steady_clock::now() + 5s, [&] {
+            return state.offerer_open && state.answerer_open && state.offerer_video_open && state.answerer_video_open;
+        });
+    } catch (const std::invalid_argument& error) {
+        if (!expected && std::string_view(error.what()) == "No compatible native RTP video codec") return;
+        throw;
+    }
+    if (!expected || !connected || offerer.negotiated_video_codec() != *expected ||
+        answerer.negotiated_video_codec() != *expected) {
+        throw std::runtime_error("Native RTP codec negotiation failed");
+    }
+    if (!frame.empty() && (!answerer.send_video_frame(frame, 123'000) ||
+        !pump_until(state, offerer, answerer, std::chrono::steady_clock::now() + 5s, [&] {
+            return state.offerer_video_frame == frame && state.offerer_video_key_frame;
+        }))) throw std::runtime_error("Native RTP access unit or key frame classification changed");
 }
 
 } // namespace
@@ -443,7 +505,26 @@ int main() {
             return 1;
         }
 
-        std::cout << "WebRTC transport smoke test passed\n";
+        using Codec = remoe::VideoCodec;
+        // Use synthetic NAL units, not a sample recording. The IDR requires fragmentation.
+        std::vector<std::uint8_t> hevc = {0, 0, 0, 1, 0x40, 1, 0x34, 0, 0, 0, 1, 0x26, 1};
+        hevc.resize(4200, 0xcd);
+        check_native_codecs({Codec::H265, Codec::AV1, Codec::H264},
+                            std::vector{Codec::AV1, Codec::H265, Codec::H264}, Codec::AV1, Codec::H265, hevc);
+        check_native_codecs({Codec::H265, Codec::H264, Codec::AV1}, {}, Codec::H264,
+                            Codec::H264, {0, 0, 0, 1, 0x65, 0x55, 0x33});
+        check_native_codecs({Codec::H265, Codec::AV1, Codec::H264}, {}, Codec::AV1, Codec::AV1, av1_frame);
+        check_native_codecs({}, std::vector{Codec::H265, Codec::AV1}, Codec::AV1, Codec::AV1, av1_frame);
+        check_native_codecs({Codec::H265}, std::vector{Codec::H264}, Codec::H264, std::nullopt);
+        check_native_codecs({Codec::AV1}, std::vector<Codec>{}, Codec::AV1, std::nullopt);
+        check_native_codecs({Codec::H265, Codec::AV1}, std::vector{Codec::H265, Codec::AV1},
+                            Codec::AV1, Codec::AV1, av1_frame, "profile-id=2");
+        check_native_codecs({Codec::H265}, std::vector{Codec::H265}, Codec::AV1, std::nullopt, {},
+                            "profile-id=1;sprop-max-don-diff=1");
+        check_native_codecs({Codec::H265}, std::vector{Codec::H265}, Codec::AV1, std::nullopt, {},
+                            "profile-id=1;tx-mode=MRST");
+
+        std::cout << "WebRTC transport smoke test passed (including native codec negotiation)\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "WebRTC transport smoke test failed: " << error.what() << '\n';

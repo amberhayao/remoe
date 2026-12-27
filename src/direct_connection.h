@@ -25,7 +25,7 @@ public:
     std::unique_ptr<WebRtcTransport> accept(
         const std::string& key, WebRtcTransport::Callbacks callbacks,
         std::function<bool()> stop_requested,
-        WebRtcTransport::VideoCodec codec = WebRtcTransport::VideoCodec::AV1);
+        VideoCodecs codec = WebRtcTransport::VideoCodec::AV1);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -34,5 +34,6 @@ std::unique_ptr<WebRtcTransport> connect_direct(
     const std::string& address, std::uint16_t port, const std::string& key,
     WebRtcTransport::Callbacks callbacks,
     std::chrono::milliseconds timeout = std::chrono::seconds(15),
-    std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate);
+    std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate,
+    VideoCodecs codecs = WebRtcTransport::VideoCodec::AV1);
 } // namespace remoe

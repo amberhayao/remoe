@@ -76,6 +76,20 @@ void check_selection() {
     require_rejected([&] { (void)find_physical_display(original, L"panel-a"); }, "disconnected physical monitor fell back");
 }
 
+void check_capture_source() {
+    const auto physical = [](const std::wstring& path) { return L"physical:" + path; };
+    const auto managed = [](const std::wstring& path, const std::wstring& instance) {
+        if (path == L"detached") throw std::runtime_error("missing virtual display");
+        return instance + L":" + path;
+    };
+    using remoe::display_detail::resolve_capture_source;
+    require(resolve_capture_source({}, {}, physical, managed).empty(), "automatic output changed");
+    require(resolve_capture_source(L"A", {}, physical, managed) == L"physical:A", "fixed path changed");
+    require(resolve_capture_source(L"A", L"V", physical, managed) == L"V:A", "managed target lost on reopen");
+    require_rejected([&] { resolve_capture_source(L"detached", L"V", physical, managed); },
+                     "lost managed display must never resolve as a physical one");
+}
+
 void check_panel_selection() {
     using remoe::HostDisplayMode;
     using remoe::PhysicalDisplay;
@@ -121,6 +135,7 @@ int main() {
         check_physical_path_filter();
         check_selection();
         check_panel_selection();
+        check_capture_source();
         check_index_parsing();
         return 0;
     } catch (const std::exception& error) {

@@ -44,6 +44,7 @@ constexpr int kAudioBitrateEdit = 118;
 constexpr int kWeakNetworkCheck = 119;
 constexpr int kReceiveAudioCheck = 120;
 constexpr int kClipboardFilesCheck = 121;
+constexpr int kVideoCodecCombo = 122;
 
 std::wstring widen(std::string_view value) {
     if (value.empty()) return {};
@@ -100,8 +101,9 @@ struct TaskResult {
 class LauncherWindow {
 public:
     LauncherWindow(ClientVideoMode initial_mode,
+                   ClientCodecPreference initial_codec,
                    std::function<void(const ClientOptions&)> start_session)
-        : initial_mode_(initial_mode), start_session_(std::move(start_session)) {}
+        : initial_mode_(initial_mode), initial_codec_(initial_codec), start_session_(std::move(start_session)) {}
 
     void show() {
         dpi_ = GetDpiForSystem();
@@ -190,10 +192,17 @@ private:
         add_control(L"STATIC", L"我的电脑", 0, 20, 65, 100, 22);
         hosts_list_ = add_control(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY,
                                   20, 90, 575, 193, kHostList);
-        weak_network_ = add_control(L"BUTTON", L"弱网模式（AV1 RTP + 自适应 CBR）", BS_AUTOCHECKBOX | WS_TABSTOP,
-                                    20, 287, 390, 25, kWeakNetworkCheck);
+        weak_network_ = add_control(L"BUTTON", L"弱网模式（RTP + 自适应 CBR）", BS_AUTOCHECKBOX | WS_TABSTOP,
+                                    20, 287, 285, 25, kWeakNetworkCheck);
         SendMessageW(weak_network_, BM_SETCHECK,
                      initial_mode_ == ClientVideoMode::WeakNetwork ? BST_CHECKED : BST_UNCHECKED, 0);
+        add_control(L"STATIC", L"RTP 编码", 0, 320, 290, 75, 22);
+        video_codec_ = add_control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
+                                   400, 287, 195, 160, kVideoCodecCombo);
+        for (const auto* label : {L"自动（AV1 → H.265 → H.264）", L"优先 AV1",
+                                  L"优先 H.265 (HEVC)", L"优先 H.264", L"原版 AV1（仅 AV1）"})
+            SendMessageW(video_codec_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+        SendMessageW(video_codec_, CB_SETCURSEL, static_cast<WPARAM>(initial_codec_), 0);
         mode_hint_ = add_control(L"STATIC", L"", SS_LEFT, 20, 313, 575, 37);
         add_control(L"STATIC", L"FPS", 0, 20, 355, 35, 22);
         fps_ = add_control(L"EDIT", L"60", WS_BORDER | ES_NUMBER, 55, 352, 55, 25, kFpsEdit);
@@ -279,6 +288,9 @@ private:
         selection.clipboard_files = SendMessageW(clipboard_files_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         remember_video_settings(preferences);
         selection.video_mode = selected_video_mode();
+        const auto codec = SendMessageW(video_codec_, CB_GETCURSEL, 0, 0);
+        if (selection.video_mode == ClientVideoMode::WeakNetwork && codec != CB_ERR)
+            selection.codec_preference = static_cast<ClientCodecPreference>(codec);
         static_cast<VideoPreferences&>(selection) = session_video_preferences(preferences, selection.video_mode);
     }
 
@@ -308,12 +320,13 @@ private:
         EnableWindow(clipboard_files_, idle);
         const bool weak_network = selected_video_mode() == ClientVideoMode::WeakNetwork;
         EnableWindow(weak_network_, idle);
+        EnableWindow(video_codec_, idle && weak_network);
         EnableWindow(fixed_quality_, idle && !weak_network);
         EnableWindow(quality_, idle && !weak_network && fixed_quality);
         SetWindowTextW(bitrate_label_, weak_network ? L"上限 Mbps" : L"网络 Mbps");
         SetWindowTextW(mode_hint_, weak_network
             ? L"本次使用 CBR，码率为上限；固定质量设置保留但不生效。\n"
-              L"旧 Host 或编码器可能不支持动态调码率；可取消勾选后重连。"
+              L"主机不支持首选编码时会尝试其它本机可用的编码；可切回原版 AV1。"
             : L"未勾选时使用默认的低延迟 DataChannel。损失清晰度可接受时，可尝试弱网模式。");
     }
 
@@ -667,6 +680,7 @@ private:
     HWND bitrate_label_ = nullptr;
     HWND weak_network_ = nullptr;
     HWND mode_hint_ = nullptr;
+    HWND video_codec_ = nullptr;
     HWND scale_ = nullptr;
     HWND fixed_quality_ = nullptr;
     HWND quality_ = nullptr;
@@ -685,6 +699,7 @@ private:
     std::future<TaskResult> task_;
     std::future<std::string> session_task_;
     ClientVideoMode initial_mode_;
+    ClientCodecPreference initial_codec_;
     std::function<void(const ClientOptions&)> start_session_;
     bool session_running_ = false;
     std::optional<ClientIdentity> identity_;
@@ -699,8 +714,9 @@ private:
 }  // namespace
 
 void show_client_launcher(ClientVideoMode initial_mode,
+                          ClientCodecPreference initial_codec,
                           std::function<void(const ClientOptions&)> start_session) {
-    LauncherWindow(initial_mode, std::move(start_session)).show();
+    LauncherWindow(initial_mode, initial_codec, std::move(start_session)).show();
 }
 
 }  // namespace remoe

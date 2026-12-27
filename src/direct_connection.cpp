@@ -253,7 +253,7 @@ WebRtcTcpBootstrapIo stream_io(std::shared_ptr<DirectStream> stream) {
 std::unique_ptr<WebRtcTransport> establish_direct_session(
     std::shared_ptr<DirectStream> stream, WebRtcTransport::Role role,
     WebRtcTransport::Callbacks callbacks, std::chrono::milliseconds timeout,
-    WebRtcTransport::VideoCodec codec, std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate) {
+    VideoCodecs codec, std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate) {
     auto notified = std::make_shared<std::atomic_bool>(false);
     auto disconnected = [notified, callback = callbacks.on_closed] {
         if (!notified->exchange(true)) {
@@ -329,7 +329,7 @@ DirectHostListener::DirectHostListener(const std::string& address, std::uint16_t
 DirectHostListener::~DirectHostListener() = default;
 std::unique_ptr<WebRtcTransport> DirectHostListener::accept(
     const std::string& key, WebRtcTransport::Callbacks callbacks,
-    std::function<bool()> stop_requested, WebRtcTransport::VideoCodec codec) {
+    std::function<bool()> stop_requested, VideoCodecs codec) {
     if (!valid_direct_key(key)) throw std::runtime_error("Invalid direct key");
     while (!(stop_requested && stop_requested())) {
         std::string peer;
@@ -345,7 +345,8 @@ std::unique_ptr<WebRtcTransport> DirectHostListener::accept(
 }
 std::unique_ptr<WebRtcTransport> connect_direct(
     const std::string& address, std::uint16_t port, const std::string& key,
-    WebRtcTransport::Callbacks callbacks, std::chrono::milliseconds timeout, std::uint32_t audio_bitrate_bps) {
+    WebRtcTransport::Callbacks callbacks, std::chrono::milliseconds timeout, std::uint32_t audio_bitrate_bps,
+    VideoCodecs codecs) {
     if (!valid_opus_bitrate(audio_bitrate_bps)) throw std::invalid_argument("Invalid Opus bitrate");
     if (timeout <= 0ms) throw std::runtime_error("Direct timeout must be positive");
     if (!valid_direct_key(key)) throw std::runtime_error("Invalid direct key");
@@ -355,6 +356,6 @@ std::unique_ptr<WebRtcTransport> connect_direct(
     stream->handshake(false, key, deadline);
     const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
     return establish_direct_session(stream, WebRtcTransport::Role::Offerer,
-        std::move(callbacks), remaining, WebRtcTransport::VideoCodec::AV1, audio_bitrate_bps);
+        std::move(callbacks), remaining, std::move(codecs), audio_bitrate_bps);
 }
 } // namespace remoe

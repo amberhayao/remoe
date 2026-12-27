@@ -49,9 +49,7 @@ void DesktopCapture::initialize_device() {
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     check_hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
 
-    const std::wstring physical_source = physical_monitor_path_.empty() ? std::wstring{} :
-        (virtual_instance_.empty() ? resolve_physical_display_source(physical_monitor_path_) :
-         resolve_virtual_display_source(physical_monitor_path_, virtual_instance_));
+    const auto physical_source = display_detail::resolve_capture_source(physical_monitor_path_, virtual_instance_);
     std::uint32_t remaining = output_index_;
     for (UINT adapter_index = 0;; ++adapter_index) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
@@ -107,10 +105,6 @@ std::wstring DesktopCapture::source_name() const {
     DXGI_OUTPUT_DESC description{};
     if (!output_ || FAILED(output_->GetDesc(&description))) return {};
     return description.DeviceName;
-}
-
-void DesktopCapture::release_duplication() {
-    desktop_thread_.run([&](InputDesktopThread::State) { duplication_.Reset(); });
 }
 
 void DesktopCapture::reset_device() {
@@ -190,14 +184,14 @@ HRESULT DesktopCapture::try_create_duplication() {
     if (!physical_monitor_path_.empty()) {
         std::wstring current_source;
         try {
-            current_source = resolve_physical_display_source(physical_monitor_path_);
+            current_source = display_detail::resolve_capture_source(physical_monitor_path_, virtual_instance_);
         } catch (const std::runtime_error&) {
             // A missing target or unsettled topology is not permission to fall
             // back to an output index (which may now point at another panel).
             return DXGI_ERROR_ACCESS_LOST;
         }
         DXGI_OUTPUT_DESC description{};
-        check_hr(output_->GetDesc(&description), "IDXGIOutput::GetDesc while reopening physical display");
+        check_hr(output_->GetDesc(&description), "IDXGIOutput::GetDesc while reopening selected display");
         const RECT& rect = description.DesktopCoordinates;
         if (!description.AttachedToDesktop ||
             !display_detail::same_display_name(description.DeviceName, current_source.c_str()) ||
@@ -205,8 +199,8 @@ HRESULT DesktopCapture::try_create_duplication() {
             rect.right - rect.left != static_cast<LONG>(width_) ||
             rect.bottom - rect.top != static_cast<LONG>(height_)) {
             // Refresh the bound output and input geometry on the existing
-            // media rebuild path, which resolves the same physical path.
-            throw std::runtime_error("selected physical display changed DXGI output or geometry");
+            // media rebuild path, which resolves the same monitor path.
+            throw std::runtime_error("selected display changed DXGI output or geometry");
         }
     }
     const HRESULT hr = output_->DuplicateOutput(device_.Get(), &duplication_);

@@ -35,47 +35,60 @@ void set_filter(mfxLoader loader, const char* property, mfxU32 value) {
               property);
 }
 
+mfxU32 vpl_decoder_codec_id(VideoCodec codec) {
+    switch (codec) {
+    case VideoCodec::AV1: return MFX_CODEC_AV1;
+    case VideoCodec::H265: return MFX_CODEC_HEVC;
+    case VideoCodec::H264: return MFX_CODEC_AVC;
+    }
+    throw std::invalid_argument("Unsupported oneVPL decoder codec");
+}
+
 } // namespace
 
-VplAv1Decoder::VplAv1Decoder(ID3D11Device* device, FrameCallback callback,
-                             DiagnosticCallback diagnostic)
-    : storage_(4 * 1024 * 1024), callback_(std::move(callback)),
+VplVideoDecoder::VplVideoDecoder(VideoCodec codec, ID3D11Device* device, FrameCallback callback,
+                                 DiagnosticCallback diagnostic)
+    : codec_id_(vpl_decoder_codec_id(codec)),
+      storage_(4 * 1024 * 1024), callback_(std::move(callback)),
       diagnostic_(std::move(diagnostic)) {
     loader_ = MFXLoad();
     if (!loader_) {
         throw std::runtime_error("MFXLoad failed; install the Intel graphics driver/oneVPL runtime");
     }
 
-    set_filter(loader_, "mfxImplDescription.Impl", MFX_IMPL_TYPE_HARDWARE);
-    set_filter(loader_, "mfxImplDescription.VendorID", 0x8086);
-    set_filter(loader_, "mfxImplDescription.AccelerationMode", MFX_ACCEL_MODE_VIA_D3D11);
-    set_filter(loader_, "mfxImplDescription.mfxDecoderDescription.decoder.CodecID", MFX_CODEC_AV1);
-    set_filter(loader_, "mfxImplDescription.ApiVersion.Version", (2u << 16) | 2u);
-
-    check_vpl(MFXCreateSession(loader_, 0, &session_),
-              "MFXCreateSession (Intel AV1 hardware decoder)");
-    check_vpl(MFXVideoCORE_SetHandle(session_, MFX_HANDLE_D3D11_DEVICE,
-                                     reinterpret_cast<mfxHDL>(device)),
-              "MFXVideoCORE_SetHandle(D3D11)");
-
-    mfxVersion version{};
-    check_vpl(MFXQueryVersion(session_, &version), "MFXQueryVersion");
-    implementation_name_ = "Intel oneVPL " + std::to_string(version.Major) + "." +
-                           std::to_string(version.Minor) + " D3D11 hardware AV1";
+    try {
+        set_filter(loader_, "mfxImplDescription.Impl", MFX_IMPL_TYPE_HARDWARE);
+        set_filter(loader_, "mfxImplDescription.VendorID", 0x8086);
+        set_filter(loader_, "mfxImplDescription.AccelerationMode", MFX_ACCEL_MODE_VIA_D3D11);
+        set_filter(loader_, "mfxImplDescription.mfxDecoderDescription.decoder.CodecID", codec_id_);
+        // The returned surfaces use the oneVPL 2.x FrameInterface.
+        set_filter(loader_, "mfxImplDescription.ApiVersion.Version", (2u << 16) | 2u);
+        check_vpl(MFXCreateSession(loader_, 0, &session_), "MFXCreateSession (Intel hardware decoder)");
+        check_vpl(MFXVideoCORE_SetHandle(session_, MFX_HANDLE_D3D11_DEVICE, device),
+                  "MFXVideoCORE_SetHandle(D3D11)");
+        mfxVersion version{};
+        check_vpl(MFXQueryVersion(session_, &version), "MFXQueryVersion");
+        implementation_name_ = "Intel oneVPL " + std::to_string(version.Major) + "." +
+            std::to_string(version.Minor) + " D3D11 hardware " + std::string(video_codec_name(codec));
+    } catch (...) {
+        if (session_) MFXClose(session_);
+        MFXUnload(loader_);
+        throw;
+    }
 
     bitstream_.Data = storage_.data();
     bitstream_.MaxLength = static_cast<mfxU32>(storage_.size());
-    bitstream_.CodecId = MFX_CODEC_AV1;
+    bitstream_.CodecId = codec_id_;
     diagnose("oneVPL decoder session created: " + implementation_name_);
 }
 
-VplAv1Decoder::~VplAv1Decoder() {
+VplVideoDecoder::~VplVideoDecoder() {
     if (initialized_) MFXVideoDECODE_Close(session_);
     if (session_) MFXClose(session_);
     if (loader_) MFXUnload(loader_);
 }
 
-void VplAv1Decoder::diagnose(std::string message) const noexcept {
+void VplVideoDecoder::diagnose(std::string message) const noexcept {
     if (!diagnostic_) return;
     try {
         diagnostic_(std::move(message));
@@ -83,7 +96,7 @@ void VplAv1Decoder::diagnose(std::string message) const noexcept {
     }
 }
 
-void VplAv1Decoder::compact_bitstream() {
+void VplVideoDecoder::compact_bitstream() {
     if (bitstream_.DataOffset == 0) return;
     if (bitstream_.DataLength > 0) {
         std::memmove(storage_.data(), storage_.data() + bitstream_.DataOffset,
@@ -92,14 +105,14 @@ void VplAv1Decoder::compact_bitstream() {
     bitstream_.DataOffset = 0;
 }
 
-void VplAv1Decoder::submit(std::span<const std::uint8_t> encoded_frame,
+void VplVideoDecoder::submit(std::span<const std::uint8_t> encoded_frame,
                            std::uint64_t timestamp_us) {
     if (encoded_frame.empty()) return;
     submitted_timestamps_.push_back(timestamp_us);
     compact_bitstream();
     const std::size_t required = static_cast<std::size_t>(bitstream_.DataLength) + encoded_frame.size();
     if (required > (std::numeric_limits<mfxU32>::max)()) {
-        throw std::runtime_error("AV1 bitstream buffer exceeds oneVPL limits");
+        throw std::runtime_error("Video bitstream buffer exceeds oneVPL limits");
     }
     if (required > storage_.size()) {
         storage_.resize((std::max)(required, storage_.size() * 2));
@@ -115,23 +128,23 @@ void VplAv1Decoder::submit(std::span<const std::uint8_t> encoded_frame,
     if (initialized_) decode_available(false);
 }
 
-void VplAv1Decoder::initialize_decoder() {
+void VplVideoDecoder::initialize_decoder() {
     parameters_ = {};
-    parameters_.mfx.CodecId = MFX_CODEC_AV1;
+    parameters_.mfx.CodecId = codec_id_;
     parameters_.IOPattern = MFX_IOPATTERN_OUT_VIDEO_MEMORY;
     parameters_.AsyncDepth = 1;
     const mfxStatus status = MFXVideoDECODE_DecodeHeader(session_, &bitstream_, &parameters_);
     if (status == MFX_ERR_MORE_DATA) return;
-    check_vpl(status, "MFXVideoDECODE_DecodeHeader(AV1)");
+    check_vpl(status, "MFXVideoDECODE_DecodeHeader");
     parameters_.AsyncDepth = 1;
-    check_vpl(MFXVideoDECODE_Init(session_, &parameters_), "MFXVideoDECODE_Init(AV1 hardware)");
+    check_vpl(MFXVideoDECODE_Init(session_, &parameters_), "MFXVideoDECODE_Init (Intel hardware decoder)");
     initialized_ = true;
-    diagnose("oneVPL AV1 decoder initialized: " +
+    diagnose("oneVPL decoder initialized: " +
              std::to_string(parameters_.mfx.FrameInfo.CropW) + "x" +
              std::to_string(parameters_.mfx.FrameInfo.CropH));
 }
 
-void VplAv1Decoder::decode_available(bool draining) {
+void VplVideoDecoder::decode_available(bool draining) {
     auto busy_since = std::chrono::steady_clock::time_point{};
     auto last_busy_log = std::chrono::steady_clock::time_point{};
     for (;;) {
@@ -166,7 +179,7 @@ void VplAv1Decoder::decode_available(bool draining) {
     }
 }
 
-void VplAv1Decoder::handle_surface(mfxFrameSurface1* surface) {
+void VplVideoDecoder::handle_surface(mfxFrameSurface1* surface) {
     struct SurfaceGuard {
         mfxFrameSurface1* surface;
         ~SurfaceGuard() {
@@ -218,7 +231,7 @@ void VplAv1Decoder::handle_surface(mfxFrameSurface1* surface) {
     }
 }
 
-void VplAv1Decoder::drain() {
+void VplVideoDecoder::drain() {
     if (initialized_) decode_available(true);
 }
 

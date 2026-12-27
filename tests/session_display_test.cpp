@@ -10,6 +10,11 @@ int main() {
         return condition;
     };
     bool ok = true;
+    TargetIds ids;
+    const auto first = ids.get(L"screen-a");
+    const auto second = ids.get(L"screen-b");
+    ok &= require(first && second && first != second && first == ids.get(L"screen-a") &&
+                  second == ids.get(L"screen-b"), "refresh and reconnect preserve distinct target ids");
     std::array<std::uint8_t, 24> request{'R', 'D', 'S', 'P', 1, 4, 0, 0, 7, 0, 0, 0,
                                        0x80, 0x07, 0, 0, 0x38, 0x04, 0, 0, 0, 0, 0, 0};
     const auto resize = decode_request(request);

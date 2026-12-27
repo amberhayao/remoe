@@ -14,6 +14,7 @@ object Protocol {
     const val SIGNAL_MAGIC = 0x534d5257
     const val CODEC_AV1 = 0x31305641
     const val CODEC_H264 = 0x34363248
+    const val CODEC_H265 = 0x35363248
 
     const val CLIENT_CONFIG_SIZE = 36
     const val STREAM_HEADER_SIZE = 44
@@ -42,6 +43,7 @@ class ProtocolException(message: String, cause: Throwable? = null) :
 enum class VideoCodec(val wireValue: Int) {
     AV1(Protocol.CODEC_AV1),
     H264(Protocol.CODEC_H264),
+    H265(Protocol.CODEC_H265),
     ;
 
     companion object {
