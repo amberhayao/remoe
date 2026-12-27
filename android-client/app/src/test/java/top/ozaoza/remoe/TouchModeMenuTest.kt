@@ -100,6 +100,27 @@ class TouchModeMenuTest {
         }
     }
 
+    @Test
+    fun temporaryInviteIsSeparateFromDiagnosticsAndClearedOnCollapse() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val root = controller.get().findViewById<ViewGroup>(android.R.id.content)
+            val toggle = root.descendants.filterIsInstance<Button>().single { it.text == "使用临时邀请" }
+            val field = root.descendants.filterIsInstance<android.widget.EditText>()
+                .single { it.hint?.toString()?.startsWith("wss://") == true }
+            assertFalse(field.isShown)
+            assertTrue(toggle.performClick())
+            assertTrue(field.isShown)
+            assertFalse(field.isSaveEnabled)
+            field.setText("wss://example.invalid/signal#test")
+            assertTrue(toggle.performClick())
+            assertFalse(field.isShown)
+            assertEquals("", field.text.toString())
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
     private fun MainActivity.action(label: String): Button {
         val root = findViewById<ViewGroup>(android.R.id.content)
         val buttons = root.descendants.filterIsInstance<Button>()

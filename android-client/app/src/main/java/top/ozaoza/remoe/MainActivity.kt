@@ -302,6 +302,9 @@ class MainActivity : ComponentActivity() {
         val storedVideoSettings = videoSettingsStore.load()
         inviteInput = editText(getString(R.string.invite_hint), InputType.TYPE_CLASS_TEXT).apply {
             isSingleLine = true
+            isSaveEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            imeOptions = imeOptions or android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         }
         fpsInput = editText("", InputType.TYPE_CLASS_NUMBER).apply {
             setText(storedVideoSettings.fps.toString())
@@ -391,8 +394,6 @@ class MainActivity : ComponentActivity() {
         }
         developerPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(inviteInput, matchWrap(top = 10))
-            addView(actions, matchWrap(top = 6))
             addView(codecProbeButton, matchWrap(top = 6))
             addView(diagnosticsView, matchWrap(top = 10))
             visibility = View.GONE
@@ -420,6 +421,21 @@ class MainActivity : ComponentActivity() {
             }, matchWrap(top = 30))
             addView(accountActions, matchWrap(top = 8))
             addView(hostListView, matchWrap(top = 12))
+            val invitePanel = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(inviteInput, matchWrap(top = 10))
+                addView(actions, matchWrap(top = 6))
+                visibility = View.GONE
+            }
+            addView(secondaryButton("使用临时邀请").apply {
+                setOnClickListener {
+                    val open = invitePanel.visibility != View.VISIBLE
+                    invitePanel.visibility = if (open) View.VISIBLE else View.GONE
+                    text = if (open) "收起临时邀请" else "使用临时邀请"
+                    if (!open) inviteInput.text.clear()
+                }
+            }, matchWrap(top = 10))
+            addView(invitePanel, matchWrap())
             addView(statusView, matchWrap(top = 20))
             addView(textView(20f, Color.WHITE).apply {
                 text = "远程操作"
