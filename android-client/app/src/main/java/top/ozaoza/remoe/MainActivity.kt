@@ -1,6 +1,7 @@
 package top.ozaoza.remoe
 
 import android.content.Intent
+import android.app.AlertDialog
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.content.res.ColorStateList
@@ -40,10 +41,15 @@ import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
 import top.ozaoza.remoe.auth.AndroidDeviceProtocol
 import top.ozaoza.remoe.auth.DeviceIdentityStore
+import top.ozaoza.remoe.auth.NativeAccess
+import top.ozaoza.remoe.auth.NativeBindingAttempt
+import top.ozaoza.remoe.auth.NativeSessionScope
 import top.ozaoza.remoe.auth.NativeSessionStore
 import top.ozaoza.remoe.binding.ActiveBinding
 import top.ozaoza.remoe.binding.AndroidBindingClient
+import top.ozaoza.remoe.binding.BindInvite
 import top.ozaoza.remoe.binding.BindInviteParser
+import top.ozaoza.remoe.binding.BindingHttpFailure
 import top.ozaoza.remoe.binding.BindingState
 import top.ozaoza.remoe.binding.ManagedHostConnector
 import top.ozaoza.remoe.binding.ManagedHostRequest
@@ -128,18 +134,18 @@ class MainActivity : ComponentActivity() {
     private var backgroundSince: Long? = null
     private var suspendTask: Runnable? = null
     private var sessionVideoSettings: VideoConnectionSettings? = null
-    private var nativeAccessGeneration = 0L
     private val tryResume = Runnable {
         val pending = sessionPolicy.hasPending()
-        val resume = sessionPolicy.takeResume(sessionSettings.load())
+        val resume = sessionPolicy.takeResume(sessionSettings.load(), nativeSessionStore.current())
         val video = sessionVideoSettings
         if (resume != null && video != null) {
-            requestManagedInvite(resume.generation, resume.owner.hostId, video,
+            requestManagedInvite(resume.generation, resume.owner.hostId, resume.owner.account, video,
                 ManagedHostRequest.Resume(resume.owner.connectionId))
         } else if (pending && sessionPolicy.foreground) {
             showStatus("请在「我的电脑」中点按电脑重新连接。")
         }
     }
+    private var bindingAttempt: NativeBindingAttempt? = null
     private var activeBinding: ActiveBinding? = null
     private var bindingForeground = false
     private var session: RtcSession? = null
@@ -166,10 +172,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         app = application as RemoeApplication
-        bindingClient = AndroidBindingClient(app.httpClient)
-        managedConnector = ManagedHostConnector(this, bindingClient, ::postUi, ::withAccess)
+        nativeSessionStore = app.nativeSessionStore
+        bindingClient = AndroidBindingClient(app.httpClient, nativeSessionStore)
+        managedConnector = ManagedHostConnector(this, bindingClient, ::postUi, nativeSessionStore::isCurrent, ::withAccess)
         deviceIdentityStore = DeviceIdentityStore(this)
-        nativeSessionStore = NativeSessionStore(this)
         videoSettingsStore = VideoSettingsStore(this)
         controls = RemoteControlSettings.load(this)
         onBackPressedDispatcher.addCallback(this, closeOverlay)
@@ -484,22 +490,42 @@ class MainActivity : ComponentActivity() {
             bindingStatusView.text = error.message
             return
         }
+        val current = nativeSessionStore.current()
+        if (current.server != invite.server || nativeSessionStore.requiresTargetConfirmation(current)) {
+            AlertDialog.Builder(this)
+                .setTitle("确认绑定服务器")
+                .setMessage("将向以下服务器发送绑定请求。请核对它是你信任的服务器：\n${invite.server}\n\n只有设备注册成功后才会切换账号服务器。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("继续绑定") { _, _ -> claimBinding(invite) }
+                .show()
+        } else {
+            claimBinding(invite)
+        }
+    }
+
+    private fun claimBinding(invite: BindInvite) {
+        val attempt = nativeSessionStore.beginBinding(invite.server)
+        bindingAttempt = attempt
         scanBindButton.isEnabled = false
         bindingStatusView.setTextColor(Color.rgb(205, 214, 228))
         bindingStatusView.text = "正在安全认领绑定…"
-        bindingClient.claim(invite) { result ->
-            postUi {
+        bindingClient.claim(attempt, invite.token) { result ->
+            postBindingUi(attempt) {
                 result.onSuccess { (active, state) ->
                     activeBinding = active
                     renderBindingState(state)
                     scheduleBindingPoll()
                 }.onFailure { error ->
-                    scanBindButton.isEnabled = true
+                    finishBindingPolling()
                     bindingStatusView.setTextColor(Color.rgb(255, 130, 130))
                     bindingStatusView.text = "绑定失败：${error.message}"
                 }
             }
         }
+    }
+
+    private fun postBindingUi(attempt: NativeBindingAttempt, action: () -> Unit) = postUi {
+        if (bindingAttempt === attempt && nativeSessionStore.isPending(attempt)) action()
     }
 
     private fun scheduleBindingPoll(delayMs: Long = 1_500) {
@@ -513,7 +539,8 @@ class MainActivity : ComponentActivity() {
         override fun run() {
             val binding = activeBinding ?: return
             bindingClient.status(binding) { result ->
-                postUi {
+                postBindingUi(binding.attempt) {
+                    if (activeBinding !== binding) return@postBindingUi
                     result.onSuccess(::renderBindingState).onFailure { error ->
                         bindingStatusView.setTextColor(Color.rgb(255, 130, 130))
                         bindingStatusView.text = "检查绑定状态失败：${error.message}"
@@ -545,6 +572,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun finishBindingPolling() {
+        bindingAttempt?.let(nativeSessionStore::abandonBinding)
+        bindingAttempt = null
         activeBinding = null
         bindingHandler.removeCallbacks(bindingPoll)
         scanBindButton.isEnabled = true
@@ -570,7 +599,7 @@ class MainActivity : ComponentActivity() {
                                 identity.publicKey,
                             )
                             val signature = deviceIdentityStore.sign(message)
-                            postUi { bindingStatusView.text = "正在验证设备密钥…" }
+                            postBindingUi(binding.attempt) { bindingStatusView.text = "正在验证设备密钥…" }
                             bindingClient.verifyRegistration(
                                 binding,
                                 challenge.ceremonyId,
@@ -578,52 +607,73 @@ class MainActivity : ComponentActivity() {
                                 identity.publicKey,
                                 signature,
                             ) { verification ->
-                                postUi {
-                                    verification.onSuccess { tokens ->
-                                        nativeSessionStore.save(tokens)
+                                postBindingUi(binding.attempt) {
+                                    val committed = verification.mapCatching {
+                                        nativeSessionStore.completeBinding(binding.attempt, it)
+                                    }
+                                    finishBindingPolling()
+                                    committed.onSuccess {
+                                        if (!it) return@postBindingUi
+                                        onAccountChanged()
+                                        deviceLoginButton.isEnabled = true
                                         bindingStatusView.setTextColor(Color.rgb(90, 225, 175))
-                                        bindingStatusView.text = "本机已安全绑定到账号。"
+                                        bindingStatusView.text = "本机已安全绑定到账号：${binding.server}"
                                         loadHosts()
                                     }.onFailure(::showBindingFailure)
-                                    scanBindButton.isEnabled = true
                                 }
                             }
                         } catch (error: Exception) {
-                            postUi {
+                            postBindingUi(binding.attempt) {
                                 showBindingFailure(error)
-                                scanBindButton.isEnabled = true
+                                finishBindingPolling()
                             }
                         }
                     }.onFailure { error ->
-                        postUi {
+                        postBindingUi(binding.attempt) {
                             showBindingFailure(error)
-                            scanBindButton.isEnabled = true
+                            finishBindingPolling()
                         }
                     }
                 }
             } catch (error: Exception) {
-                postUi {
+                postBindingUi(binding.attempt) {
                     showBindingFailure(error)
-                    scanBindButton.isEnabled = true
+                    finishBindingPolling()
                 }
             }
         }
     }
 
     private fun loginWithDeviceKey() {
+        val scope = nativeSessionStore.current()
+        if (nativeSessionStore.requiresTargetConfirmation(scope)) {
+            AlertDialog.Builder(this)
+                .setTitle("确认登录服务器")
+                .setMessage("旧版本记录了以下服务器。请核对地址，确认后才使用本机密钥登录：\n${scope.server}")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("登录") { _, _ ->
+                    if (nativeSessionStore.isCurrent(scope)) loginWithDeviceKey(scope)
+                }
+                .show()
+        } else {
+            loginWithDeviceKey(scope)
+        }
+    }
+
+    private fun loginWithDeviceKey(scope: NativeSessionScope) {
         deviceLoginButton.isEnabled = false
         bindingStatusView.setTextColor(Color.rgb(205, 214, 228))
         bindingStatusView.text = "正在验证本机身份…"
         probeExecutor.execute {
             val identity = deviceIdentityStore.current()
             if (identity == null) {
-                postUi {
+                postSessionUi(scope) {
                     showBindingFailure(IllegalStateException("本机尚未绑定，请先扫描网页二维码"))
                     deviceLoginButton.isEnabled = true
                 }
                 return@execute
             }
-            bindingClient.loginOptions(identity.deviceId) { result ->
+            bindingClient.loginOptions(scope, identity.deviceId) { result ->
                 result.onSuccess { challenge ->
                     try {
                         val signature = deviceIdentityStore.sign(
@@ -632,11 +682,12 @@ class MainActivity : ComponentActivity() {
                             ),
                         )
                         bindingClient.verifyLogin(
-                            challenge.ceremonyId, identity.deviceId, signature,
+                            scope, challenge.ceremonyId, identity.deviceId, signature,
                         ) { verification ->
-                            postUi {
-                                verification.onSuccess { tokens ->
-                                    nativeSessionStore.save(tokens)
+                            postSessionUi(scope) {
+                                verification.mapCatching { nativeSessionStore.completeLogin(scope, it) }.onSuccess {
+                                    if (!it) return@postSessionUi
+                                    onAccountChanged()
                                     bindingStatusView.setTextColor(Color.rgb(90, 225, 175))
                                     bindingStatusView.text = "本机密钥登录成功。"
                                     loadHosts()
@@ -645,13 +696,13 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     } catch (error: Exception) {
-                        postUi {
+                        postSessionUi(scope) {
                             showBindingFailure(error)
                             deviceLoginButton.isEnabled = true
                         }
                     }
                 }.onFailure { error ->
-                    postUi {
+                    postSessionUi(scope) {
                         showBindingFailure(error)
                         deviceLoginButton.isEnabled = true
                     }
@@ -665,68 +716,83 @@ class MainActivity : ComponentActivity() {
         bindingStatusView.text = "账号验证失败：${error.message ?: error.javaClass.simpleName}"
     }
 
+    private fun postSessionUi(scope: NativeSessionScope, action: () -> Unit) = postUi {
+        if (nativeSessionStore.isCurrent(scope)) action()
+    }
+
     private fun restoreNativeSession() {
-        val refreshToken = nativeSessionStore.refreshToken() ?: return
-        val accessGeneration = nativeAccessGeneration
+        val scope = nativeSessionStore.current()
+        val refresh = nativeSessionStore.refresh(scope)
+        if (refresh == null) {
+            if (nativeSessionStore.requiresLoginAfterUpgrade()) {
+                bindingStatusView.text = "旧登录无法确认签发服务器，请重新登录或重新扫码。"
+            }
+            return
+        }
         deviceLoginButton.isEnabled = false
         bindingStatusView.text = "正在恢复 Android 登录…"
-        bindingClient.refresh(refreshToken) { result ->
-            postUi {
-                if (accessGeneration != nativeAccessGeneration) return@postUi
+        bindingClient.refresh(refresh) { result ->
+            postSessionUi(scope) {
                 result.onSuccess { grant ->
-                    nativeSessionStore.updateAccess(grant.accessToken, grant.expiresIn)
+                    nativeSessionStore.updateAccess(scope, grant.accessToken, grant.expiresIn)
                     bindingStatusView.setTextColor(Color.rgb(90, 225, 175))
                     bindingStatusView.text = "Android 登录已恢复。"
                     loadHosts()
-                }.onFailure {
-                    nativeSessionStore.clear()
-                    showBindingFailure(it)
-                }
+                }.onFailure { showRefreshFailure(scope, it, ::showBindingFailure) }
                 deviceLoginButton.isEnabled = true
             }
         }
     }
 
     private fun withAccess(
+        scope: NativeSessionScope = nativeSessionStore.current(),
         isCurrent: () -> Boolean = { true },
         onFailure: (Throwable) -> Unit = ::showBindingFailure,
-        action: (String) -> Unit,
+        action: (NativeAccess) -> Unit,
     ) {
-        if (!isCurrent()) return
-        val accessGeneration = nativeAccessGeneration
-        val current = nativeSessionStore.accessToken
-        if (current != null && nativeSessionStore.accessExpiresAt > System.currentTimeMillis() + 30_000) {
+        if (!nativeSessionStore.isCurrent(scope) || !isCurrent()) return
+        val current = nativeSessionStore.access(scope)
+        if (current != null) {
             action(current)
             return
         }
-        val refreshToken = nativeSessionStore.refreshToken()
-        if (refreshToken == null) {
+        val refresh = nativeSessionStore.refresh(scope)
+        if (refresh == null) {
             onFailure(IllegalStateException("请先使用本机密钥登录"))
             return
         }
-        bindingClient.refresh(refreshToken) { result ->
-            postUi {
-                if (accessGeneration != nativeAccessGeneration || !isCurrent()) return@postUi
+        bindingClient.refresh(refresh) { result ->
+            postSessionUi(scope) {
+                if (!isCurrent()) return@postSessionUi
                 result.onSuccess { grant ->
-                    nativeSessionStore.updateAccess(grant.accessToken, grant.expiresIn)
-                    action(grant.accessToken)
-                }.onFailure {
-                    nativeSessionStore.clear()
-                    onFailure(it)
-                }
+                    nativeSessionStore.updateAccess(scope, grant.accessToken, grant.expiresIn)?.let(action)
+                }.onFailure { showRefreshFailure(scope, it, onFailure) }
             }
         }
     }
 
-    private fun loadHosts() = withAccess { accessToken ->
-        val accessGeneration = nativeAccessGeneration
+    private fun showRefreshFailure(scope: NativeSessionScope, error: Throwable, onFailure: (Throwable) -> Unit) {
+        if (error is BindingHttpFailure && error.status == 401 && nativeSessionStore.clear(scope) != null) {
+            onAccountChanged()
+            hostListView.removeAllViews()
+            deviceLoginButton.isEnabled = true
+            showBindingFailure(IllegalStateException("登录已过期，请重新登录"))
+        } else {
+            onFailure(error)
+        }
+    }
+
+    private fun onAccountChanged() {
+        if (sessionPolicy.hasManagedIntent()) disconnect("账号会话已变更，请重新选择电脑。")
+    }
+
+    private fun loadHosts() = withAccess { access ->
         hostListView.removeAllViews()
         hostListView.addView(textView(13f, Color.rgb(145, 154, 170)).apply {
             text = "正在载入电脑…"
         })
-        bindingClient.hosts(accessToken) { result ->
-            postUi {
-                if (accessGeneration != nativeAccessGeneration) return@postUi
+        bindingClient.hosts(access) { result ->
+            postSessionUi(access.scope) {
                 hostListView.removeAllViews()
                 result.onSuccess { hosts ->
                     if (hosts.isEmpty()) {
@@ -739,7 +805,7 @@ class MainActivity : ComponentActivity() {
                             "${if (host.online) "●" else "○"} ${host.name}",
                         ).apply {
                             isEnabled = host.online && session == null
-                            setOnClickListener { connectManagedHost(host.id) }
+                            setOnClickListener { connectManagedHost(host.id, access.scope) }
                         }, matchWrap(top = 4))
                     }
                 }.onFailure(::showBindingFailure)
@@ -747,37 +813,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun connectManagedHost(hostId: String) {
-        if (session != null || connectionPreparing) return
+    private fun connectManagedHost(hostId: String, account: NativeSessionScope) {
+        if (!nativeSessionStore.isCurrent(account) || session != null || connectionPreparing) return
         val video = readConnectionSettings() ?: return
-        val generation = sessionPolicy.start(hostId) ?: return
+        val generation = sessionPolicy.start(hostId, account) ?: return
         bindingHandler.removeCallbacks(tryResume)
-        requestManagedInvite(generation, hostId, video, ManagedHostRequest.Connect)
+        requestManagedInvite(generation, hostId, account, video, ManagedHostRequest.Connect)
     }
 
     private fun requestManagedInvite(
         generation: Long,
         hostId: String,
+        account: NativeSessionScope,
         video: VideoConnectionSettings,
         operation: ManagedHostRequest,
     ) {
         fun current() = sessionPolicy.isCurrent(generation) && sessionPolicy.foreground
-        if (!current()) return
+        if (!current() || !nativeSessionStore.isCurrent(account)) return
         val recovering = operation is ManagedHostRequest.Resume
         updateConnectionControls(busy = true)
         connectionPreparing = true
         showStatus(if (recovering) "正在请求安全恢复…" else "正在请求电脑连接…")
         managedConnector.request(
             hostId = hostId,
+            account = account,
             operation = operation,
             current = ::current,
             onInvite = { response ->
-                val invite = runCatching { InviteParser.parse(response.invite) }.getOrNull()
-                if (invite != null && sessionPolicy.acceptManagedInvite(
-                        generation, response.connectionId, invite.sessionId,
-                    )
-                ) {
-                    startRtc(generation, invite, video)
+                val invite = response.invite
+                if (sessionPolicy.acceptManagedInvite(generation, response.connectionId, invite.sessionId)) {
+                    startRtc(generation, invite, video, account)
                 } else {
                     val message = if (recovering) ManagedHostConnector.RECOVERY_FAILED else "没有收到有效的新邀请"
                     finishConnectionAttempt(generation, message)
@@ -788,20 +853,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun logoutNativeSession() {
-        val accessGeneration = ++nativeAccessGeneration
+        val scope = nativeSessionStore.current()
+        val refresh = nativeSessionStore.refresh(scope)
+        val loggedOut = nativeSessionStore.clear(scope, cancelBinding = true) ?: return
         disconnect("已停止当前连接和自动恢复")
-        val refreshToken = nativeSessionStore.refreshToken()
-        nativeSessionStore.clear()
-        hostListView.removeAllViews()
+        finishBindingPolling()
         deviceLoginButton.isEnabled = true
-        if (refreshToken == null) {
+        hostListView.removeAllViews()
+        if (refresh == null) {
             bindingStatusView.text = "当前没有 Android 登录。"
             return
         }
-        bindingStatusView.text = "正在退出 Android 账号…"
-        bindingClient.logout(refreshToken) { result ->
-            postUi {
-                if (accessGeneration != nativeAccessGeneration) return@postUi
+        bindingStatusView.text = "已清除本地登录，正在通知服务器…"
+        bindingClient.logout(refresh) { result ->
+            postSessionUi(loggedOut) {
                 if (result.isSuccess) {
                     bindingStatusView.text = "已退出 Android 账号。"
                 } else {
@@ -846,7 +911,12 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun startRtc(generation: Long, invite: ConnectionInvite, videoSettings: VideoConnectionSettings) {
+    private fun startRtc(
+        generation: Long,
+        invite: ConnectionInvite,
+        videoSettings: VideoConnectionSettings,
+        account: NativeSessionScope? = null,
+    ) {
         sessionVideoSettings = videoSettings
         val config = videoSettings.toClientConfig()
         videoSettingsStore.save(videoSettings)
@@ -859,12 +929,16 @@ class MainActivity : ComponentActivity() {
         probeExecutor.execute {
             val runtime = runCatching { app.rtcRuntime }
             postSessionUi(generation) {
+                if (account != null && !nativeSessionStore.isCurrent(account)) {
+                    finishConnectionAttempt(generation, "账号会话已变更，请重新选择电脑。")
+                    return@postSessionUi
+                }
                 runtime.onSuccess { readyRuntime ->
                     try {
                         ensureRemoteRenderer(generation, readyRuntime)
                         val readySession = RtcSession(
                             runtime = readyRuntime,
-                            httpClient = app.httpClient,
+                            httpClient = if (account == null) app.httpClient else bindingClient.managedSignalTransport,
                             invite = invite,
                             clientConfig = config,
                             audioBitrateKbps = videoSettings.audioBitrateKbps,
@@ -1136,6 +1210,7 @@ class MainActivity : ComponentActivity() {
         RemoteSessionService.stop(this)
         releaseRemoteRenderer()
         probeExecutor.shutdownNow()
+        bindingAttempt?.let(nativeSessionStore::abandonBinding)
         bindingHandler.removeCallbacks(bindingPoll)
         super.onDestroy()
     }

@@ -2,10 +2,14 @@ package top.ozaoza.remoe
 
 import android.app.Application
 import okhttp3.OkHttpClient
+import top.ozaoza.remoe.auth.NativeSessionStore
+import top.ozaoza.remoe.binding.AndroidBindingClient
 import top.ozaoza.remoe.diagnostics.DiagnosticLog
 import top.ozaoza.remoe.rtc.RtcRuntime
 
 class RemoeApplication : Application() {
+    internal val nativeSessionStore by lazy { NativeSessionStore(this, AndroidBindingClient.DEFAULT_SERVER) }
+
     val rtcRuntime: RtcRuntime by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         RtcRuntime.create(this).also {
             diagnosticLog.append("application", "WebRTC runtime initialized on demand")
