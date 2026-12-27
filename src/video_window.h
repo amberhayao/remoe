@@ -39,6 +39,7 @@ public:
     [[nodiscard]] const char* loop_exit_reason() const noexcept { return loop_exit_reason_; }
     void update_transfer_statistics(double video_mbps, double network_mb_per_second) noexcept;
     void update_frame_age(double age_ms) noexcept;
+    void update_host_encode_time(std::uint32_t encode_time_us) noexcept;
     void update_weak_network_status(bool rtp_received, std::uint32_t host_target_bps,
                                     bool target_changed) noexcept;
     void set_input_callback(std::function<bool(const protocol::InputEvent&)> callback);
@@ -71,6 +72,7 @@ private:
     std::atomic_bool rtp_received_{false};
     std::atomic_uint32_t host_target_bps_{0};
     std::atomic_bool host_target_changed_{false};
+    std::atomic_uint32_t host_encode_time_us_{0};
     std::atomic<double> frame_age_ms_{0.0};
     std::atomic<double> video_mbps_{0.0};
     std::atomic<double> network_mb_per_second_{0.0};

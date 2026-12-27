@@ -2,6 +2,7 @@
 #include "av1_rtp_receiver.h"
 #include "weak_video.h"
 #include "adaptive_resolution.h"
+#include "protocol.h"
 
 #include <rtc/rtc.hpp>
 
@@ -926,6 +927,8 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
     std::shared_ptr<rtc::DataChannel> video_data_channel;
     const std::shared_ptr<RepairLink> repair = std::make_shared<RepairLink>();
     std::atomic_bool repair_agreed{false};
+    std::atomic_bool offered_stream_status_v12{false};
+    std::atomic_bool stream_status_v12_agreed{false};
     std::shared_ptr<rtc::Track> video_track;
     std::shared_ptr<rtc::Track> audio_track;
     std::atomic_bool audio_open{false};
@@ -1010,8 +1013,19 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
             if (const auto self = weak_self.lock(); self && !self->closing.load()) {
                 if (self->offers_repair() || self->repair_agreed.load())
                     description.addAttribute(weak::capability);
+                const auto type = description.typeString();
+                if (type == "offer" && self->configuration.role == Role::Offerer &&
+                    self->configuration.video_direction == VideoDirection::ReceiveOnly) {
+                    description.addAttribute(protocol::kStreamStatusV12Attribute);
+                    self->offered_stream_status_v12 = true;
+                } else if (type == "answer" && self->configuration.role == Role::Answerer &&
+                           self->configuration.video_direction == VideoDirection::SendOnly) {
+                    const bool supported = self->offered_stream_status_v12.load();
+                    if (supported) description.addAttribute(protocol::kStreamStatusV12Attribute);
+                    self->stream_status_v12_agreed = supported;
+                }
                 invoke_callback(self->callbacks.on_local_description,
-                    LocalDescription{std::string(description), description.typeString()});
+                    LocalDescription{std::string(description), type});
             }
         });
         peer_connection->onLocalCandidate([weak_self](rtc::Candidate candidate) {
@@ -1547,6 +1561,8 @@ void WebRtcTransport::set_remote_description(std::string_view sdp, std::string_v
     const auto attributes = remote.attributes();
     const bool peer_supports_repair =
         std::find(attributes.begin(), attributes.end(), weak::capability) != attributes.end();
+    const bool peer_supports_stream_status_v12 =
+        std::find(attributes.begin(), attributes.end(), protocol::kStreamStatusV12Attribute) != attributes.end();
     impl_->repair_agreed = peer_supports_repair && (impl_->offers_repair() ||
         (impl_->configuration.video_direction == VideoDirection::SendOnly &&
          impl_->configuration.video_codec == VideoCodec::AV1));
@@ -1568,13 +1584,31 @@ void WebRtcTransport::set_remote_description(std::string_view sdp, std::string_v
             }
         }
     }
-    impl_->peer_connection->setRemoteDescription(std::move(remote));
+    const bool accepting_offer = type == "offer" && impl_->configuration.role == Role::Answerer;
+    if (accepting_offer) impl_->offered_stream_status_v12 = peer_supports_stream_status_v12;
+    try {
+        impl_->peer_connection->setRemoteDescription(std::move(remote));
+    } catch (...) {
+        if (accepting_offer) {
+            impl_->offered_stream_status_v12 = false;
+            impl_->stream_status_v12_agreed = false;
+        }
+        throw;
+    }
+    if (type == "answer" && impl_->configuration.role == Role::Offerer) {
+        impl_->stream_status_v12_agreed =
+            impl_->offered_stream_status_v12.load() && peer_supports_stream_status_v12;
+    }
     if (type == "answer" && impl_->offers_repair() && impl_->repair_agreed) {
         rtc::DataChannelInit init;
         init.reliability.unordered = true;
         init.reliability.maxRetransmits = 0;
         impl_->attach_repair(impl_->peer_connection->createDataChannel(weak::label, std::move(init)));
     }
+}
+
+bool WebRtcTransport::has_stream_status_v12() const noexcept {
+    return impl_->stream_status_v12_agreed.load();
 }
 
 void WebRtcTransport::add_remote_candidate(std::string_view candidate, std::string_view mid) {
@@ -1607,6 +1641,18 @@ bool WebRtcTransport::send_binary(std::span<const std::uint8_t> message) noexcep
         impl_->report_error(error.what());
         return false;
     }
+}
+
+bool WebRtcTransport::send_stream_status(std::uint32_t media_bitrate_bps,
+                                         std::uint64_t pacing_bitrate_bps,
+                                         std::uint32_t encode_time_us) noexcept {
+    protocol::StreamStatusV12 status;
+    if (!has_stream_status_v12()) status.base = protocol::StreamStatus{};
+    status.base.media_bitrate_bps = media_bitrate_bps;
+    status.base.pacing_bitrate_bps = pacing_bitrate_bps;
+    status.encode_time_us = encode_time_us;
+    return send_binary(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(&status), status.base.header_size));
 }
 
 bool WebRtcTransport::send_video_binary(std::span<const std::uint8_t> message) noexcept {

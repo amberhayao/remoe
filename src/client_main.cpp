@@ -5,6 +5,7 @@
 #include "frame_age.h"
 #include "launcher_window.h"
 #include "protocol.h"
+#include "stream_status.h"
 #include "video_chunk_assembler.h"
 #include "windows_audio.h"
 #include "video_recovery_watchdog.h"
@@ -547,6 +548,7 @@ int run(const remoe::ClientOptions& options) {
         bool received_rtp_frame = false;
         std::atomic_bool first_frame_presented{false};
         remoe::ClientHostRate host_rate;
+        std::uint32_t host_encode_time_us = 0;
     };
     const auto state = std::make_shared<ClientSessionState>();
     struct SessionVideoSummary {
@@ -636,19 +638,25 @@ int run(const remoe::ClientOptions& options) {
     control_callbacks.on_binary = [state, fail, weak_network, ceiling_bps = request.bitrate_bps](
                                       std::vector<std::uint8_t> message) {
         const auto client_receive_us = FrameAgeTracker::now_us();
-        if (weak_network && message.size() >= sizeof(std::uint32_t)) {
+        if (message.size() >= sizeof(std::uint32_t)) {
             std::uint32_t magic = 0;
             std::memcpy(&magic, message.data(), sizeof(magic));
             if (magic == remoe::protocol::kStreamStatusMagic) {
-                remoe::protocol::StreamStatus status;
-                if (message.size() != sizeof(status)) return; // Optional telemetry, not a handshake.
-                std::memcpy(&status, message.data(), sizeof(status));
                 std::lock_guard lock(state->mutex);
-                if (state->host_rate.observe(status, ceiling_bps)) {
-                    diagnostic_log().write("Host rate report: target_bps=" + std::to_string(status.media_bitrate_bps) +
-                        ", pacer_bps=" + std::to_string(status.pacing_bitrate_bps) +
-                        ", target_change_observed=" + (state->host_rate.target_changed ? "yes" : "no") +
-                        ", client_monotonic_us=" + std::to_string(client_receive_us));
+                const auto decoded = remoe::protocol::decode_stream_status(message,
+                    state->transport && state->transport->has_stream_status_v12());
+                if (!decoded) return; // Optional telemetry, not a handshake.
+                state->host_encode_time_us = decoded->encode_time_us;
+                if (state->window) state->window->update_host_encode_time(state->host_encode_time_us);
+                const auto previous_target = state->host_rate.last_target_bps;
+                if (weak_network && state->host_rate.observe(decoded->rate, ceiling_bps)) {
+                    if (previous_target != decoded->rate.media_bitrate_bps ||
+                        message.size() == sizeof(remoe::protocol::StreamStatus)) {
+                        diagnostic_log().write("Host rate report: target_bps=" + std::to_string(decoded->rate.media_bitrate_bps) +
+                            ", pacer_bps=" + std::to_string(decoded->rate.pacing_bitrate_bps) +
+                            ", target_change_observed=" + (state->host_rate.target_changed ? "yes" : "no") +
+                            ", client_monotonic_us=" + std::to_string(client_receive_us));
+                    }
                     if (state->window) {
                         state->window->update_weak_network_status(state->received_rtp_frame,
                             state->host_rate.last_target_bps, state->host_rate.target_changed);
@@ -948,6 +956,7 @@ int run(const remoe::ClientOptions& options) {
     {
         std::lock_guard lock(state->mutex);
         state->window = &window;
+        window.update_host_encode_time(state->host_encode_time_us);
         if (weak_network) {
             window.update_weak_network_status(state->received_rtp_frame,
                 state->host_rate.last_target_bps, state->host_rate.target_changed);
