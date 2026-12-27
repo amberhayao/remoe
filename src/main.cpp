@@ -2,6 +2,7 @@
 #include "gdi_capture.h"
 #include "x264_encoder.h"
 #else
+#include "dd_capture_recovery.h"
 #include "desktop_capture.h"
 #include "video_encoder.h"
 #endif
@@ -1644,7 +1645,11 @@ int run(const Options& options) {
         auto next_adaptive_update = Clock::now() + std::chrono::milliseconds(250);
         remoe::MediaRecovery media_recovery;
         bool media_rebuild_pending = false;
+#if defined(REMOE_X264_HOST)
         bool capture_unavailable = false;
+#else
+        remoe::DdCaptureRecovery capture_recovery;
+#endif
         const auto media_failed = [&](const char* stage, const std::exception& error) {
 #if !defined(REMOE_X264_HOST)
             if (encoder) encoder->discard_input();
@@ -1826,6 +1831,13 @@ int run(const Options& options) {
                  control_channel->video_buffered_amount() > low_latency_buffer_limit)) {
                 continue;
             }
+#if !defined(REMOE_X264_HOST)
+            // No encoder surface is checked out between capture probes.
+            const auto probe = capture_recovery.probe(Clock::now(),
+                g_running && session_running && control_channel->is_open());
+            if (probe == remoe::DdCaptureRecovery::Probe::Stop) break;
+            if (probe == remoe::DdCaptureRecovery::Probe::Wait) continue;
+#endif
             std::vector<remoe::EncodedVideoFrame> packets;
             std::int64_t timestamp = 0;
             try {
@@ -1837,18 +1849,27 @@ int run(const Options& options) {
                                                       std::chrono::milliseconds(100));
 #endif
             if (result != remoe::CaptureResult::Frame) {
-#if !defined(REMOE_X264_HOST)
-                encoder->discard_input();
-#endif
-                // A quiet desktop is not a failed capture, and neither result
-                // is proof of recovery until a fresh image is encoded.
+#if defined(REMOE_X264_HOST)
                 if (result == remoe::CaptureResult::Unavailable && !capture_unavailable) {
                     std::fprintf(stderr, "Desktop capture temporarily unavailable; waiting for recovery.\n");
                     capture_unavailable = true;
                 }
+#else
+                encoder->discard_input();
+                if (!capture_recovery.recovering() && result != remoe::CaptureResult::NoFrame) {
+                    std::fprintf(stderr, "Desktop capture %s; backing off capture probes.\n",
+                                 result == remoe::CaptureResult::InvalidFrame ? "dropped an invalid frame" : "temporarily unavailable");
+                }
+                if (capture_recovery.observe(result, Clock::now()) ==
+                    remoe::DdCaptureRecovery::Action::RecreateDuplication) {
+                    capture.release_duplication();
+                }
+#endif
                 continue;
             }
+#if defined(REMOE_X264_HOST)
             capture_unavailable = false;
+#endif
             if (capture.take_recovered()) key_frame_requested = true;
             // Timestamp the completed capture, before encoding and RTP pacing,
             // so WebRTC's captureTime-based telemetry covers the entire media
@@ -1874,6 +1895,12 @@ int run(const Options& options) {
             }
             if (media_recovery.failures()) std::fprintf(stderr, "Media frame recovered in existing WebRTC session.\n");
             media_recovery.succeeded();
+#if !defined(REMOE_X264_HOST)
+            if (capture_recovery.observe(remoe::CaptureResult::Frame, Clock::now()) ==
+                remoe::DdCaptureRecovery::Action::Stabilized) {
+                std::fprintf(stderr, "Desktop capture stabilized in existing WebRTC session.\n");
+            }
+#endif
             bool failed = false;
             for (const auto& packet : packets) {
                 const auto result = low_latency_video
