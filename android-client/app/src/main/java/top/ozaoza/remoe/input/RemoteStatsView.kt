@@ -123,14 +123,41 @@ internal class RemoteStatsView(context: Context) : AppCompatTextView(context) {
                 }
             }
             MotionEvent.ACTION_UP -> if (moving) {
-                if (travelX() > 0) horizontal = translationX / travelX()
-                if (travelY() > 0) vertical = translationY / travelY()
-                prefs.edit { putFloat("x", horizontal); putFloat("y", vertical) }
+                settleAndSavePosition()
             } else {
                 performClick()
             }
             MotionEvent.ACTION_CANCEL -> place()
         }
         return true
+    }
+
+    private fun settleAndSavePosition() {
+        val root = parent as ViewGroup
+        val margins = layoutParams as ViewGroup.MarginLayoutParams
+        val threshold = (SNAP_THRESHOLD_DP * resources.displayMetrics.density).toInt()
+        val maxX = travelX()
+        val maxY = travelY()
+        if (maxX > 0) {
+            translationX = snapOffset(translationX, maxX, left - root.paddingLeft, margins.rightMargin, threshold)
+            horizontal = translationX / maxX
+        }
+        if (maxY > 0) {
+            translationY = snapOffset(translationY, maxY, top - root.paddingTop, margins.bottomMargin, threshold)
+            vertical = translationY / maxY
+        }
+        prefs.edit { putFloat("x", horizontal); putFloat("y", vertical) }
+    }
+
+    // Check distance to the edge, but snap to the legal endpoints (which already include the margins).
+    private fun snapOffset(offset: Float, travel: Float, startInset: Int, endInset: Int, threshold: Int): Float =
+        when {
+            startInset + offset < threshold -> 0f
+            endInset + travel - offset < threshold -> travel
+            else -> offset
+        }
+
+    private companion object {
+        const val SNAP_THRESHOLD_DP = 56
     }
 }
