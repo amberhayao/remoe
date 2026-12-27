@@ -11,9 +11,6 @@ std::unique_ptr<VideoEncoder> create_vpl_encoder(
     VideoCodec, ID3D11Device*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
     protocol::VideoRateControl, std::uint32_t);
 #endif
-std::unique_ptr<VideoEncoder> create_nvenc_encoder(
-    VideoCodec, ID3D11Device*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
-    protocol::VideoRateControl, std::uint32_t);
 
 std::unique_ptr<VideoEncoder> create_preferred_av1_encoder(
     ID3D11Device* device, std::uint32_t width, std::uint32_t height,

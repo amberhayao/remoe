@@ -1,6 +1,12 @@
-#if defined(REMOE_X264_HOST)
+#if defined(REMOE_X264_HOST) || defined(REMOE_GDI_HARDWARE_HOST)
+#define REMOE_GDI_CAPTURE_HOST 1
 #include "gdi_capture.h"
+#endif
+
+#if defined(REMOE_X264_HOST)
 #include "x264_encoder.h"
+#elif defined(REMOE_GDI_HARDWARE_HOST)
+#include "cpu_av1_encoder.h"
 #else
 #include "dd_capture_recovery.h"
 #include "desktop_capture.h"
@@ -544,6 +550,10 @@ void print_help() {
     constexpr const char* description =
         "remoe_host_x264 - Windows GDI software H.264 streaming host\n\n";
     constexpr const char* executable = "remoe_host_x264";
+#elif defined(REMOE_GDI_HARDWARE_HOST)
+    constexpr const char* description =
+        "remoe_host_gdi - Windows GDI hardware streaming host (NVENC)\n\n";
+    constexpr const char* executable = "remoe_host_gdi";
 #else
     constexpr const char* description =
         "remoe_host - Windows desktop hardware AV1 streaming host\n\n";
@@ -558,7 +568,7 @@ void print_help() {
         "  --vdd-device <id>  Full Windows PnP instance ID of that virtual adapter\n"
         "  --display <index>  Select a physical display from that list instead of --output\n"
         "                     List again after a display topology change\n"
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
         "  --display-panel   Open startup display settings before an interactive launch\n"
 #endif
         "  --max-fps <1-240>  Optional maximum client frame rate (default: unlimited)\n"
@@ -631,7 +641,7 @@ Options parse_options(int argc, char** argv) {
         (options.manage_vdd && !remoe::virtual_display_instance(options.vdd_device))) {
         throw std::runtime_error("--manage-vdd requires --vdd-device with a full ROOT/SWD device instance ID");
     }
-#if defined(REMOE_X264_HOST)
+#if defined(REMOE_GDI_CAPTURE_HOST)
     if (options.manage_vdd) throw std::runtime_error("--manage-vdd requires the Desktop Duplication host");
 #endif
     if (options.manage_vdd && (options.output || options.physical_display || options.check_encoder)) {
@@ -907,8 +917,12 @@ int run(const Options& options) {
         const auto displays = remoe::enumerate_physical_displays();
         physical_monitor_path = remoe::select_physical_display(displays, *options.physical_display).monitor_path;
     }
-#if defined(REMOE_X264_HOST)
+#if defined(REMOE_GDI_CAPTURE_HOST)
+#if defined(REMOE_GDI_HARDWARE_HOST)
+    std::cout << "remoe_host_gdi " << REMOE_VERSION << " (protocol v"
+#else
     std::cout << "remoe_host_x264 " << REMOE_VERSION << " (protocol v"
+#endif
               << remoe::protocol::kVersion << ")\n";
     remoe::GdiCapture initial_capture(output, physical_monitor_path);
     auto* capture = &initial_capture;
@@ -962,6 +976,33 @@ int run(const Options& options) {
         std::cout << "H.264 encoder check passed: " << frames.front().data.size()
                   << " bytes, " << (frames.front().key_frame ? "key frame" : "frame")
                   << "; runtime bitrate update passed\n";
+        return 0;
+#elif defined(REMOE_GDI_HARDWARE_HOST)
+        if (capture->acquire_frame(std::chrono::milliseconds(250)) != remoe::CaptureResult::Frame) {
+            throw std::runtime_error("GDI desktop capture failed during the encoder check");
+        }
+        const std::span<const std::uint8_t> bgra(
+            capture->pixels(), static_cast<std::size_t>(capture->stride()) * capture->height());
+        unsigned passed = 0;
+        for (const auto codec : {remoe::VideoCodec::AV1, remoe::VideoCodec::H265, remoe::VideoCodec::H264}) {
+            try {
+                auto encoder = remoe::create_cpu_video_encoder(codec, width, height, 30, 8'000'000);
+                auto frames = encoder->encode(bgra, capture->width(), capture->height(), capture->stride(), true);
+                if (frames.empty()) frames = encoder->drain();
+                if (frames.empty() || frames.front().data.empty()) {
+                    throw std::runtime_error("produced no test frame");
+                }
+                if (!encoder->reconfigure_bitrate(10'000'000)) {
+                    throw std::runtime_error("rejected runtime bitrate reconfiguration");
+                }
+                std::cout << remoe::video_codec_name(codec) << " encoder check passed: "
+                          << frames.front().data.size() << " bytes; runtime bitrate update passed\n";
+                ++passed;
+            } catch (const std::exception& error) {
+                std::cerr << remoe::video_codec_name(codec) << " encoder check skipped: " << error.what() << '\n';
+            }
+        }
+        if (!passed) throw std::runtime_error("no GDI NVENC encoder passed the check");
         return 0;
 #else
         auto encoder = remoe::create_preferred_av1_encoder(
@@ -1031,7 +1072,7 @@ int run(const Options& options) {
     std::cout << (options.physical_display ? "Physical display " : "Display output ")
               << options.physical_display.value_or(output) << ": " << capture->width() << 'x'
               << capture->height();
-#if defined(REMOE_X264_HOST)
+#if defined(REMOE_GDI_CAPTURE_HOST)
     std::wcout << L" (GDI " << capture->device_name() << L")";
 #endif
     std::cout << "\nClient FPS limit: ";
@@ -1058,11 +1099,15 @@ int run(const Options& options) {
     const remoe::VideoCodecs host_codecs{remoe::VideoCodec::H264, {remoe::VideoCodec::H264}};
 #else
     remoe::VideoCodecs host_codecs{remoe::VideoCodec::AV1, {}};
-    // Test encoder initialization on this capture device before offering a fallback.
+    // Test encoder initialization before offering a fallback.
     // Legacy clients still use the original AV1 path, even if a probe fails.
     for (const auto codec : {remoe::VideoCodec::AV1, remoe::VideoCodec::H265, remoe::VideoCodec::H264}) {
         try {
+#if defined(REMOE_GDI_HARDWARE_HOST)
+            auto probe = remoe::create_cpu_video_encoder(codec, 1280, 720, 30, 8'000'000);
+#else
             auto probe = remoe::create_hardware_video_encoder(codec, capture->device(), 1280, 720, 30, 8'000'000);
+#endif
             host_codecs.candidates->push_back(codec);
         } catch (const std::exception& error) {
             std::cerr << remoe::video_codec_name(codec) << " encoder unavailable for RTP negotiation: "
@@ -1101,7 +1146,7 @@ int run(const Options& options) {
         std::atomic<DWORD> clipboard_sequence{GetClipboardSequenceNumber()};
         std::atomic_uint32_t outbound_clipboard_sequence{0};
         std::mutex input_mutex;
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
         namespace displays = remoe::display_session;
         remoe::ManagedVirtualDisplay session_vdd(vdd_instance);
         std::unique_ptr<remoe::DesktopCapture> selected_capture;
@@ -1150,7 +1195,7 @@ int run(const Options& options) {
         if (clipboard_history_available) {
             control_callbacks.control_extensions.push_back(remoe::SessionExtension::ClipboardHistory);
         }
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
         if (!display_locked) {
             control_callbacks.control_extensions.push_back(remoe::SessionExtension::Displays);
         }
@@ -1275,7 +1320,7 @@ int run(const Options& options) {
                     return;
                 }
                 if (remoe::display_session::matches(message)) {
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
                     const auto* transport = active_transport.load();
                     const auto command = displays::decode_request(message);
                     if (!display_controls_ready || !transport || !command ||
@@ -1442,7 +1487,7 @@ int run(const Options& options) {
             }
             if (event.type != remoe::protocol::InputType::MouseMove &&
                 event.type != remoe::protocol::InputType::MouseMoveRelative) text_edit_chain.invalidate();
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
             if (valid_header && (display_input_paused || display_target_missing) &&
                 event.type != remoe::protocol::InputType::Keyboard) return;
 #endif
@@ -1561,7 +1606,7 @@ int run(const Options& options) {
             (request.flags & remoe::protocol::kClientStreamStatus) != 0;
         const bool cursor_state_enabled =
             (request.flags & remoe::protocol::kClientCursorState) != 0;
-#if defined(REMOE_X264_HOST)
+#if defined(REMOE_GDI_CAPTURE_HOST)
         // Cursor-aware clients draw the pointer from Host feedback. Keep GDI
         // compositing only for older/native clients that do not request it.
         capture->set_cursor_compositing_enabled(!cursor_state_enabled);
@@ -1605,9 +1650,15 @@ int run(const Options& options) {
                       << settings.bitrate_bps / 1'000'000.0 << " Mbps\n";
         }
 
-        auto encoded_width = scaled_dimension(capture->width(), settings.scale_percent);
-        auto encoded_height = scaled_dimension(capture->height(), settings.scale_percent);
-#if !defined(REMOE_X264_HOST)
+#if defined(REMOE_GDI_HARDWARE_HOST)
+        // The GDI upload path encodes at capture size without scaling.
+        const auto encode_scale_percent = 100u;
+#else
+        const auto encode_scale_percent = settings.scale_percent;
+#endif
+        auto encoded_width = scaled_dimension(capture->width(), encode_scale_percent);
+        auto encoded_height = scaled_dimension(capture->height(), encode_scale_percent);
+#if !defined(REMOE_GDI_CAPTURE_HOST)
         remoe::ResolutionLadder resolution({encoded_width, encoded_height}, settings.bitrate_bps);
         auto resolution_budget = settings.bitrate_bps;
 #endif
@@ -1615,6 +1666,9 @@ int run(const Options& options) {
         const auto create_session_encoder = [&](std::uint32_t width, std::uint32_t height) {
 #if defined(REMOE_X264_HOST)
             return remoe::create_x264_h264_encoder(width, height, settings.fps, working_bitrate_bps);
+#elif defined(REMOE_GDI_HARDWARE_HOST)
+            return remoe::create_cpu_video_encoder(video_codec, width, height, settings.fps,
+                working_bitrate_bps, settings.rate_control, settings.quality);
 #else
             return remoe::create_hardware_video_encoder(video_codec, capture->device(), width, height,
                 settings.fps, working_bitrate_bps, settings.rate_control, settings.quality);
@@ -1623,7 +1677,7 @@ int run(const Options& options) {
         decltype(create_session_encoder(encoded_width, encoded_height)) encoder;
         try {
             encoder = create_session_encoder(encoded_width, encoded_height);
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
             capture->use_device(encoder->device());
 #endif
         } catch (const std::exception& error) {
@@ -1639,7 +1693,11 @@ int run(const Options& options) {
         } else {
             std::cout << settings.bitrate_bps / 1'000'000.0 << " Mbps CBR";
         }
+#if defined(REMOE_GDI_HARDWARE_HOST)
+        std::cout << ", capture resolution ("
+#else
         std::cout << ", " << settings.scale_percent << "% resolution ("
+#endif
                   << encoded_width << 'x' << encoded_height << ")\n";
 
         remoe::protocol::StreamHeader stream_header;
@@ -1843,13 +1901,13 @@ int run(const Options& options) {
         std::uint32_t reported_encode_time_us = 0;
         remoe::MediaRecovery media_recovery;
         bool media_rebuild_pending = false;
-#if defined(REMOE_X264_HOST)
+#if defined(REMOE_GDI_CAPTURE_HOST)
         bool capture_unavailable = false;
 #else
         remoe::DdCaptureRecovery capture_recovery;
 #endif
         const auto media_failed = [&](const char* stage, const std::exception& error) {
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
             if (encoder) encoder->discard_input();
 #endif
             media_rebuild_pending = true;
@@ -1859,7 +1917,7 @@ int run(const Options& options) {
                          retry ? "rebuilding media in existing WebRTC session" : "retry budget exhausted; closing client session only");
             if (!retry) session_running = false;
         };
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
         const bool display_enabled = control_channel->supports_extension(remoe::SessionExtension::Displays);
         struct DisplayChoice { remoe::PhysicalDisplay target; bool virtual_display; std::uint32_t id = 0; };
         std::vector<DisplayChoice> display_choices;
@@ -1994,7 +2052,7 @@ int run(const Options& options) {
         }
 #endif
         while (g_running && session_running && control_channel->is_open()) {
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
             if (display_enabled) {
                 const auto now = Clock::now();
                 if (!pending_display) {
@@ -2181,7 +2239,7 @@ int run(const Options& options) {
                     encoder.reset();
                     capture->reset_device();
                     encoder = create_session_encoder(encoded_width, encoded_height);
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
                     capture->use_device(encoder->device());
 #endif
                     first_input = true;
@@ -2229,7 +2287,7 @@ int run(const Options& options) {
                         controller->observe_network(rtt);
                     }
                     if (auto decision = controller->take_decision()) {
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
                         resolution_budget = decision->media_bitrate_bps;
 #endif
                         const auto old_bitrate = working_bitrate_bps;
@@ -2273,7 +2331,7 @@ int run(const Options& options) {
                         }
                         if (media_rebuild_pending) continue;
                     }
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
                     // Only a peer that acknowledged the repair extension can
                     // reset its AV1 decoder at an in-session sequence change.
                     if (video_codec == remoe::VideoCodec::AV1 && control_channel->has_video_repair()) {
@@ -2346,7 +2404,7 @@ int run(const Options& options) {
                  control_channel->video_buffered_amount() > low_latency_buffer_limit)) {
                 continue;
             }
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
             // No encoder surface is checked out between capture probes.
             const auto probe = capture_recovery.probe(Clock::now(),
                 g_running && session_running && control_channel->is_open());
@@ -2356,7 +2414,7 @@ int run(const Options& options) {
             std::vector<remoe::EncodedVideoFrame> packets;
             std::int64_t timestamp = 0;
             try {
-#if defined(REMOE_X264_HOST)
+#if defined(REMOE_GDI_CAPTURE_HOST)
             const auto result = capture->acquire_frame(std::chrono::milliseconds(100));
 #else
             ID3D11Texture2D* texture = encoder->input_texture();
@@ -2364,7 +2422,7 @@ int run(const Options& options) {
                                                       std::chrono::milliseconds(100));
 #endif
             if (result != remoe::CaptureResult::Frame) {
-#if defined(REMOE_X264_HOST)
+#if defined(REMOE_GDI_CAPTURE_HOST)
                 if (result == remoe::CaptureResult::Unavailable && !capture_unavailable) {
                     std::fprintf(stderr, "Desktop capture temporarily unavailable; waiting for recovery.\n");
                     capture_unavailable = true;
@@ -2382,7 +2440,7 @@ int run(const Options& options) {
 #endif
                 continue;
             }
-#if defined(REMOE_X264_HOST)
+#if defined(REMOE_GDI_CAPTURE_HOST)
             capture_unavailable = false;
 #endif
             if (capture->take_recovered()) key_frame_requested = true;
@@ -2396,7 +2454,7 @@ int run(const Options& options) {
                 first_input || key_frame_requested.exchange(false);
             first_input = false;
             const auto before_encode = stream_status_v12 ? Clock::now() : Clock::time_point{};
-#if defined(REMOE_X264_HOST)
+#if defined(REMOE_GDI_CAPTURE_HOST)
             packets = encoder->encode(
                 std::span<const std::uint8_t>(
                     capture->pixels(),
@@ -2418,7 +2476,7 @@ int run(const Options& options) {
             }
             if (media_recovery.failures()) std::fprintf(stderr, "Media frame recovered in existing WebRTC session.\n");
             media_recovery.succeeded();
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
             if (capture_recovery.observe(remoe::CaptureResult::Frame, Clock::now()) ==
                 remoe::DdCaptureRecovery::Action::Stabilized) {
                 std::fprintf(stderr, "Desktop capture stabilized in existing WebRTC session.\n");
@@ -2464,7 +2522,7 @@ int run(const Options& options) {
         catch (const std::exception& error) {
             std::fprintf(stderr, "Discarding failed encoder drain after disconnect: %s\n", error.what());
         }
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
         // In-session selection is never inherited by a new (including legacy) peer.
         if (selected_capture) {
             encoder.reset();
@@ -2537,7 +2595,7 @@ int main(int argc, char** argv) {
         }
         const bool display_panel = has_argument(argc, argv, "--display-panel");
         if (display_panel) {
-#if defined(REMOE_X264_HOST)
+#if defined(REMOE_GDI_CAPTURE_HOST)
             throw std::runtime_error("--display-panel is available on the Desktop Duplication Host only");
 #else
             for (const auto* incompatible : {"--output", "--check-encoder", "--repair", "--install-service",
@@ -2588,7 +2646,7 @@ int main(int argc, char** argv) {
         }
 
         Options options = parse_options(argc, argv);
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
         if (display_panel) {
             auto selected = remoe::show_host_display_panel(options.physical_display, options.manage_vdd,
                 options.vdd_device, options.clipboard_history);

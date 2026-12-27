@@ -34,6 +34,11 @@ protected:
     VideoEncoder() = default;
 };
 
+std::unique_ptr<VideoEncoder> create_nvenc_encoder(
+    VideoCodec codec, ID3D11Device* device, std::uint32_t width, std::uint32_t height,
+    std::uint32_t fps, std::uint32_t bitrate_bps,
+    protocol::VideoRateControl rate_control, std::uint32_t quality);
+
 // Tries Intel oneVPL hardware AV1 first. If no compatible Intel implementation
 // can initialize on this D3D11 device, falls back to NVIDIA NVENC AV1.
 std::unique_ptr<VideoEncoder> create_preferred_av1_encoder(

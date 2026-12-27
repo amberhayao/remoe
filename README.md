@@ -155,6 +155,19 @@ cmake --build build --config Release
 
 生成文件为 `build/Release/remoe_host.exe`。
 
+### 单独构建 GDI + NVENC Host
+
+```powershell
+cmake -S . -B build-local -DREMOE_BUILD_GDI_HOST=ON
+cmake --build build-local --config Release --target remoe_host_gdi
+```
+
+`remoe_host_gdi.exe` 用 GDI 将桌面捕获到 CPU 内存，再上传到 NVIDIA GPU 硬件编码。
+适合 GDI 能捕获、但 Desktop Duplication 无法在编码显卡上捕获的显示器。只提供 NVENC；
+Intel oneVPL 仍由默认的 `remoe_host.exe` 提供，无硬件编码时可另选 `remoe_host_x264.exe`。
+该目标默认关闭且不需要 libyuv 或 x264。它沿用 `--display` / `--output` 启动选屏，
+没有 DD 的会话换屏或虚拟显示器管理；输出使用采集尺寸（向下取偶）。
+
 ### 单独构建 GDI + x264 Host
 
 x264 需先在已加载 x64 MSVC 环境的 shell 中配置为静态库。下面的 `bash` 和 `make` 可来自

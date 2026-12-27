@@ -147,6 +147,7 @@ set(VPL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libvpl"
     CACHE PATH "Path to Intel oneVPL source")
 option(REMOE_BUILD_CLIENT "Build the experimental Intel oneVPL AV1 client" OFF)
 option(REMOE_BUILD_X264_HOST "Build the GPL GDI/libyuv/x264 host" OFF)
+option(REMOE_BUILD_GDI_HOST "Build the GDI/NVENC hardware encoding host" OFF)
 
 # Native-client and end-to-end transport tests still exercise the legacy C++
 # receive path without adding it back to remoe_host.exe.
@@ -205,35 +206,73 @@ target_compile_definitions(remoe_physical_display PRIVATE WIN32_LEAN_AND_MEAN NO
 target_compile_options(remoe_physical_display PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
 target_link_libraries(remoe_physical_display PRIVATE user32 cfgmgr32 setupapi)
 
-add_executable(remoe_host
+function(add_remoe_hardware_host target)
+    add_executable(${target}
+        src/text_input.cpp
+        src/text_input.h
+        src/remoe.rc
+        src/remoe_host.manifest
+        src/file_clipboard.cpp
+        src/clipboard.cpp
+        src/clipboard.h
+        src/clipboard_history.cpp
+        src/host_clipboard_history.cpp
+        src/host_identity.cpp
+        src/host_identity.h
+        src/main.cpp
+        src/adaptive_stream_controller.cpp
+        src/adaptive_stream_controller.h
+        src/protocol.h
+        src/video_encoder.h
+        src/windows_service.cpp
+        src/windows_service.h
+        src/nvenc_api_loader.cpp
+        src/nvenc_encoder.cpp
+        "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoder.cpp"
+        "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoderD3D11.cpp"
+        ${ARGN})
+
+    target_include_directories(${target} PRIVATE
+        src
+        "${NVENC_INTERFACE_DIR}"
+        "${NVENC_SAMPLE_DIR}"
+        "${NVENC_SDK_ROOT}/Samples/Utils")
+
+    target_compile_definitions(${target} PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        REMOE_VERSION="${PROJECT_VERSION}"
+        _WIN32_WINNT=0x0A00)
+
+    target_compile_options(${target} PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+
+    target_link_options(${target} PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/MANIFESTUAC:NO>)
+
+    target_link_libraries(${target} PRIVATE
+        remoe_webrtc_transport
+        remoe_audio
+        remoe_physical_display
+        advapi32
+        d3d11
+        dxgi
+        ole32
+        oleaut32
+        shell32
+        userenv
+        wtsapi32
+        ws2_32)
+    install(TARGETS ${target} RUNTIME DESTINATION bin)
+endfunction()
+
+add_remoe_hardware_host(remoe_host
     src/host_display_panel.cpp
     src/host_display_panel.h
     src/host_display_panel.rc
-    src/text_input.cpp
-    src/text_input.h
-    src/remoe.rc
-    src/remoe_host.manifest
-    src/file_clipboard.cpp
-    src/clipboard.cpp
-    src/clipboard.h
-    src/clipboard_history.cpp
-    src/host_clipboard_history.cpp
-    src/host_identity.cpp
-    src/host_identity.h
-    src/main.cpp
-    src/adaptive_stream_controller.cpp
-    src/adaptive_stream_controller.h
     src/desktop_capture.cpp
     src/desktop_capture.h
-    src/protocol.h
-    src/video_encoder.cpp
-    src/video_encoder.h
-    src/windows_service.cpp
-    src/windows_service.h
-    src/nvenc_api_loader.cpp
-    src/nvenc_encoder.cpp
-    "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoder.cpp"
-    "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoderD3D11.cpp")
+    src/video_encoder.cpp)
 
 if(TARGET remoe_vpl_dispatcher)
     target_sources(remoe_host PRIVATE src/vpl_encoder.cpp)
@@ -245,38 +284,15 @@ else()
     message(WARNING "Intel oneVPL source not found at ${VPL_ROOT}; remoe_host will use NVENC only")
 endif()
 
-target_include_directories(remoe_host PRIVATE
-    src
-    "${NVENC_INTERFACE_DIR}"
-    "${NVENC_SAMPLE_DIR}"
-    "${NVENC_SDK_ROOT}/Samples/Utils")
-
-target_compile_definitions(remoe_host PRIVATE
-    WIN32_LEAN_AND_MEAN
-    NOMINMAX
-    REMOE_VERSION="${PROJECT_VERSION}"
-    _WIN32_WINNT=0x0A00)
-
-target_compile_options(remoe_host PRIVATE
-    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
-
-target_link_options(remoe_host PRIVATE
-    $<$<CXX_COMPILER_ID:MSVC>:/MANIFESTUAC:NO>)
-
-target_link_libraries(remoe_host PRIVATE
-    remoe_webrtc_transport
-    remoe_audio
-    remoe_physical_display
-    advapi32
-    d3d11
-    dxgi
-    ole32
-    oleaut32
-    shell32
-    userenv
-    wtsapi32
-    ws2_32)
-install(TARGETS remoe_host RUNTIME DESTINATION bin)
+if(REMOE_BUILD_GDI_HOST)
+    add_remoe_hardware_host(remoe_host_gdi
+        src/gdi_capture.cpp
+        src/gdi_capture.h
+        src/cpu_av1_encoder.cpp
+        src/cpu_av1_encoder.h)
+    target_compile_definitions(remoe_host_gdi PRIVATE REMOE_GDI_HARDWARE_HOST=1)
+    target_link_libraries(remoe_host_gdi PRIVATE gdi32 user32)
+endif()
 
 # Standalone AV1 recorder; FFmpeg only remuxes the encoded stream into MP4.
 add_executable(remoe_recorder WIN32 src/recorder_main.cpp src/desktop_capture.cpp src/remoe.rc
