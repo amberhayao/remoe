@@ -10,7 +10,7 @@
 namespace remoe {
 
 // These flags are local only. Neither ClientConfig nor the version of other messages changes.
-enum class SessionExtension : std::uint8_t { TextEdits = 1, ClipboardHistory = 2, Displays = 4 };
+enum class SessionExtension : std::uint8_t { TextEdits = 1, ClipboardHistory = 2, Displays = 4, FileClipboard = 8 };
 
 struct ControlExtension {
     SessionExtension flag;
@@ -21,6 +21,7 @@ inline constexpr std::array kControlExtensions{
     ControlExtension{SessionExtension::TextEdits, "x-remoe-text-edits:1"},
     ControlExtension{SessionExtension::ClipboardHistory, "x-remoe-clipboard-history:1"},
     ControlExtension{SessionExtension::Displays, "x-remoe-displays:1"},
+    ControlExtension{SessionExtension::FileClipboard, "x-remoe-file-clipboard:1"},
 };
 
 // Called only for an offer at the host. A duplicate or conflicting version

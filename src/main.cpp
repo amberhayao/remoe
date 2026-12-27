@@ -1144,6 +1144,9 @@ int run(const Options& options) {
 
         remoe::WebRtcTransport::Callbacks control_callbacks;
         control_callbacks.control_extensions.push_back(remoe::SessionExtension::TextEdits);
+        // An Android peer must know which v11 file protocol this host understands
+        // before it sets the existing FCLP flag. This does not opt a client in.
+        control_callbacks.control_extensions.push_back(remoe::SessionExtension::FileClipboard);
         if (clipboard_history_available) {
             control_callbacks.control_extensions.push_back(remoe::SessionExtension::ClipboardHistory);
         }

@@ -34,6 +34,7 @@ struct SignalingEvent {
 struct SharedState {
     bool legacy_sdp = false;
     bool mobile_control_offer = false;
+    bool combined_offer = false;
     std::optional<remoe::VideoCodec> expected_answer_codec;
     std::string_view hevc_fmtp_override;
     std::mutex mutex;
@@ -194,7 +195,13 @@ bool pump_until(SharedState& state, remoe::WebRtcTransport& offerer,
             // The native receiver does not request these Android-only extensions.
             // Insert a mobile offer into the real signaling exchange; the response
             // must confirm only the unambiguous intersection with host handlers.
-            if (state.mobile_control_offer && event.from_offerer) {
+            if (state.combined_offer && event.from_offerer) {
+                std::string controls;
+                for (const auto& ext : remoe::kControlExtensions) {
+                    controls += "a=" + std::string(ext.attribute) + "\r\n";
+                }
+                event.value.insert(event.value.find("m="), controls);
+            } else if (state.mobile_control_offer && event.from_offerer) {
                 const auto media = event.value.find("m=");
                 event.value.insert(media, "a=x-remoe-text-edits:1\r\n"
                                           "a=x-remoe-displays:1\r\n"
@@ -202,10 +209,11 @@ bool pump_until(SharedState& state, remoe::WebRtcTransport& offerer,
                                           "a=x-remoe-clipboard-history:1\r\n");
             } else if (!event.from_offerer) {
                 const auto session = event.value.substr(0, event.value.find("m="));
-                if ((session.find("a=x-remoe-text-edits:1") != std::string::npos) != state.mobile_control_offer ||
-                    session.find("a=x-remoe-displays:") != std::string::npos ||
-                    session.find("a=x-remoe-clipboard-history:") != std::string::npos) {
-                    throw std::runtime_error("unexpected control extension in answer");
+                for (const auto& ext : remoe::kControlExtensions) {
+                    const bool requested = state.combined_offer ||
+                        (state.mobile_control_offer && ext.flag == remoe::SessionExtension::TextEdits);
+                    const bool echoed = session.find("a=" + std::string(ext.attribute) + "\r\n") != std::string::npos;
+                    if (echoed != requested) throw std::runtime_error("unexpected control extension in answer");
                 }
             }
             destination.set_remote_description(event.value, event.metadata);
@@ -256,7 +264,8 @@ void check_stream_status(SharedState& state, remoe::WebRtcTransport& offerer,
 void check_native_codecs(std::vector<remoe::VideoCodec> offered,
                          std::optional<std::vector<remoe::VideoCodec>> available,
                          remoe::VideoCodec legacy, std::optional<remoe::VideoCodec> expected,
-                         const std::vector<std::uint8_t>& frame = {}, std::string_view hevc_fmtp_override = {}) {
+                         const std::vector<std::uint8_t>& frame = {}, std::string_view hevc_fmtp_override = {},
+                         bool combined_offer = false) {
     using Transport = remoe::WebRtcTransport;
     SharedState state;
     state.expected_answer_codec = expected;
@@ -266,7 +275,10 @@ void check_native_codecs(std::vector<remoe::VideoCodec> offered,
     host.video_direction = Transport::VideoDirection::SendOnly;
     host.video_codec = legacy;
     host.video_codecs = std::move(available);
-    Transport answerer(host, callbacks_for(state, false));
+    state.combined_offer = combined_offer;
+    auto handlers = callbacks_for(state, false);
+    for (const auto& ext : remoe::kControlExtensions) handlers.control_extensions.push_back(ext.flag);
+    Transport answerer(host, std::move(handlers));
 
     Transport::Configuration client;
     client.bind_address = "127.0.0.1";
@@ -291,6 +303,12 @@ void check_native_codecs(std::vector<remoe::VideoCodec> offered,
         answerer.negotiated_video_codec() != *expected) {
         throw std::runtime_error("Native RTP codec negotiation failed");
     }
+    for (const auto& ext : remoe::kControlExtensions) {
+        if (answerer.supports_extension(ext.flag) != combined_offer)
+            throw std::runtime_error("control extension mismatch with negotiated video");
+    }
+    if (combined_offer && !answerer.has_stream_status_v12())
+        throw std::runtime_error("control extensions replaced stream telemetry");
     if (!frame.empty() && (!answerer.send_video_frame(frame, 123'000) ||
         !pump_until(state, offerer, answerer, std::chrono::steady_clock::now() + 5s, [&] {
             return state.offerer_video_frame == frame && state.offerer_video_key_frame;
@@ -510,7 +528,7 @@ int main() {
         std::vector<std::uint8_t> hevc = {0, 0, 0, 1, 0x40, 1, 0x34, 0, 0, 0, 1, 0x26, 1};
         hevc.resize(4200, 0xcd);
         check_native_codecs({Codec::H265, Codec::AV1, Codec::H264},
-                            std::vector{Codec::AV1, Codec::H265, Codec::H264}, Codec::AV1, Codec::H265, hevc);
+                            std::vector{Codec::AV1, Codec::H265, Codec::H264}, Codec::AV1, Codec::H265, hevc, {}, true);
         check_native_codecs({Codec::H265, Codec::H264, Codec::AV1}, {}, Codec::H264,
                             Codec::H264, {0, 0, 0, 1, 0x65, 0x55, 0x33});
         check_native_codecs({Codec::H265, Codec::AV1, Codec::H264}, {}, Codec::AV1, Codec::AV1, av1_frame);

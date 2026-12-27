@@ -5,6 +5,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import top.ozaoza.remoe.protocol.ProtocolException
+import top.ozaoza.remoe.protocol.SessionExtension
 import top.ozaoza.remoe.protocol.StreamStatusCodec
 import top.ozaoza.remoe.protocol.VideoCodec
 import top.ozaoza.remoe.protocol.VideoRateControl
@@ -31,6 +32,20 @@ class VideoCodecSdpTest {
         assertTrue(marked.contains("a=fmtp:102 packetization-mode=1\r\n${marker}m=application"))
         assertTrue(StreamStatusCodec.isAdvertised(marked))
         assertEquals(96000, OpusSdp.bitrateFromAnswer(marked))
+    }
+
+    @Test
+    fun allEnabledExtensionsCoexistWithOpusTelemetryAndVideoNegotiation() {
+        val video = offer(OpusSdp.withBitrate(sdp("104 105 102"), 96), VideoCodecPreference.H265)
+        val enabled = SessionExtension.entries.toSet()
+        val signaled = SessionExtension.offer(StreamStatusCodec.advertiseInSdp(video.signaledSdp), enabled)
+        assertEquals(enabled, SessionExtension.advertised(signaled))
+        assertTrue(StreamStatusCodec.isAdvertised(signaled))
+        assertEquals(96000, OpusSdp.bitrateFromAnswer(signaled))
+        assertEquals(video.signaledSdp.substringAfter("m="), signaled.substringAfter("m="))
+        val answer = SessionExtension.offer(sdp("104"), enabled)
+        assertEquals(VideoCodec.H265, VideoCodecSdp.answerCodec(answer, video))
+        assertEquals(enabled, SessionExtension.advertised(answer))
     }
 
     @Test
