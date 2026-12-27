@@ -584,6 +584,12 @@ if(BUILD_TESTING)
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
     add_test(NAME host_recovery COMMAND remoe_host_recovery_test)
 
+    add_executable(remoe_encoder_recovery_test tests/encoder_recovery_test.cpp)
+    target_include_directories(remoe_encoder_recovery_test PRIVATE src)
+    target_compile_options(remoe_encoder_recovery_test PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+    add_test(NAME encoder_recovery COMMAND remoe_encoder_recovery_test)
+
     add_executable(remoe_input_desktop_thread_test tests/input_desktop_thread_test.cpp)
     target_include_directories(remoe_input_desktop_thread_test PRIVATE src)
     target_compile_definitions(remoe_input_desktop_thread_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)

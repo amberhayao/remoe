@@ -1,6 +1,7 @@
 #pragma once
 
 #include "encoded_video_frame.h"
+#include "encoder_recovery.h"
 #include "video_codec.h"
 
 #include <d3d11.h>
@@ -27,6 +28,7 @@ public:
     // Updates a running CBR session. Returns false for fixed-quality encoders
     // or implementations that cannot change rate without being recreated.
     virtual bool reconfigure_bitrate(std::uint32_t bitrate_bps) = 0;
+    [[nodiscard]] virtual HardwareEncoderBackend backend() const noexcept = 0;
     [[nodiscard]] virtual std::string_view name() const noexcept = 0;
     [[nodiscard]] virtual std::uint32_t profile_level_id() const noexcept { return 0; }
 
@@ -52,5 +54,10 @@ std::unique_ptr<VideoEncoder> create_hardware_video_encoder(
     std::uint32_t fps, std::uint32_t bitrate_bps,
     protocol::VideoRateControl rate_control = protocol::VideoRateControl::Cbr,
     std::uint32_t quality = 28);
+
+std::unique_ptr<VideoEncoder> create_hardware_video_encoder_for_backend(
+    HardwareEncoderBackend backend, VideoCodec codec, ID3D11Device* device,
+    std::uint32_t width, std::uint32_t height, std::uint32_t fps, std::uint32_t bitrate_bps,
+    protocol::VideoRateControl rate_control, std::uint32_t quality);
 
 } // namespace remoe

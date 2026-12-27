@@ -95,6 +95,7 @@ void DesktopCapture::initialize_device() {
         output_desc.DesktopCoordinates.bottom <= output_desc.DesktopCoordinates.top) {
         throw std::runtime_error("selected display temporarily has no desktop area");
     }
+    bound_source_name_ = output_desc.DeviceName;
     left_ = output_desc.DesktopCoordinates.left;
     top_ = output_desc.DesktopCoordinates.top;
     width_ = static_cast<std::uint32_t>(output_desc.DesktopCoordinates.right - output_desc.DesktopCoordinates.left);
@@ -117,6 +118,16 @@ void DesktopCapture::reset_device() {
 
 void DesktopCapture::release_duplication() {
     desktop_thread_.run([&](InputDesktopThread::State) { duplication_.Reset(); });
+}
+
+std::unique_ptr<DesktopCapture> DesktopCapture::reopen_same_output() {
+    release_duplication();
+    auto staged = std::make_unique<DesktopCapture>(output_index_, physical_monitor_path_, virtual_instance_);
+    if (!display_detail::same_display_name(staged->bound_source_name_.c_str(), bound_source_name_.c_str()) ||
+        staged->width_ != width_ || staged->height_ != height_ || staged->left_ != left_ || staged->top_ != top_) {
+        throw std::runtime_error("desktop output changed during encoder recovery");
+    }
+    return staged;
 }
 
 void DesktopCapture::use_device(ID3D11Device* device) {

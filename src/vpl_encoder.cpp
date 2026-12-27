@@ -33,6 +33,10 @@ void check_vpl(mfxStatus status, const char* operation) {
     if (status < MFX_ERR_NONE) throw vpl_error(operation, status);
 }
 
+void check_encoder_session(mfxStatus status, const char* operation) {
+    if (status < MFX_ERR_NONE) throw EncoderSessionFailure(vpl_error(operation, status).what());
+}
+
 void set_filter(mfxLoader loader, const char* property, mfxU32 value) {
     mfxConfig config = MFXCreateConfig(loader);
     if (!config) throw std::runtime_error("MFXCreateConfig failed");
@@ -343,13 +347,14 @@ public:
         if (status != MFX_WRN_INCOMPATIBLE_VIDEO_PARAM) {
             check_vpl(status, "MFXVideoENCODE_Query(adaptive bitrate)");
         }
-        check_vpl(MFXVideoENCODE_Reset(session_, &updated),
-                  "MFXVideoENCODE_Reset(adaptive bitrate)");
+        check_encoder_session(MFXVideoENCODE_Reset(session_, &updated),
+                              "MFXVideoENCODE_Reset(adaptive bitrate)");
         parameters_ = updated;
         bitrate_bps_ = bitrate_bps;
         return true;
     }
 
+    HardwareEncoderBackend backend() const noexcept override { return HardwareEncoderBackend::OneVpl; }
     std::string_view name() const noexcept override { return name_; }
     std::uint32_t profile_level_id() const noexcept override { return profile_level_id_; }
 
@@ -385,10 +390,14 @@ private:
         external_surface.SurfaceInterface.Header.StructSize =
             sizeof(mfxSurfaceD3D11Tex2D);
         external_surface.texture2D = input_texture_.Get();
-        check_vpl(memory_interface_->ImportFrameSurface(
-                      memory_interface_, MFX_SURFACE_COMPONENT_ENCODE,
-                      &external_surface.SurfaceInterface.Header, &input_surface_),
-                  "mfxMemoryInterface::ImportFrameSurface(D3D11)");
+        const auto status = memory_interface_->ImportFrameSurface(
+            memory_interface_, MFX_SURFACE_COMPONENT_ENCODE,
+            &external_surface.SurfaceInterface.Header, &input_surface_);
+        constexpr auto operation = "mfxMemoryInterface::ImportFrameSurface(D3D11)";
+        if (status == MFX_ERR_DEVICE_LOST || status == MFX_ERR_DEVICE_FAILED) {
+            check_encoder_session(status, operation);
+        }
+        check_vpl(status, operation);
     }
 
     static void ensure_same_adapter(ID3D11Device* capture_device,
@@ -435,9 +444,7 @@ private:
             if (status == MFX_ERR_NOT_ENOUGH_BUFFER) {
                 throw vpl_error("MFXVideoENCODE_EncodeFrameAsync(output buffer)", status);
             }
-            if (status < MFX_ERR_NONE) {
-                throw vpl_error("MFXVideoENCODE_EncodeFrameAsync", status);
-            }
+            check_encoder_session(status, "MFXVideoENCODE_EncodeFrameAsync");
             if (!sync) {
                 if (draining) return {};
                 continue;
@@ -447,7 +454,7 @@ private:
             do {
                 sync_status = MFXVideoCORE_SyncOperation(session_, sync, 1000);
             } while (sync_status == MFX_WRN_IN_EXECUTION);
-            check_vpl(sync_status, "MFXVideoCORE_SyncOperation (encode)");
+            check_encoder_session(sync_status, "MFXVideoCORE_SyncOperation (encode)");
 
             EncodedVideoFrame frame;
             frame.data.assign(bitstream_.Data + bitstream_.DataOffset,

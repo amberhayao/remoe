@@ -3,6 +3,7 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 
 namespace remoe {
 
@@ -52,6 +53,20 @@ std::unique_ptr<VideoEncoder> create_hardware_video_encoder(
     }
 #endif
     return create_nvenc_encoder(codec, device, width, height, fps, bitrate_bps, rate_control, quality);
+}
+
+std::unique_ptr<VideoEncoder> create_hardware_video_encoder_for_backend(
+    HardwareEncoderBackend backend, VideoCodec codec, ID3D11Device* device,
+    std::uint32_t width, std::uint32_t height, std::uint32_t fps, std::uint32_t bitrate_bps,
+    protocol::VideoRateControl rate_control, std::uint32_t quality) {
+    if (backend == HardwareEncoderBackend::Nvenc) {
+        return create_nvenc_encoder(codec, device, width, height, fps, bitrate_bps, rate_control, quality);
+    }
+#if defined(REMOE_HAS_VPL_ENCODER)
+    return create_vpl_encoder(codec, device, width, height, fps, bitrate_bps, rate_control, quality);
+#else
+    throw std::runtime_error("Intel oneVPL encoder was not included in this build");
+#endif
 }
 
 } // namespace remoe

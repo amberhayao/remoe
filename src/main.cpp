@@ -1115,7 +1115,7 @@ int run(const Options& options) {
         }
     }
 #endif
-#if !defined(REMOE_X264_HOST)
+#if !defined(REMOE_GDI_CAPTURE_HOST)
     remoe::display_session::TargetIds display_ids;
 #endif
     const auto epoch = Clock::now();
@@ -1905,6 +1905,51 @@ int run(const Options& options) {
         bool capture_unavailable = false;
 #else
         remoe::DdCaptureRecovery capture_recovery;
+        remoe::EncoderRecovery encoder_recovery;
+        auto recovery_backend = encoder->backend();
+        const auto encoder_failed = [&](const char* stage, const std::exception& error) {
+            if (encoder) {
+                recovery_backend = encoder_recovery.next_backend(encoder->backend());
+                encoder->discard_input();
+                // Discard this session instead of draining its stale access units.
+                encoder.reset();
+            }
+            const bool retry = encoder_recovery.failed(Clock::now());
+            std::fprintf(stderr, "Encoder %s failed (%u/%u): %s; %s\n", stage,
+                         encoder_recovery.failures(), remoe::EncoderRecovery::kMaxFailures, error.what(),
+                         retry ? "rebuilding encoder in existing session" : "retry budget exhausted; closing client session only");
+            if (!retry) session_running = false;
+        };
+        const auto run_encoder = [&](const char* stage, auto operation) {
+            try {
+                operation();
+                return true;
+            } catch (const remoe::EncoderSessionFailure& error) {
+                encoder_failed(stage, error);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "Encoder %s rejected: %s; closing client session only\n", stage, error.what());
+                encoder->discard_input();
+                encoder.reset();
+                session_running = false;
+            }
+            return false;
+        };
+        const auto create_replacement_encoder = [&](remoe::HardwareEncoderBackend backend, ID3D11Device* device,
+                                                    std::uint32_t width, std::uint32_t height) {
+            auto candidate = remoe::create_hardware_video_encoder_for_backend(backend, video_codec, device,
+                width, height, settings.fps, working_bitrate_bps, settings.rate_control, settings.quality);
+            remoe::require_encoder_profile(candidate->profile_level_id(), stream_header.codec_profile);
+            return candidate;
+        };
+        const auto report_encoder_fallback = [](const std::exception& error) {
+            std::fprintf(stderr, "Encoder replacement unavailable: %s; trying the other backend for the same codec\n",
+                         error.what());
+        };
+        const auto note_encoder_send = [&](const remoe::EncodedVideoFrame& packet, VideoSendResult result) {
+            if (encoder_recovery.sent(packet.key_frame, !packet.data.empty(), result == VideoSendResult::Sent)) {
+                std::fprintf(stderr, "Encoder recovered: sent replacement key frame in existing session.\n");
+            }
+        };
 #endif
         const auto media_failed = [&](const char* stage, const std::exception& error) {
 #if !defined(REMOE_GDI_CAPTURE_HOST)
@@ -2002,8 +2047,10 @@ int run(const Options& options) {
                 throw std::runtime_error("virtual display mode did not settle to the requested size");
             const auto width = scaled_dimension(candidate_capture->width(), settings.scale_percent);
             const auto height = scaled_dimension(candidate_capture->height(), settings.scale_percent);
-            auto candidate = remoe::create_hardware_video_encoder(video_codec, candidate_capture->device(), width, height,
-                settings.fps, working_bitrate_bps, settings.rate_control, settings.quality);
+            auto candidate = remoe::try_encoder_backends(encoder ? encoder->backend() : recovery_backend,
+                [&](auto backend) {
+                    return create_replacement_encoder(backend, candidate_capture->device(), width, height);
+                }, report_encoder_fallback);
             candidate_capture->use_device(candidate->device());
             if (candidate_capture->acquire_frame(candidate->input_texture(), width, height, std::chrono::milliseconds(200))
                     != remoe::CaptureResult::Frame) {
@@ -2011,7 +2058,7 @@ int run(const Options& options) {
                 throw std::runtime_error("selected display did not produce a first frame");
             }
             auto packets = candidate->encode(true);
-            if (packets.empty() || !packets.front().key_frame)
+            if (packets.empty() || packets.front().data.empty() || !packets.front().key_frame)
                 throw std::runtime_error("selected display did not produce a key frame");
 
             std::lock_guard lock(input_mutex);
@@ -2039,6 +2086,7 @@ int run(const Options& options) {
             display_target_missing = false;
             capture_recovery = {};
             media_rebuild_pending = false;
+            if (encoder_recovery.pending()) encoder_recovery.rebuilt();
             last_cursor_state.reset();
             return true;
         };
@@ -2153,7 +2201,7 @@ int run(const Options& options) {
                                                 if (!session_vdd.resize(previous)) throw std::runtime_error("virtual mode rollback failed");
                                                 std::lock_guard lock(input_mutex);
                                                 capture->reset_device();
-                                                capture->use_device(encoder->device());
+                                                if (encoder) capture->use_device(encoder->device());
                                             } catch (const std::exception& error) {
                                                 media_failed("restore virtual capture", error);
                                                 session_running = false;
@@ -2205,9 +2253,14 @@ int run(const Options& options) {
                             const auto timestamp = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - epoch).count());
                             bool sent = true;
                             for (const auto& packet : display_key_frame) {
+                                if (!encoder_recovery.can_send(packet.key_frame, !packet.data.empty())) {
+                                    sent = false;
+                                    continue;
+                                }
                                 const auto result = low_latency_video
                                     ? send_webcodecs_packet(*control_channel, packet, frame_number++, timestamp, low_latency_buffer_limit)
                                     : send_packet(*control_channel, packet, timestamp);
+                                note_encoder_send(packet, result);
                                 if (result == VideoSendResult::Failed) session_running = false;
                                 if (result != VideoSendResult::Sent) sent = false;
                             }
@@ -2226,6 +2279,46 @@ int run(const Options& options) {
                     continue;
                 }
             }
+            // Let an explicit display selection finish even when the old encoder is gone.
+            if (encoder_recovery.pending()) {
+                if (!encoder_recovery.ready(Clock::now())) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    continue;
+                }
+                try {
+                    std::lock_guard lock(input_mutex);
+                    encoder = remoe::try_encoder_backends(recovery_backend, [&](auto backend) {
+                        std::unique_ptr<remoe::DesktopCapture> rebound;
+                        auto* device = capture->device();
+                        if (!device || FAILED(device->GetDeviceRemovedReason())) {
+                            rebound = capture->reopen_same_output();
+                            device = rebound->device();
+                        }
+                        auto candidate = create_replacement_encoder(backend, device, encoded_width, encoded_height);
+                        if (!rebound && candidate->device() != device) rebound = capture->reopen_same_output();
+                        if (rebound) {
+                            rebound->use_device(candidate->device());
+                            auto& owner = capture == initial_capture.get() ? initial_capture : selected_capture;
+                            owner = std::move(rebound);
+                            capture = owner.get();
+                        }
+                        return candidate;
+                    }, report_encoder_fallback);
+                    // Same codec, profile and size: resume in-band with a key frame.
+                    encoder_recovery.rebuilt();
+                    std::cout << "Rebuilt encoder: " << encoder->name() << '\n';
+                } catch (const std::bad_alloc&) {
+                    session_running = false;
+                    break;
+                } catch (const std::logic_error& error) {
+                    std::fprintf(stderr, "Encoder rebuild rejected: %s\n", error.what());
+                    session_running = false;
+                    break;
+                } catch (const std::exception& error) {
+                    encoder_failed("rebuild", error);
+                    continue;
+                }
+            }
 #endif
             if (media_rebuild_pending) {
                 if (!media_recovery.ready(Clock::now())) {
@@ -2236,11 +2329,19 @@ int run(const Options& options) {
                     // Input callbacks read capture geometry under input_mutex.
                     // Release the old encoder before replacing its D3D device.
                     std::lock_guard lock(input_mutex);
+#if !defined(REMOE_GDI_CAPTURE_HOST)
+                    if (encoder) recovery_backend = encoder->backend();
+#endif
                     encoder.reset();
                     capture->reset_device();
-                    encoder = create_session_encoder(encoded_width, encoded_height);
 #if !defined(REMOE_GDI_CAPTURE_HOST)
-                    capture->use_device(encoder->device());
+                    auto candidate = remoe::try_encoder_backends(recovery_backend, [&](auto backend) {
+                        return create_replacement_encoder(backend, capture->device(), encoded_width, encoded_height);
+                    }, report_encoder_fallback);
+                    capture->use_device(candidate->device());
+                    encoder = std::move(candidate);
+#else
+                    encoder = create_session_encoder(encoded_width, encoded_height);
 #endif
                     first_input = true;
                     key_frame_requested = true;
@@ -2294,11 +2395,20 @@ int run(const Options& options) {
                         if (can_reconfigure && decision->media_bitrate_bps != working_bitrate_bps) {
                             try {
                                 can_reconfigure = encoder->reconfigure_bitrate(decision->media_bitrate_bps);
+#if !defined(REMOE_GDI_CAPTURE_HOST)
+                            } catch (const remoe::EncoderSessionFailure& error) {
+                                can_reconfigure = false;
+                                encoder_failed("bitrate reconfiguration", error);
+#endif
                             } catch (const std::exception& error) {
+                                can_reconfigure = false;
+#if defined(REMOE_GDI_CAPTURE_HOST)
                                 // Reset may have invalidated the encoder. Rebuild using the last
                                 // accepted rate, then keep adapting capture without further resets.
-                                can_reconfigure = false;
                                 media_failed("bitrate reconfiguration", error);
+#else
+                                std::fprintf(stderr, "Encoder bitrate rejected: %s\n", error.what());
+#endif
                             }
                             if (can_reconfigure) {
                                 working_bitrate_bps = decision->media_bitrate_bps;
@@ -2330,15 +2440,21 @@ int run(const Options& options) {
                             break;
                         }
                         if (media_rebuild_pending) continue;
+#if !defined(REMOE_GDI_CAPTURE_HOST)
+                        if (encoder_recovery.pending()) continue;
+#endif
                     }
 #if !defined(REMOE_GDI_CAPTURE_HOST)
                     // Only a peer that acknowledged the repair extension can
                     // reset its AV1 decoder at an in-session sequence change.
-                    if (video_codec == remoe::VideoCodec::AV1 && control_channel->has_video_repair()) {
+                    if (!encoder_recovery.needs_key_frame() &&
+                        video_codec == remoe::VideoCodec::AV1 && control_channel->has_video_repair()) {
                         if (const auto size = resolution.poll(resolution_budget, now)) {
                             try {
                                 std::lock_guard lock(input_mutex);
-                                auto candidate = create_session_encoder(size->width, size->height);
+                                auto candidate = remoe::try_encoder_backends(encoder->backend(), [&](auto backend) {
+                                    return create_replacement_encoder(backend, capture->device(), size->width, size->height);
+                                }, report_encoder_fallback);
                                 capture->use_device(candidate->device());
                                 encoder.swap(candidate);
                                 encoded_width = size->width;
@@ -2405,6 +2521,7 @@ int run(const Options& options) {
                 continue;
             }
 #if !defined(REMOE_GDI_CAPTURE_HOST)
+            if (encoder_recovery.needs_key_frame() && !low_latency_video && pacing_state.queued_packets != 0) continue;
             // No encoder surface is checked out between capture probes.
             const auto probe = capture_recovery.probe(Clock::now(),
                 g_running && session_running && control_channel->is_open());
@@ -2417,7 +2534,8 @@ int run(const Options& options) {
 #if defined(REMOE_GDI_CAPTURE_HOST)
             const auto result = capture->acquire_frame(std::chrono::milliseconds(100));
 #else
-            ID3D11Texture2D* texture = encoder->input_texture();
+            ID3D11Texture2D* texture = nullptr;
+            if (!run_encoder("input surface", [&] { texture = encoder->input_texture(); })) continue;
             const auto result = capture->acquire_frame(texture, encoded_width, encoded_height,
                                                       std::chrono::milliseconds(100));
 #endif
@@ -2450,8 +2568,10 @@ int run(const Options& options) {
             timestamp = std::chrono::duration_cast<std::chrono::microseconds>(
                 Clock::now() - epoch).count();
 
-            const bool force_key_frame =
-                first_input || key_frame_requested.exchange(false);
+            bool force_key_frame = first_input || key_frame_requested.exchange(false);
+#if !defined(REMOE_GDI_CAPTURE_HOST)
+            force_key_frame = force_key_frame || encoder_recovery.needs_key_frame();
+#endif
             first_input = false;
             const auto before_encode = stream_status_v12 ? Clock::now() : Clock::time_point{};
 #if defined(REMOE_GDI_CAPTURE_HOST)
@@ -2461,7 +2581,7 @@ int run(const Options& options) {
                     static_cast<std::size_t>(capture->stride()) * capture->height()),
                 capture->width(), capture->height(), capture->stride(), force_key_frame);
 #else
-            packets = encoder->encode(force_key_frame);
+            if (!run_encoder("frame submission", [&] { packets = encoder->encode(force_key_frame); })) continue;
 #endif
             if (stream_status_v12) {
                 // Time the encoder call only; never include capture or pacing.
@@ -2484,11 +2604,17 @@ int run(const Options& options) {
 #endif
             bool failed = false;
             for (const auto& packet : packets) {
+#if !defined(REMOE_GDI_CAPTURE_HOST)
+                if (!encoder_recovery.can_send(packet.key_frame, !packet.data.empty())) continue;
+#endif
                 const auto result = low_latency_video
                     ? send_webcodecs_packet(*control_channel, packet, frame_number++,
                           static_cast<std::uint64_t>(timestamp), low_latency_buffer_limit)
                     : send_packet(*control_channel, packet,
                           static_cast<std::uint64_t>(timestamp));
+#if !defined(REMOE_GDI_CAPTURE_HOST)
+                note_encoder_send(packet, result);
+#endif
                 if (result == VideoSendResult::Dropped) {
                     key_frame_requested = true;
                 } else if (result == VideoSendResult::Failed) {

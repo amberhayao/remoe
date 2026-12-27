@@ -16,6 +16,23 @@
 namespace remoe {
 namespace {
 
+template <typename Operation>
+decltype(auto) run_nvenc_operation(Operation operation) {
+    try {
+        return operation();
+    } catch (const NVENCException& error) {
+        switch (error.getErrorCode()) {
+        case NV_ENC_ERR_NO_ENCODE_DEVICE:
+        case NV_ENC_ERR_DEVICE_NOT_EXIST:
+        case NV_ENC_ERR_ENCODER_NOT_INITIALIZED:
+        case NV_ENC_ERR_GENERIC:
+            throw EncoderSessionFailure(error.what());
+        default:
+            throw;
+        }
+    }
+}
+
 std::uint32_t read_le32(const std::uint8_t* bytes) {
     return static_cast<std::uint32_t>(bytes[0]) |
            (static_cast<std::uint32_t>(bytes[1]) << 8) |
@@ -137,7 +154,7 @@ public:
     }
 
     ID3D11Texture2D* input_texture() override {
-        const NvEncInputFrame* input = encoder_.GetNextInputFrame();
+        const NvEncInputFrame* input = run_nvenc_operation([&] { return encoder_.GetNextInputFrame(); });
         return static_cast<ID3D11Texture2D*>(input->inputPtr);
     }
 
@@ -151,7 +168,7 @@ public:
             picture.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         }
         std::vector<NvEncOutputFrame> packets;
-        encoder_.EncodeFrame(packets, &picture);
+        run_nvenc_operation([&] { encoder_.EncodeFrame(packets, &picture); });
         return convert_packets(codec_, packets);
     }
 
@@ -183,11 +200,12 @@ public:
         // A bitrate-only update does not require an encoder reset or IDR. The
         // NVENC low-latency sample uses the same form; forcing an IDR for every
         // AIMD step creates a large periodic burst and visible stutter.
-        if (!encoder_.Reconfigure(&reconfigure)) return false;
+        if (!run_nvenc_operation([&] { return encoder_.Reconfigure(&reconfigure); })) return false;
         bitrate_bps_ = bitrate_bps;
         return true;
     }
 
+    HardwareEncoderBackend backend() const noexcept override { return HardwareEncoderBackend::Nvenc; }
     std::string_view name() const noexcept override {
         switch (codec_) {
         case VideoCodec::AV1: return "NVIDIA NVENC hardware AV1";

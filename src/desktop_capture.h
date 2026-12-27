@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace remoe {
@@ -36,6 +37,8 @@ public:
     void reset_device();
     // Let the next probe reopen the same bound output without replacing the device.
     void release_duplication();
+    // Stage a new device for the same configured monitor and desktop geometry.
+    [[nodiscard]] std::unique_ptr<DesktopCapture> reopen_same_output();
 
     // Copy a cached desktop image into an encoder surface (BGRA or NV12).
     void copy_frame(ID3D11Texture2D* source, ID3D11Texture2D* destination);
@@ -73,6 +76,7 @@ private:
     std::uint32_t output_index_ = 0;
     std::wstring physical_monitor_path_;
     std::wstring virtual_instance_;
+    std::wstring bound_source_name_;
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
     std::int32_t left_ = 0;
