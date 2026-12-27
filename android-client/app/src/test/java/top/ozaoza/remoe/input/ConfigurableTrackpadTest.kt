@@ -12,6 +12,7 @@ class ConfigurableTrackpadTest {
     private val pans = mutableListOf<TouchGestureEngine.Point>()
     private val zooms = mutableListOf<Float>()
     private var now = 0L
+    private var feedback = 0
     private val engine = TouchGestureEngine(
         touchSlopPx = 8f,
         emit = { events.add(it) },
@@ -23,6 +24,7 @@ class ConfigurableTrackpadTest {
         panViewport = { dx, dy -> pans.add(point(dx, dy)) },
         zoomViewport = { scale, _, _, _, _ -> zooms.add(scale) },
         clockMs = { now },
+        onHoldOrScroll = { feedback++ },
     ).apply { configureGestures(scrollStep = 3, classicTrackpad = false) }
 
     @Test
@@ -31,9 +33,11 @@ class ConfigurableTrackpadTest {
         now = 480
         engine.move(mapOf(1 to point(102f, 100f)))
         assertTrue(events.isEmpty())
+        assertEquals(1, feedback)
         engine.up(1, point(102f, 100f))
 
         assertEquals(listOf(button(InputType.MOUSE_RIGHT), release(InputType.MOUSE_RIGHT)), events)
+        assertEquals(1, feedback)
     }
 
     @Test
@@ -99,6 +103,7 @@ class ConfigurableTrackpadTest {
         finishPair(2f, 12f)
         assertEquals(listOf(point(2f, 12f)), pans)
         assertTrue(events.isEmpty())
+        assertEquals(0, feedback)
 
         now = 500
         engine.configureGestures(scrollStep = 12, classicTrackpad = false)
@@ -109,6 +114,7 @@ class ConfigurableTrackpadTest {
         movePair(4f, 17f)
         finishPair(4f, 17f)
 
+        assertEquals(1, feedback)
         assertEquals(listOf(point(2f, 12f)), pans)
         assertEquals(
             listOf(wheel(InputType.MOUSE_HORIZONTAL_WHEEL, 24), wheel(InputType.MOUSE_WHEEL, 144),
@@ -139,6 +145,7 @@ class ConfigurableTrackpadTest {
 
         assertEquals(listOf(2f), zooms)
         assertTrue(events.isEmpty())
+        assertEquals(0, feedback)
     }
 
     @Test

@@ -901,9 +901,10 @@ class RtcSession(
         } ?: return
         val members = inbound.members
         val codecId = members["codecId"] as? String
-        val codec = codecId?.let { report.statsMap[it]?.members?.get("mimeType") as? String } ?: "unknown"
+        val codec = codecId?.let { report.statsMap[it]?.members?.get("mimeType") as? String }
+        val decodedFrames = members["framesDecoded"] as? Number
         val summary = buildString {
-            append("codec=$codec")
+            append("codec=${codec ?: "unknown"}")
             append(" decoder=${members["decoderImplementation"] ?: "unknown"}")
             append(" ${number(members["frameWidth"])}x${number(members["frameHeight"])}")
             append(" fps=${decimal(members["framesPerSecond"])}")
@@ -918,9 +919,12 @@ class RtcSession(
         performanceStatsCalculator.update(
             timestampNanos = SystemClock.elapsedRealtimeNanos(),
             bytesReceived = number(members["bytesReceived"]),
-            framesDecoded = number(members["framesDecoded"] ?: members["framesReceived"]),
+            framesDecoded = number(decodedFrames ?: members["framesReceived"]),
             packetsLost = number(members["packetsLost"]),
-        )?.let { observer.onPerformanceStats(it.copy(hostEncodeMs = hostEncodeMs)) }
+            // framesReceived is a fallback for the rate, not a measure of decode work.
+            totalDecodeTime = decodedFrames?.let { (members["totalDecodeTime"] as? Number)?.toDouble() },
+            inboundId = inbound.id,
+        )?.let { observer.onPerformanceStats(it.copy(hostEncodeMs = hostEncodeMs, codec = codec)) }
     }
 
     private fun reportIceStats(report: RTCStatsReport) {

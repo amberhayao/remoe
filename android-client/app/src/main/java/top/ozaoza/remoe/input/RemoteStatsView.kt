@@ -16,7 +16,19 @@ import kotlin.math.hypot
 /** Persist fractions of the available travel, not screen pixels, across rotation and IME changes. */
 internal class RemoteStatsView(context: Context) : AppCompatTextView(context) {
     private val prefs = context.getSharedPreferences("remote_stats", Context.MODE_PRIVATE)
-    private val fields = arrayOf("解码帧率", "接收码率", "实际网速", "丢帧事件", "主机编码耗时")
+    // Keep the existing preference indexes and opt in to the extra readouts.
+    private val fields = arrayOf(
+        "解码帧率", "接收码率", "实际网速", "丢帧事件", "主机编码耗时",
+        "编码格式", "解码耗时", "桌面、视频与窗口尺寸", "视口", "指针位置",
+    )
+
+    internal data class Details(
+        val desktopSize: Pair<Int, Int>? = null,
+        val videoSize: Pair<Int, Int>? = null,
+        val viewport: ViewportTransform.Snapshot? = null,
+        val orientation: String? = null,
+        val pointer: RemoteTouchController.PointerSnapshot? = null,
+    )
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var horizontal = prefs.getFloat("x", 0f).coerceIn(0f, 1f)
     private var vertical = prefs.getFloat("y", 0f).coerceIn(0f, 1f)
@@ -26,6 +38,7 @@ internal class RemoteStatsView(context: Context) : AppCompatTextView(context) {
     private var startTranslationY = 0f
     private var moving = false
     private var last = RtcPerformanceStats()
+    private var lastDetails = Details()
 
     init {
         typeface = Typeface.MONOSPACE
@@ -37,20 +50,35 @@ internal class RemoteStatsView(context: Context) : AppCompatTextView(context) {
         setOnClickListener { showSettings() }
     }
 
-    fun render(stats: RtcPerformanceStats) {
+    fun render(stats: RtcPerformanceStats, details: Details = Details()) {
         last = stats
+        lastDetails = details
+        val geometry = details.viewport?.geometry
+        val desktop = details.desktopSize?.let { "${it.first}×${it.second}" } ?: "—"
+        val video = details.videoSize?.let { "${it.first}×${it.second}" } ?: "—"
+        val window = geometry?.let { "${it.width}×${it.height}" } ?: "—"
+        val zoom = details.viewport?.let { String.format(Locale.US, "%.2f×", it.scale) } ?: "—"
+        val pointer = details.pointer?.let { "${it.x}, ${it.y}" } ?: "—"
+        val projection = details.pointer?.let { "${it.windowX}, ${it.windowY}" } ?: "—"
         val values = listOf(
             String.format(Locale.US, "解码 FPS   %.1f", stats.fps),
             String.format(Locale.US, "接收码率   %.1f Mbps", stats.bitrateMbps),
             String.format(Locale.US, "实际网速   %.1f KB/s", stats.dataRateKBps),
             "丢帧事件   ${stats.lossEvents}",
             stats.hostEncodeMs?.let { String.format(Locale.US, "主机编码   %.2f ms", it) } ?: "主机编码   —",
+            "编码格式   ${stats.codec ?: "—"}",
+            stats.decodeMs?.let { String.format(Locale.US, "解码耗时   %.2f ms", it) } ?: "解码耗时   —",
+            "桌面 $desktop   视频 $video   窗口 $window",
+            "缩放 $zoom   ${details.orientation ?: "—"}",
+            "指针 $pointer → 窗口 $projection",
         )
-        text = values.filterIndexed { index, _ -> prefs.getBoolean("field_$index", true) }.joinToString("\n")
+        text = values.filterIndexed { index, _ -> fieldEnabled(index) }.joinToString("\n")
     }
 
+    private fun fieldEnabled(index: Int) = prefs.getBoolean("field_$index", index < 5)
+
     fun showSettings() {
-        val choices = BooleanArray(fields.size) { prefs.getBoolean("field_$it", true) }
+        val choices = BooleanArray(fields.size, ::fieldEnabled)
         val dialog = AlertDialog.Builder(context)
             .setTitle("性能面板 · 点按设置，拖动定位")
             .setMultiChoiceItems(fields, choices) { _, index, checked -> choices[index] = checked }
@@ -76,7 +104,7 @@ internal class RemoteStatsView(context: Context) : AppCompatTextView(context) {
                 putInt("sp", size)
             }
             textSize = size.toFloat()
-            render(last)
+            render(last, lastDetails)
             dialog.dismiss()
         }
     }

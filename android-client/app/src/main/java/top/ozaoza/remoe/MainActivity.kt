@@ -1219,7 +1219,7 @@ class MainActivity : ComponentActivity() {
         }
 
         override fun onPerformanceStats(stats: RtcPerformanceStats) = postSessionUi(generation) {
-            renderPerformanceStats(stats)
+            if (showPerformanceStats) renderPerformanceStats(stats)
         }
 
         override fun onDisplayCatalog(catalog: DisplayCatalog) = postSessionUi(generation) {
@@ -1885,7 +1885,25 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun renderPerformanceStats(stats: RtcPerformanceStats) {
-        performanceStatsView.render(stats)
+        if (!showPerformanceStats) {
+            performanceStatsView.render(stats)
+            return
+        }
+        val orientation = when (resources.configuration.orientation) {
+            Configuration.ORIENTATION_PORTRAIT -> "竖屏"
+            Configuration.ORIENTATION_LANDSCAPE -> "横屏"
+            else -> null
+        }
+        val desktop = session?.displayCatalog()?.let { catalog ->
+            catalog.targets.firstOrNull { it.id == catalog.active }?.mode
+        }
+        performanceStatsView.render(stats, RemoteStatsView.Details(
+            desktopSize = desktop?.let { it.width to it.height },
+            videoSize = streamHeader?.let { it.width to it.height },
+            viewport = touchController?.snapshotViewport(),
+            orientation = orientation,
+            pointer = touchController?.snapshotPointer(),
+        ))
     }
 
     private fun positionRemoteCursor(x: Float, y: Float) {

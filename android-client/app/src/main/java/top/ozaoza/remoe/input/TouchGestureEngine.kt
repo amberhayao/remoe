@@ -31,6 +31,8 @@ class TouchGestureEngine(
     private val doubleTapDistancePx: Float = 28f,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val absoluteCoordinates: (Point) -> Pair<Int, Int>? = { null },
+    private val onDirectTap: () -> Unit = {},
+    private val onHoldOrScroll: () -> Unit = {},
 ) {
     data class Point(val x: Float, val y: Float)
 
@@ -293,6 +295,7 @@ class TouchGestureEngine(
             ) {
                 holdAnchor = Point(previousX, previousY)
                 mode = Mode.HOLD
+                onHoldOrScroll()
             }
             if (mode == Mode.HOLD) {
                 val dx = currentX - holdAnchor.x
@@ -351,9 +354,9 @@ class TouchGestureEngine(
             Mode.SINGLE -> if (directInput) {
                 finishDirectTap(point, now)
             } else if (!classicTrackpad && now - startedAtMs >= LONG_PRESS_MS) {
-                if (gestureDistance <= touchSlopPx && distance(start, point) <= touchSlopPx) {
+                if (gestureDistance <= touchSlopPx && distance(start, point) <= touchSlopPx &&
                     click(InputType.MOUSE_RIGHT)
-                }
+                ) onHoldOrScroll()
                 lastTap = null
             } else if (isTap && (classicTrackpad || distance(start, point) < tapDistancePx)) {
                 click(InputType.MOUSE_LEFT)
@@ -412,6 +415,7 @@ class TouchGestureEngine(
             ) return
             if (change <= travel) {
                 multiMode = MultiMode.PAN
+                onHoldOrScroll()
                 return // Start accumulating wheel deltas here, not at finger landing.
             }
             multiMode = MultiMode.PINCH
@@ -447,6 +451,7 @@ class TouchGestureEngine(
             if (!moveTo(start)) return cancel()
             if (!press(InputType.MOUSE_LEFT)) return cancel()
             mode = Mode.DRAG
+            onHoldOrScroll()
         }
         if (mode == Mode.DRAG) moveTo(point)
         if (mode == Mode.PAN) panViewport(point.x - previous.x, point.y - previous.y)
@@ -463,7 +468,9 @@ class TouchGestureEngine(
                 distance(it.point, start) <= touchSlopPx
         }
         if (!moveTo(repeat?.point ?: start)) return
-        click(if (held) InputType.MOUSE_RIGHT else InputType.MOUSE_LEFT)
+        if (click(if (held) InputType.MOUSE_RIGHT else InputType.MOUSE_LEFT)) {
+            if (held) onHoldOrScroll() else onDirectTap()
+        }
         if (!held && repeat == null) lastTap = Tap(now, start)
     }
 
@@ -488,6 +495,8 @@ class TouchGestureEngine(
         onPointerMoved(mouseX, mouseY)
     }
 
+    internal fun pointerPosition() = mouseX to mouseY
+
     fun refreshPointer() = onPointerMoved(mouseX, mouseY)
 
     fun syncPointer() {
@@ -511,9 +520,7 @@ class TouchGestureEngine(
         return true
     }
 
-    private fun click(type: InputType) {
-        if (press(type)) releaseButton()
-    }
+    private fun click(type: InputType): Boolean = press(type) && releaseButton()
 
     private fun moveRelative(deltaX: Float, deltaY: Float) {
         if (deltaX == 0f && deltaY == 0f) return
@@ -532,8 +539,9 @@ class TouchGestureEngine(
         val step = if (directInput) WHEEL_DELTA else 1
         val amount = accumulated.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()) / step * step
         if (amount == 0) return accumulated
-        if (emit(RemoteInputEvent(type, value1 = amount)) && multiMode == MultiMode.SCROLL) {
+        if (emit(RemoteInputEvent(type, value1 = amount)) && multiMode == MultiMode.SCROLL && !trackpadWheelSent) {
             trackpadWheelSent = true
+            onHoldOrScroll()
         }
         return accumulated - amount
     }

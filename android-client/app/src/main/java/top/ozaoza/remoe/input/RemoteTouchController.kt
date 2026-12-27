@@ -1,10 +1,12 @@
 package top.ozaoza.remoe.input
 
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import androidx.core.view.OneShotPreDrawListener
 import top.ozaoza.remoe.protocol.RemoteInputEvent
+import kotlin.math.roundToInt
 
 class RemoteTouchController(
     private val view: View,
@@ -23,6 +25,8 @@ class RemoteTouchController(
         zoomViewport = ::zoomViewport,
         tapDistancePx = 18f * view.resources.displayMetrics.density,
         doubleTapDistancePx = 28f * view.resources.displayMetrics.density,
+        onDirectTap = { view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) },
+        onHoldOrScroll = { view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) },
     ).apply { configureGestures(scrollStep = 3, classicTrackpad = false) }
     private var gestureAccepted = false
     private var panBeforeTouch: ViewportTransform.Point? = null
@@ -149,6 +153,17 @@ class RemoteTouchController(
     fun syncPointerPosition() = engine.syncPointer()
 
     internal fun snapshotViewport() = viewport.snapshot()
+
+    internal data class PointerSnapshot(val x: Int, val y: Int, val windowX: Int, val windowY: Int)
+
+    internal fun snapshotPointer(): PointerSnapshot? {
+        val (x, y) = engine.pointerPosition()
+        var snapshot: PointerSnapshot? = null
+        viewport.viewCoordinates(x, y) { windowX, windowY ->
+            snapshot = PointerSnapshot(x, y, windowX.roundToInt(), windowY.roundToInt())
+        }
+        return snapshot
+    }
 
     internal fun restoreViewportAfterLayout(snapshot: ViewportTransform.Snapshot) {
         pendingViewport = snapshot

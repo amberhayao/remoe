@@ -6,6 +6,8 @@ data class RtcPerformanceStats(
     val dataRateKBps: Double = 0.0,
     val lossEvents: Long = 0,
     val hostEncodeMs: Double? = null,
+    val codec: String? = null,
+    val decodeMs: Double? = null,
 )
 
 internal class RtcPerformanceStatsCalculator {
@@ -14,6 +16,8 @@ internal class RtcPerformanceStatsCalculator {
         val bytesReceived: Long,
         val framesDecoded: Long,
         val packetsLost: Long,
+        val totalDecodeTime: Double?,
+        val inboundId: String?,
     )
 
     private var previous: Sample? = null
@@ -29,12 +33,16 @@ internal class RtcPerformanceStatsCalculator {
         bytesReceived: Long,
         framesDecoded: Long,
         packetsLost: Long,
+        totalDecodeTime: Double? = null,
+        inboundId: String? = null,
     ): RtcPerformanceStats? {
         val current = Sample(
             timestampNanos = timestampNanos,
             bytesReceived = bytesReceived.coerceAtLeast(0),
             framesDecoded = framesDecoded.coerceAtLeast(0),
             packetsLost = packetsLost.coerceAtLeast(0),
+            totalDecodeTime = totalDecodeTime?.takeIf { it.isFinite() && it >= 0 },
+            inboundId = inboundId,
         )
         val last = previous
         previous = current
@@ -43,11 +51,18 @@ internal class RtcPerformanceStatsCalculator {
         val elapsedSeconds = (current.timestampNanos - last.timestampNanos) / 1_000_000_000.0
         val receivedBytes = (current.bytesReceived - last.bytesReceived).coerceAtLeast(0)
         val decodedFrames = (current.framesDecoded - last.framesDecoded).coerceAtLeast(0)
+        val decodeMs = if (decodedFrames > 0 && current.inboundId == last.inboundId &&
+            current.totalDecodeTime != null && last.totalDecodeTime != null
+        ) {
+            (current.totalDecodeTime - last.totalDecodeTime).takeIf { it >= 0 }
+                ?.let { it / decodedFrames * 1_000.0 }?.takeIf { it.isFinite() }
+        } else null
         return RtcPerformanceStats(
             fps = decodedFrames / elapsedSeconds,
             bitrateMbps = receivedBytes * 8.0 / elapsedSeconds / 1_000_000.0,
             dataRateKBps = receivedBytes / elapsedSeconds / 1_000.0,
             lossEvents = (current.packetsLost - last.packetsLost).coerceAtLeast(0),
+            decodeMs = decodeMs,
         )
     }
 }
