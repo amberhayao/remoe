@@ -87,6 +87,11 @@ class RemoteViewportController(
         return true
     }
 
+    fun onLayoutChanged() {
+        transform.clamp(contentView.width, contentView.height, inputView.width, inputView.height)
+        applyTransform()
+    }
+
     fun reset() {
         transform.reset()
         applyTransform()

@@ -64,6 +64,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
     private val probeExecutor = Executors.newSingleThreadExecutor()
     private lateinit var app: RemoeApplication
     private lateinit var remoteRoot: FrameLayout
+    private lateinit var remoteViewport: FrameLayout
     private lateinit var remoteTouchLayer: RemoteKeyboardView
     private val keyboardController = RemoteKeyboardController { session?.sendInput(it) == true }
     private lateinit var keyboardButton: Button
@@ -198,13 +199,20 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         }
         renderPerformanceStats(RtcPerformanceStats())
 
-        remoteRoot = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
+        // Keep video, input and the cursor in one coordinate space above the IME toolbar.
+        remoteViewport = FrameLayout(this).apply {
             addView(remoteTouchLayer, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ))
             addView(remoteCursor, FrameLayout.LayoutParams(dp(38), dp(52), Gravity.TOP or Gravity.START))
+        }
+        remoteRoot = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(remoteViewport, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
             addView(controlPanel, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -237,12 +245,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
                 insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             } else 0)
             val bottomMargin = if (imeVisible) dp(48) else 0
-            listOfNotNull(renderer, remoteTouchLayer).forEach { view ->
-                val params = view.layoutParams as FrameLayout.LayoutParams
-                if (params.bottomMargin != bottomMargin) {
-                    params.bottomMargin = bottomMargin
-                    view.layoutParams = params
-                }
+            val params = remoteViewport.layoutParams as FrameLayout.LayoutParams
+            if (params.bottomMargin != bottomMargin) {
+                params.bottomMargin = bottomMargin
+                remoteViewport.layoutParams = params
             }
             insets
         }
@@ -798,7 +804,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
             send = { input -> session?.sendInput(input) == true },
             onPointerMoved = ::positionRemoteCursor,
         )
-        remoteRoot.addView(readyRenderer, 0, FrameLayout.LayoutParams(
+        remoteViewport.addView(readyRenderer, 0, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER,
@@ -809,7 +815,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer, RendererCommon.Re
         touchController?.dispose()
         touchController = null
         renderer?.let { readyRenderer ->
-            remoteRoot.removeView(readyRenderer)
+            remoteViewport.removeView(readyRenderer)
             readyRenderer.release()
         }
         renderer = null

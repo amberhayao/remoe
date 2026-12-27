@@ -3,6 +3,7 @@ package top.ozaoza.remoe.input
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import androidx.core.view.OneShotPreDrawListener
 import top.ozaoza.remoe.protocol.RemoteInputEvent
 
 class RemoteTouchController(
@@ -23,8 +24,15 @@ class RemoteTouchController(
         doubleTapDistancePx = 28f * view.resources.displayMetrics.density,
     )
     private var gestureAccepted = false
+    private var pendingLayout: OneShotPreDrawListener? = null
     private val layoutChangeListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-        engine.refreshPointer()
+        // The other layer may still have its previous size in this callback.
+        pendingLayout?.removeListener()
+        pendingLayout = OneShotPreDrawListener.add(view) {
+            pendingLayout = null
+            viewport.onLayoutChanged()
+            engine.refreshPointer()
+        }
     }
 
     init {
@@ -88,6 +96,8 @@ class RemoteTouchController(
 
     fun dispose() {
         cancel()
+        pendingLayout?.removeListener()
+        pendingLayout = null
         view.setOnTouchListener(null)
         view.removeOnLayoutChangeListener(layoutChangeListener)
         contentView.removeOnLayoutChangeListener(layoutChangeListener)

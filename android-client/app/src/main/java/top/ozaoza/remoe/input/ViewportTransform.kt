@@ -88,12 +88,13 @@ class ViewportTransform(
         translationY = 0f
     }
 
-    private fun clamp(
+    fun clamp(
         contentWidth: Int,
         contentHeight: Int,
         viewportWidth: Int,
         viewportHeight: Int,
     ) {
+        if (!validSizes(contentWidth, contentHeight, viewportWidth, viewportHeight)) return
         if (scale == 1f) {
             translationX = 0f
             translationY = 0f
