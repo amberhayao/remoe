@@ -145,7 +145,7 @@ add_remoe_webrtc_transport(remoe_webrtc_transport 0)
 # NVENC fallback.
 set(VPL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libvpl"
     CACHE PATH "Path to Intel oneVPL source")
-option(REMOE_BUILD_CLIENT "Build the experimental Intel oneVPL AV1 client" OFF)
+option(REMOE_BUILD_CLIENT "Build the experimental Windows video client" OFF)
 option(REMOE_BUILD_X264_HOST "Build the GPL GDI/libyuv/x264 host" OFF)
 option(REMOE_BUILD_GDI_HOST "Build the GDI/NVENC hardware encoding host" OFF)
 

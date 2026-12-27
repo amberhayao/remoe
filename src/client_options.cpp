@@ -120,7 +120,7 @@ VideoCodecs client_video_codecs(ClientCodecPreference preference, std::span<cons
                                  "; select Automatic or another codec");
     for (const auto codec : {VideoCodec::AV1, VideoCodec::H265, VideoCodec::H264})
         if (codec != preferred) (void)add_available(codec);
-    if (result.candidates->empty()) throw std::runtime_error("No supported Intel oneVPL video decoder found");
+    if (result.candidates->empty()) throw std::runtime_error("No supported video decoder found");
     return result;
 }
 
