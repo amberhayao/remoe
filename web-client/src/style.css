@@ -84,6 +84,8 @@ button:disabled { opacity: .45; cursor: default; }
   border-radius: 13px;
   background: rgba(15, 20, 27, .88);
 }
+.host-takeover { grid-column: 1 / -1; }
+.host-takeover p { margin: 0 0 10px; }
 .presence { width: 9px; height: 9px; border-radius: 50%; background: #566170; }
 .presence.online { background: #49dcaf; box-shadow: 0 0 14px rgba(73, 220, 175, .6); }
 .host-copy { display: grid; gap: 4px; min-width: 0; }

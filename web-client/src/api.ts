@@ -71,6 +71,7 @@ const credentialIdsKey = 'remoe_credential_ids';
 const activeCredentialIdKey = 'remoe_active_credential_id';
 const compatibilityModeKey = 'remoe_webauthn_compatibility';
 const credentialIdPattern = /^[A-Za-z0-9_-]{16,1400}$/;
+const connectionIdPattern = /^[A-Za-z0-9_-]{16,64}$/;
 
 function storedCredentialIds(): string[] {
   try {
@@ -146,6 +147,13 @@ function readableRegistrationError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
+class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code: unknown,
+    readonly takeoverConnectionId: string | null) {
+    super(message);
+  }
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -154,8 +162,14 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const message = body.error || `请求失败 (${response.status})`;
-    throw new Error(errorMessages[message] ?? message);
+    const code = body?.code;
+    const hostInUse = response.status === 409 && code === 'host-in-use';
+    const connectionId = body?.connectionId;
+    const takeoverConnectionId = hostInUse && body?.takeoverAllowed === true &&
+      typeof connectionId === 'string' && connectionIdPattern.test(connectionId) ? connectionId : null;
+    const message = hostInUse ? 'Host is already in use' :
+      typeof body?.error === 'string' && body.error ? body.error : `请求失败 (${response.status})`;
+    throw new ApiError(errorMessages[message] ?? message, response.status, code, takeoverConnectionId);
   }
   return body as T;
 }
@@ -243,6 +257,30 @@ export async function connectHost(id: string): Promise<string> {
     method: 'POST', body: '{}',
   });
   return result.invite;
+}
+
+export function getTakeoverConnectionId(error: unknown): string | null {
+  return error instanceof ApiError ? error.takeoverConnectionId : null;
+}
+
+export async function takeoverHost(id: string, expectedConnectionId: string): Promise<string> {
+  const query = new URLSearchParams({ expectedConnectionId });
+  try {
+    const result = await request<{ invite: string }>(`/api/hosts/${encodeURIComponent(id)}/takeover?${query}`, {
+      method: 'POST', body: '{}', redirect: 'error',
+    });
+    return result.invite;
+  } catch (error) {
+    if (error instanceof ApiError) {
+      if (error.status === 409 && error.code === 'connection-changed') {
+        throw new Error('当前连接已变化，未接管。请重新点击“连接”。');
+      }
+      if (error.code === 'host-offline') throw new Error(errorMessages['Host is offline']);
+      if (error.status === 401) throw new Error(errorMessages['Authentication required']);
+      if (error.status === 404) throw new Error('找不到这台 Host，或服务器不支持接管。');
+    }
+    throw new Error('接管请求失败，请重新点击“连接”。');
+  }
 }
 
 export async function rotateRecoveryCode(): Promise<string> {
