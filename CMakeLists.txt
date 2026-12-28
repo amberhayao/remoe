@@ -213,6 +213,7 @@ function(add_remoe_hardware_host target)
         src/remoe.rc
         src/remoe_host.manifest
         src/file_clipboard.cpp
+        src/file_download.cpp
         src/clipboard.cpp
         src/clipboard.h
         src/clipboard_history.cpp
@@ -251,6 +252,7 @@ function(add_remoe_hardware_host target)
         $<$<CXX_COMPILER_ID:MSVC>:/MANIFESTUAC:NO>)
 
     target_link_libraries(${target} PRIVATE
+        comdlg32
         remoe_webrtc_transport
         remoe_audio
         remoe_physical_display
@@ -351,6 +353,7 @@ if(REMOE_BUILD_X264_HOST)
         src/remoe.rc
         src/remoe_host.manifest
         src/file_clipboard.cpp
+        src/file_download.cpp
         src/clipboard.cpp
         src/clipboard.h
         src/clipboard_history.cpp
@@ -382,6 +385,7 @@ if(REMOE_BUILD_X264_HOST)
     target_link_options(remoe_host_x264 PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/MANIFESTUAC:NO>)
     target_link_libraries(remoe_host_x264 PRIVATE
+        comdlg32
         remoe_webrtc_transport
         remoe_audio
         remoe_physical_display
@@ -407,6 +411,7 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         src/account_client.cpp
         src/account_client.h
         src/file_clipboard.cpp
+        src/file_download.cpp
         src/clipboard.cpp
         src/clipboard.h
         src/client_identity.cpp
@@ -477,6 +482,7 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
     endif()
 
     target_link_libraries(remoe_client PRIVATE
+        comdlg32
         remoe_webrtc_transport_with_receiver
         remoe_audio
         remoe_vpl_dispatcher
@@ -530,18 +536,18 @@ if(BUILD_TESTING)
     target_link_libraries(remoe_opus_optional_track_test PRIVATE remoe_audio remoe_webrtc_transport_with_receiver)
     add_test(NAME opus_optional_track COMMAND remoe_opus_optional_track_test)
     set_tests_properties(opus_optional_track PROPERTIES TIMEOUT 45)
-    add_executable(remoe_file_clipboard_transport_test tests/file_clipboard_transport_test.cpp src/file_clipboard.cpp)
+    add_executable(remoe_file_clipboard_transport_test tests/file_clipboard_transport_test.cpp src/file_clipboard.cpp src/file_download.cpp)
     target_include_directories(remoe_file_clipboard_transport_test PRIVATE src)
     target_compile_definitions(remoe_file_clipboard_transport_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(remoe_file_clipboard_transport_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /EHsc /utf-8>)
-    target_link_libraries(remoe_file_clipboard_transport_test PRIVATE remoe_webrtc_transport shell32 user32 advapi32 wtsapi32)
+    target_link_libraries(remoe_file_clipboard_transport_test PRIVATE remoe_webrtc_transport shell32 user32 advapi32 wtsapi32 ole32)
     add_test(NAME file_clipboard_transport COMMAND remoe_file_clipboard_transport_test)
     set_tests_properties(file_clipboard_transport PROPERTIES TIMEOUT 100 LABELS performance)
-    add_executable(remoe_file_clipboard_test tests/file_clipboard_test.cpp src/file_clipboard.cpp)
+    add_executable(remoe_file_clipboard_test tests/file_clipboard_test.cpp src/file_clipboard.cpp src/file_download.cpp)
     target_include_directories(remoe_file_clipboard_test PRIVATE src)
     target_compile_definitions(remoe_file_clipboard_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(remoe_file_clipboard_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /EHsc /utf-8>)
-    target_link_libraries(remoe_file_clipboard_test PRIVATE shell32 user32 advapi32 wtsapi32)
+    target_link_libraries(remoe_file_clipboard_test PRIVATE shell32 user32 advapi32 wtsapi32 ole32)
     add_test(NAME file_clipboard_win32 COMMAND remoe_file_clipboard_test --clipboard)
     set_tests_properties(file_clipboard_win32 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 20)
     add_test(NAME file_clipboard COMMAND remoe_file_clipboard_test)
@@ -656,6 +662,7 @@ if(BUILD_TESTING)
     add_executable(remoe_weak_video_test tests/weak_video_test.cpp)
     target_link_libraries(remoe_weak_video_test PRIVATE remoe_webrtc_transport_with_receiver)
     add_test(NAME weak_video COMMAND remoe_weak_video_test)
+    set_tests_properties(weak_video PROPERTIES TIMEOUT 15)
 
     if(REMOE_BUILD_X264_HOST)
         add_executable(remoe_x264_encoder_smoke

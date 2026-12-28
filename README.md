@@ -34,6 +34,8 @@ Web、Android 和 Windows 原生客户端共享同一连接协议。账号以 pa
 > 当前版本为 `0.1.3`，仍处于积极开发阶段。协议、部署方式和兼容性边界可能在正式稳定版之前调整。
 > Windows、网页和 Android 可按次接收 Host 系统声音（Opus，不采集麦克风）。[文件互传](docs/file-clipboard.md)为可选的单文件传输，最大 64 MiB。只支持 STUN 直连，不提供 TURN 中继。
 
+Windows 原生客户端另有[从服务端下载文件](docs/file-clipboard.md)功能。两端更新后，点击远程窗口顶部的“从服务端下载文件…”，在远端选择单个文件，再选择本机保存位置。独立下载不受剪贴板的 64 MiB 上限限制。
+
 ## Windows 原生 IP 直连
 
 现已恢复无需域名/账号服务器的 Windows 原生客户端直连：Host 使用 `--direct --port 5000 --direct-key-file <文件>`，

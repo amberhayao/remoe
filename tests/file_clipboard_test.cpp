@@ -1,4 +1,5 @@
 #include "file_clipboard.h"
+#include "file_download.h"
 #include <Windows.h>
 #include <iostream>
 #include <stdexcept>
@@ -8,6 +9,59 @@
 #include <thread>
 using namespace remoe;
 void check(bool value, const char* reason) { if (!value) throw std::runtime_error(reason); }
+void test_download_failures(const std::filesystem::path& root) {
+    using namespace remoe::download;
+    const auto folder = root / "manual";
+    std::filesystem::create_directory(folder);
+    const auto path = folder / "result.bin";
+    const auto choose = [&](const auto&, auto) { return path; };
+    Client client;
+    const std::uint8_t name[] = {'a'};
+    for (int scenario = 0; scenario < 7; ++scenario) {
+        client.update(true, choose);
+        const auto request = client.take_command();
+        check(request && request->kind == Request, "missing download request");
+        const auto id = request->id;
+        client.receive({.kind = Picking, .id = id}, {});
+        client.receive({.kind = Offer, .id = id, .size = 2, .payload_size = 1}, name);
+        check(!client.take_command() && std::filesystem::is_empty(folder), "saved without approval");
+        if (scenario == 0) std::ofstream(path) << "original";
+        client.update(false, choose);
+        const auto command = client.take_command();
+        if (scenario == 0) {
+            check(command && command->kind == Cancel && std::filesystem::file_size(path) == 8, "existing file overwritten");
+            std::filesystem::remove(path);
+            continue;
+        }
+        check(command && command->kind == Accept, "download not accepted");
+        client.receive({.kind = Data, .id = id, .size = 2, .payload_size = 1}, name);
+        check(!std::filesystem::exists(path), "partial file published");
+        if (scenario == 1) client.disconnect();
+        if (scenario == 2) client.update(true, choose);
+        if (scenario == 3) client.receive({.kind = End, .id = id, .size = 2, .offset = 1}, {});
+        if (scenario == 4) client.receive({.kind = Data, .id = id, .size = 2, .payload_size = 1}, name);
+        if (scenario == 5) client.receive({.kind = Failed, .id = id}, {});
+        if (scenario == 6) {
+            std::ofstream(path) << "race";
+            client.receive({.kind = Data, .id = id, .size = 2, .offset = 1, .payload_size = 1}, name);
+            client.receive({.kind = End, .id = id, .size = 2, .offset = 2}, {});
+            check(std::filesystem::file_size(path) == 4, "overwrote concurrent file");
+            std::filesystem::remove(path);
+        }
+        check(std::filesystem::is_empty(folder), "download left partial data");
+    }
+    Host host;
+    bool opened = false;
+    const auto denied = [&](bool available) {
+        host.serve([&](auto&, const auto&) { opened = true; }, [](auto) { return true; },
+                   [] { return 0; }, [&] { return available; });
+    };
+    host.control({.kind = Request, .id = 1, .payload_size = 1}, sizeof(Header) + 1);
+    denied(true);
+    host.control({.kind = Request, .id = 2}, sizeof(Header));
+    denied(false);
+    check(!opened, "unexpected picker on invalid request or locked desktop");
+}
 int main(int argc, char**) {
     // Separate window station: never overwrite the user's real clipboard.
     HWINSTA isolated_station = nullptr;
@@ -28,6 +82,7 @@ int main(int argc, char**) {
         check(safe_clipboard_filename("中文-🚀.bin"), "unicode filename rejected");
         const auto root = std::filesystem::temp_directory_path() / ("remoe-file-test-" + std::to_string(GetCurrentProcessId()));
         std::filesystem::create_directory(root);
+        test_download_failures(root);
         for (std::size_t size : {0u, 1u, 16384u, 50003u}) {
             const auto source = root / "sample.bin";
             std::vector<std::uint8_t> data(size);

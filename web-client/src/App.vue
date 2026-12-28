@@ -13,6 +13,7 @@ import {
   deleteHost,
   getAccount,
   getNativeClientAuthorization,
+  getTakeoverConnectionId,
   login,
   loginWithOtherPasskey,
   logout,
@@ -20,6 +21,7 @@ import {
   recoverAccount,
   renameHost,
   rotateRecoveryCode,
+  takeoverHost,
   type AccountState,
 } from './api';
 import { ClipboardSynchronizer } from './core/clipboard-sync.js';
@@ -98,6 +100,7 @@ const account = reactive<AccountState>({ authenticated: false, accountId: null, 
 const accountLoading = ref(true);
 const accountBusy = ref(false);
 const accountError = ref('');
+const pendingTakeover = ref<{ hostId: string; connectionId: string } | null>(null);
 const recoveryCode = ref('');
 const nativeClientCode = ref(new URLSearchParams(location.search).get('clientCode') ?? '');
 const nativeClientAuthorized = ref(false);
@@ -695,6 +698,11 @@ async function connect(inviteOverride?: string, withAudio = false) {
 async function refreshAccount() {
   try {
     const next = await getAccount();
+    const pending = pendingTakeover.value;
+    if (pending && (!next.authenticated || next.accountId !== account.accountId ||
+      !next.hosts.some(({ id }) => id === pending.hostId))) {
+      pendingTakeover.value = null;
+    }
     account.authenticated = next.authenticated;
     account.accountId = next.accountId;
     account.hosts = next.hosts;
@@ -785,6 +793,9 @@ function pair(code: string, name: string) {
 }
 
 async function connectManagedHost(id: string) {
+  if (accountBusy.value || running.value) return;
+  pendingTakeover.value = null;
+  const accountId = account.accountId;
   const popup = createRemoteWindow();
   if (!popup) {
     accountError.value = '浏览器阻止了远程窗口，请允许本站弹出窗口后重试';
@@ -796,6 +807,36 @@ async function connectManagedHost(id: string) {
     try {
       const managedInvite = await requestHostConnection(id);
       launchRemoteWindow(popup, managedInvite, withAudio);
+    } catch (error) {
+      popup.close();
+      const connectionId = getTakeoverConnectionId(error);
+      if (connectionId && account.authenticated && account.accountId === accountId &&
+        account.hosts.some(host => host.id === id)) {
+        pendingTakeover.value = { hostId: id, connectionId };
+        return;
+      }
+      throw error;
+    }
+  });
+}
+
+function cancelManagedTakeover() {
+  pendingTakeover.value = null;
+}
+
+function confirmManagedTakeover(id: string) {
+  const pending = pendingTakeover.value;
+  if (accountBusy.value || running.value || pending?.hostId !== id) return;
+  const popup = createRemoteWindow();
+  if (!popup) {
+    accountError.value = '浏览器阻止了远程窗口，请允许本站弹出窗口后重试';
+    return;
+  }
+  pendingTakeover.value = null;
+  return accountAction(async () => {
+    try {
+      const managedInvite = await takeoverHost(id, pending.connectionId);
+      launchRemoteWindow(popup, managedInvite);
     } catch (error) {
       popup.close();
       throw error;
@@ -956,7 +997,10 @@ onBeforeUnmount(() => {
         :account-id="account.accountId"
         :busy="accountBusy || running"
         :error="accountError"
+        :takeover-host-id="pendingTakeover?.hostId"
         @connect="connectManagedHost"
+        @cancel-takeover="cancelManagedTakeover"
+        @confirm-takeover="confirmManagedTakeover"
         @refresh="refreshAccount"
         @logout="logoutAccount"
         @pair="pair"

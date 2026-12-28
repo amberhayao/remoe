@@ -25,10 +25,12 @@ const databasePath = process.env.REMOE_DATABASE_PATH ?? './data/remoe.db';
 const rpId = process.env.REMOE_RP_ID ?? 'localhost';
 const expectedOrigin = process.env.REMOE_ORIGIN ?? `http://localhost:${listenPort}`;
 const secureCookies = expectedOrigin.startsWith('https://');
+const managedConnectionPolicy = process.env.REMOE_MANAGED_CONNECTION_POLICY ?? 'replace';
 const maxPendingBytes = 2 * 1024 * 1024;
 const maxTotalPendingBytes = 32 * 1024 * 1024;
 const maxSessions = 1024;
 const sessionIdleTimeoutMs = 2 * 60 * 1000;
+const managedInviteGraceMs = 15_000;
 const webSessionLifetimeMs = 30 * 24 * 60 * 60 * 1000;
 const ceremonyLifetimeMs = 5 * 60 * 1000;
 const pairingLifetimeMs = 10 * 60 * 1000;
@@ -46,8 +48,12 @@ const deviceAuthorizationCodes = new Map();
 const nativeAccessTokens = new Map();
 const androidCeremonies = new Map();
 const managedHosts = new Map();
+const lastManagedConnections = new Map();
 let totalPendingBytes = 0;
 
+if (!['replace', 'protect', 'takeover'].includes(managedConnectionPolicy)) {
+  throw new Error('REMOE_MANAGED_CONNECTION_POLICY must be replace, protect, or takeover');
+}
 if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535) {
   throw new Error('REMOE_SIGNAL_PORT must be an integer between 1 and 65535');
 }
@@ -132,7 +138,8 @@ function requireNativeSession(request) {
   const raw = bearerToken(request);
   const hash = raw ? tokenHash(raw) : null;
   const session = hash ? nativeAccessTokens.get(hash) : null;
-  if (!session || session.expiresAt <= Date.now()) {
+  const grant = session && session.expiresAt > Date.now() && store.nativeSessionByHash(session.refreshHash);
+  if (!grant || grant.user_id !== session.userId) {
     if (hash) nativeAccessTokens.delete(hash);
     throw Object.assign(new Error('Client authentication required'), { status: 401 });
   }
@@ -533,6 +540,7 @@ async function handleApi(request, response, url) {
     const session = requireNativeSession(request);
     return json(response, 200, {
       hosts: store.hostsForUser(session.userId).map(publicHost),
+      connectionPolicy: managedConnectionPolicy,
     });
   }
 
@@ -552,16 +560,13 @@ async function handleApi(request, response, url) {
   }
 
   const nativeConnectPath = url.pathname.match(
-    /^\/api\/client\/hosts\/([A-Za-z0-9_-]+)\/connect$/);
+    /^\/api\/client\/hosts\/([A-Za-z0-9_-]+)\/(connect|resume|takeover)$/);
   if (request.method === 'POST' && nativeConnectPath) {
     const nativeSession = requireNativeSession(request);
     const host = store.hostForUser(nativeConnectPath[1], nativeSession.userId);
     if (!host) throw Object.assign(new Error('Host not found'), { status: 404 });
-    const signalingSession = connectManagedHost(host.id);
-    const sessionId = signalingSession.id;
-    return json(response, 200, {
-      invite: `${expectedOrigin.replace(/^http/, 'ws')}/signal#${sessionId}`,
-    });
+    return connectManagedHost(response, host.id, nativeConnectPath[2], url.searchParams,
+                              `native:${nativeSession.refreshHash}`);
   }
 
   if (request.method === 'GET' && url.pathname === '/api/account') {
@@ -572,6 +577,7 @@ async function handleApi(request, response, url) {
       authenticated: true,
       accountId: userId,
       hosts: store.hostsForUser(userId).map(publicHost),
+      connectionPolicy: managedConnectionPolicy,
       passkeys: store.passkeysForUser(userId).map(publicPasskey),
     }, {
       'set-cookie': cookie('remoe_session', sessionToken),
@@ -799,7 +805,7 @@ async function handleApi(request, response, url) {
     const deviceToken = randomToken();
     if (pairing.hostId && store.hostById(pairing.hostId)) {
       store.rebindHost(deviceId, userId, name, tokenHash(deviceToken));
-      managedHosts.get(deviceId)?.close(4003, 'Host rebound');
+      invalidateManagedHost(deviceId, 'Host rebound');
     } else {
       store.createHost(deviceId, userId, name, tokenHash(deviceToken));
     }
@@ -825,18 +831,17 @@ async function handleApi(request, response, url) {
     if (!store.deleteHost(hostPath[1], userId)) {
       throw Object.assign(new Error('Host not found'), { status: 404 });
     }
-    managedHosts.get(hostPath[1])?.close(4003, 'Host revoked');
+    invalidateManagedHost(hostPath[1], 'Host revoked');
     return json(response, 200, { ok: true });
   }
 
-  const connectPath = url.pathname.match(/^\/api\/hosts\/([A-Za-z0-9_-]+)\/connect$/);
+  const connectPath = url.pathname.match(/^\/api\/hosts\/([A-Za-z0-9_-]+)\/(connect|resume|takeover)$/);
   if (connectPath && request.method === 'POST') {
     const userId = requireUser(request);
     const host = store.hostForUser(connectPath[1], userId);
     if (!host) throw Object.assign(new Error('Host not found'), { status: 404 });
-    const session = connectManagedHost(host.id);
-    const sessionId = session.id;
-    return json(response, 200, { invite: `${expectedOrigin.replace(/^http/, 'ws')}/signal#${sessionId}` });
+    const sessionHash = tokenHash(parseCookies(request).remoe_session);
+    return connectManagedHost(response, host.id, connectPath[2], url.searchParams, `web:${sessionHash}`);
   }
 
   return json(response, 404, { error: 'Not found' });
@@ -933,13 +938,68 @@ function removeSession(session) {
   }
 }
 
-// Called only after the route has authenticated the host owner. Newest wins,
-// including an invitation whose client has not opened its WebSocket yet.
-function connectManagedHost(hostId) {
+function managedSessionFor(hostId) {
+  return [...sessions.values()].find((session) => session.managedHostId === hostId);
+}
+
+function invalidateManagedHost(hostId, reason) {
+  lastManagedConnections.delete(hostId);
+  const session = managedSessionFor(hostId);
+  if (session) {
+    removeSession(session);
+    session.client?.close(4001, 'Host disconnected');
+  }
   const socket = managedHosts.get(hostId);
-  const previous = [...sessions.values()].find((session) => session.managedHostId === hostId);
-  if (socket?.readyState !== WebSocket.OPEN && !(previous && !previous.host)) {
-    throw Object.assign(new Error('Host is offline'), { status: 409 });
+  managedHosts.delete(hostId);
+  socket?.close(4003, reason);
+}
+
+function managedSessionInUse(session) {
+  return session.client?.readyState === WebSocket.OPEN ||
+    Date.now() - session.lastActivity <= managedInviteGraceMs;
+}
+
+function managedHostInUse(response, previous) {
+  const takeoverAllowed = managedConnectionPolicy !== 'protect';
+  return json(response, 409, {
+    error: 'Host is already in use',
+    code: 'host-in-use',
+    takeoverAllowed,
+    ...(takeoverAllowed ? { connectionId: previous.connectionId } : {}),
+  });
+}
+
+// Both routes authenticate the owner before entering. Keep the checks, removal,
+// and allocation synchronous so a competing request cannot change the target.
+function connectManagedHost(response, hostId, operation, params, owner) {
+  const socket = managedHosts.get(hostId);
+  const previous = managedSessionFor(hostId);
+  if (operation !== 'connect') {
+    const expected = params.getAll('expectedConnectionId');
+    if (expected.length !== 1 || !idPattern.test(expected[0])) {
+      return json(response, 400, { error: 'A valid expectedConnectionId is required' });
+    }
+    const last = lastManagedConnections.get(hostId);
+    const current = operation === 'resume'
+      ? (last?.owner === owner ? last.connectionId : null)
+      : previous?.connectionId;
+    if (current !== expected[0]) {
+      return json(response, 409, { error: 'Host connection has changed', code: 'connection-changed' });
+    }
+  }
+  if (previous) {
+    if (operation === 'takeover' && managedConnectionPolicy === 'protect') {
+      return managedHostInUse(response, previous);
+    }
+    const idleOnly = operation === 'resume' ||
+      (operation === 'connect' && managedConnectionPolicy !== 'replace');
+    if (idleOnly && managedSessionInUse(previous)) {
+      return managedHostInUse(response, previous);
+    }
+  }
+  const hostRebuilding = operation !== 'resume' && previous && !previous.host;
+  if (socket?.readyState !== WebSocket.OPEN && !hostRebuilding) {
+    return json(response, 409, { error: 'Host is offline', code: 'host-offline' });
   }
   if (!previous && sessions.size >= maxSessions) {
     throw Object.assign(new Error('Service is busy'), { status: 503 });
@@ -961,8 +1021,14 @@ function connectManagedHost(hostId) {
   // and queue its signaling until the host re-registers with the same identity.
   const session = createSession(randomToken(16), previous ? null : socket);
   session.managedHostId = hostId;
+  // Unlike the invite ID, this identifier cannot be used to open a WebSocket.
+  session.connectionId = randomToken(16);
+  lastManagedConnections.set(hostId, { connectionId: session.connectionId, owner });
   if (session.host) session.host.managedSession = session;
-  return session;
+  return json(response, 200, {
+    invite: `${expectedOrigin.replace(/^http/, 'ws')}/signal#${session.id}`,
+    connectionId: session.connectionId,
+  });
 }
 
 function offeredProtocol(request) {

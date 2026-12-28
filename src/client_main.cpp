@@ -1,7 +1,9 @@
 #include "client_options.h"
+#include "client_input_sender.h"
 #include "adaptive_resolution.h"
 #include "clipboard.h"
 #include "file_clipboard.h"
+#include "file_download.h"
 #include "frame_age.h"
 #include "launcher_window.h"
 #include "protocol.h"
@@ -13,6 +15,7 @@
 #include "video_window.h"
 
 #include <Windows.h>
+#include <commdlg.h>
 
 #include <algorithm>
 #include <atomic>
@@ -26,6 +29,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -446,6 +450,7 @@ void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
                 window.update_frame_age(age.value_or(0.0));
                 if (!first_frame_presented) {
                     first_frame_presented = true;
+                    window.notify_first_frame();
                     diagnostic_log().write("First " + std::string(remoe::video_codec_name(codec)) +
                         " frame presented: timestamp_us=" +
                         std::to_string(timestamp_us));
@@ -516,7 +521,8 @@ void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
     }
 }
 
-int run(const remoe::ClientOptions& options) {
+int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::VideoWindow>& playback) {
+    const bool resuming = playback != nullptr;
     const auto request = remoe::make_client_config(options);
     const bool weak_network = options.video_mode == remoe::ClientVideoMode::WeakNetwork;
     const char* requested_mode = remoe::client_video_mode_name(options.video_mode);
@@ -536,7 +542,7 @@ int run(const remoe::ClientOptions& options) {
         bool closed = false;
         remoe::VideoWindow* window = nullptr;
         EncodedFrameQueue* queue = nullptr;
-        remoe::WebRtcTransport* transport = nullptr;
+        remoe::ClientInputSender* input = nullptr;
         std::uint64_t next_frame_number = 0;
         std::chrono::steady_clock::time_point statistics_epoch =
             std::chrono::steady_clock::now();
@@ -545,6 +551,7 @@ int run(const remoe::ClientOptions& options) {
         std::mutex clipboard_mutex;
         remoe::FileClipboardLog file_clipboard_log = [](std::string_view line) { diagnostic_log().write(line); };
         remoe::FileClipboardTransfer file_clipboard{file_clipboard_log};
+        remoe::download::Client download;
         DWORD file_receive_sequence = 0;
         std::atomic<DWORD> clipboard_sequence{GetClipboardSequenceNumber()};
         std::atomic_uint32_t outbound_clipboard_sequence{0};
@@ -558,6 +565,7 @@ int run(const remoe::ClientOptions& options) {
         bool received_rtp_frame = false;
         std::atomic_bool first_frame_presented{false};
         remoe::ClientHostRate host_rate;
+        bool stream_status_v12 = false;
         std::uint32_t host_encode_time_us = 0;
     };
     const auto state = std::make_shared<ClientSessionState>();
@@ -591,8 +599,9 @@ int run(const remoe::ClientOptions& options) {
     }
 
     const auto fail = [state](std::string error) {
-        diagnostic_log().write("Session failure: " + error);
         std::lock_guard lock(state->mutex);
+        if (state->closed) return; // Late sends on a lost transport must not close the retained HWND.
+        diagnostic_log().write("Session failure: " + error);
         if (state->error.empty()) state->error = std::move(error);
         if (state->window) state->window->request_close();
         if (state->queue) state->queue->stop();
@@ -600,19 +609,15 @@ int run(const remoe::ClientOptions& options) {
     };
 
     const auto request_key_frame = [state, fail] {
-        remoe::WebRtcTransport* transport = nullptr;
-        {
-            std::lock_guard lock(state->mutex);
-            transport = state->transport;
-            if (!transport || state->closed || !state->video_recovery.reserve_request()) return false;
-        }
         remoe::protocol::InputEvent event;
         event.type = remoe::protocol::InputType::RequestKeyFrame;
-        if (!send_control_event(*transport, event)) {
-            fail("failed to request an AV1 key frame");
-            return false;
+        {
+            std::lock_guard lock(state->mutex);
+            if (!state->input || state->closed || !state->video_recovery.reserve_request()) return false;
+            if (state->input->post(event)) return true;
         }
-        return true;
+        fail("failed to queue an AV1 key frame request");
+        return false;
     };
 
     remoe::WebRtcTransport::Callbacks control_callbacks;
@@ -655,8 +660,7 @@ int run(const remoe::ClientOptions& options) {
             std::memcpy(&magic, message.data(), sizeof(magic));
             if (magic == remoe::protocol::kStreamStatusMagic) {
                 std::lock_guard lock(state->mutex);
-                const auto decoded = remoe::protocol::decode_stream_status(message,
-                    state->transport && state->transport->has_stream_status_v12());
+                const auto decoded = remoe::protocol::decode_stream_status(message, state->stream_status_v12);
                 if (!decoded) return; // Optional telemetry, not a handshake.
                 state->host_encode_time_us = decoded->encode_time_us;
                 if (state->window) state->window->update_host_encode_time(state->host_encode_time_us);
@@ -695,6 +699,10 @@ int run(const remoe::ClientOptions& options) {
             std::memcpy(&h, message.data(), sizeof(h));
             if (h.magic == remoe::kFileClipboardMagic) {
                 if (!clipboard_files) return;
+                if (h.kind >= remoe::download::Request) {
+                    state->download.receive(h, std::span<const std::uint8_t>(message).subspan(sizeof(h)));
+                    return;
+                }
                 std::lock_guard lock(state->clipboard_mutex);
                 if (h.kind == 1) state->file_receive_sequence = GetClipboardSequenceNumber();
                 if (auto path = state->file_clipboard.receive(message)) {
@@ -751,7 +759,7 @@ int run(const remoe::ClientOptions& options) {
         try {
             bool request_recovery = false;
             std::unique_lock lock(state->mutex);
-            if (!state->queue || !state->window || !state->transport) return;
+            if (!state->queue || !state->window || !state->input) return;
             state->network_bytes += message.size();
             state->video_data_packets_seen = true;
             state->video_recovery.packet_received();
@@ -820,7 +828,7 @@ int run(const remoe::ClientOptions& options) {
                         state->host_rate.last_target_bps, state->host_rate.target_changed);
                 }
             }
-            if (!state->queue || !state->window || !state->transport) return;
+            if (!state->queue || !state->window || !state->input) return;
             EncodedFrame frame;
             frame.frame_number = state->next_frame_number++;
             frame.timestamp_us = timestamp_us;
@@ -858,11 +866,19 @@ int run(const remoe::ClientOptions& options) {
             fail(error.what());
         }
     };
-    control_callbacks.on_closed = [state] {
+    control_callbacks.on_closed = [state, direct = !options.direct_host.empty(), resuming] {
         diagnostic_log().write("WebRTC transport closed");
         std::lock_guard lock(state->mutex);
         state->closed = true;
-        if (state->window) state->window->request_close();
+        if (state->window && state->window->running()) {
+            // A minimized or occluded window can have a healthy stream without
+            // a successful Present. Only input needs to await the new picture.
+            const bool streaming = state->received_video_data_frame || state->received_rtp_frame;
+            if (direct && state->error.empty() && (streaming || resuming))
+                state->window->request_reconnect();
+            else
+                state->window->request_close();
+        }
         if (state->queue) state->queue->stop();
         state->changed.notify_all();
     };
@@ -878,7 +894,9 @@ int run(const remoe::ClientOptions& options) {
     if (!options.direct_host.empty()) {
         diagnostic_log().write("Connecting using authenticated direct address (optional DNS, no TLS SNI)");
     }
-    const auto video_device = remoe::VideoWindow::create_render_device();
+    Microsoft::WRL::ComPtr<ID3D11Device> video_device;
+    if (playback) video_device = playback->device();
+    else video_device = remoe::VideoWindow::create_render_device();
     remoe::VideoCodecs codecs{remoe::VideoCodec::AV1};
     if (weak_network && options.codec_preference != remoe::ClientCodecPreference::Legacy) {
         std::vector<remoe::VideoCodec> available;
@@ -895,11 +913,30 @@ int run(const remoe::ClientOptions& options) {
         }
         codecs = remoe::client_video_codecs(options.codec_preference, available);
     }
-    auto control_channel = remoe::connect_client_transport(options, std::move(control_callbacks), std::move(codecs));
+    std::unique_ptr<remoe::WebRtcTransport> control_channel;
+    if (resuming) {
+        using namespace std::chrono_literals;
+        auto connection = std::async(std::launch::async, [&] {
+            return remoe::connect_client_transport(options, std::move(control_callbacks), std::move(codecs), 5s);
+        });
+        while (connection.wait_for(0ms) != std::future_status::ready) {
+            if (!playback->wait_for_reconnect(30)) return 0;
+        }
+        if (!playback->wait_for_reconnect(0)) return 0;
+        try {
+            control_channel = connection.get();
+        } catch (const std::runtime_error&) {
+            diagnostic_log().write("Direct reconnect: transport unavailable");
+            return 0;
+        }
+    } else {
+        control_channel = remoe::connect_client_transport(options, std::move(control_callbacks), std::move(codecs));
+    }
     const auto codec = control_channel->negotiated_video_codec();
     {
+        // Record the negotiated capability before the stream request can trigger a report.
         std::lock_guard lock(state->mutex);
-        state->transport = control_channel.get();
+        state->stream_status_v12 = control_channel->has_stream_status_v12();
     }
     if (options.receive_audio) {
         diagnostic_log().write("Opus requested_kbps=" + std::to_string(options.audio_bitrate_kbps) +
@@ -907,6 +944,7 @@ int run(const remoe::ClientOptions& options) {
     }
     if (!control_channel->send_binary(std::span<const std::uint8_t>(
             reinterpret_cast<const std::uint8_t*>(&request), sizeof(request)))) {
+        if (resuming) return 0;
         throw std::runtime_error("failed to send the protocol v11 stream request");
     }
 
@@ -916,7 +954,19 @@ int run(const remoe::ClientOptions& options) {
         const auto header_or_closed = [&] {
             return state->stream_header.has_value() || state->closed || !state->error.empty();
         };
-        if (weak_network) {
+        if (resuming) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!header_or_closed()) {
+                lock.unlock();
+                if (!playback->wait_for_reconnect(30)) return 0;
+                lock.lock();
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    diagnostic_log().write("Direct reconnect: stream header timed out");
+                    return 0;
+                }
+            }
+            if (state->closed && state->error.empty()) return 0;
+        } else if (weak_network) {
             // An older Host may wait for a video DataChannel instead of
             // honoring the RTP request. Do not leave the launcher stuck.
             state->changed.wait_for(lock, std::chrono::seconds(20), header_or_closed);
@@ -958,14 +1008,45 @@ int run(const remoe::ClientOptions& options) {
 
     for (int sample = 0; sample < 8; ++sample) {
         if (!send_clock_sync(*control_channel, state->clock_sequence++)) {
+            if (resuming) return 0;
             throw std::runtime_error("failed to synchronize clocks with the host");
         }
     }
 
-    remoe::VideoWindow window(stream_header.width, stream_header.height, weak_network, codec,
-                              video_device.Get());
-    window.set_input_callback([&control_channel](const remoe::protocol::InputEvent& event) {
-        return send_control_event(*control_channel, event);
+    remoe::ClientInputSender input([&control_channel, fail](const auto& event) {
+        if (send_control_event(*control_channel, event)) return true;
+        fail("failed to send a control event");
+        return false;
+    });
+    if (!playback) {
+        playback = std::make_unique<remoe::VideoWindow>(stream_header.width, stream_header.height,
+                                                        weak_network, codec, video_device.Get());
+    }
+    auto& window = *playback;
+    if (options.clipboard_files) window.set_download_callback([state](HWND owner, bool clicked) {
+        return state->download.update(clicked, [owner](const std::wstring& name, std::uint64_t size) {
+            wchar_t path[4096]{}, title[128]{};
+            wcscpy_s(path, name.c_str());
+            swprintf_s(title, L"保存到本机 · %.2f MiB · 请选择新文件名", size / 1048576.);
+            OPENFILENAMEW dialog{sizeof(dialog)};
+            dialog.hwndOwner = owner;
+            dialog.lpstrTitle = title;
+            dialog.lpstrFilter = L"所有文件\0*.*\0";
+            dialog.lpstrFile = path;
+            dialog.nMaxFile = static_cast<DWORD>(std::size(path));
+            dialog.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT |
+                           OFN_NODEREFERENCELINKS | OFN_NOTESTFILECREATE;
+            while (GetSaveFileNameW(&dialog)) {
+                if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return std::filesystem::path(path);
+                MessageBoxW(owner, L"同名文件已存在，请换一个文件名。", L"remoe", MB_ICONINFORMATION);
+            }
+            return std::filesystem::path{};
+        });
+    });
+    window.set_input_callback([&input](const remoe::protocol::InputEvent& event) {
+        if (input.post(event)) return true;
+        diagnostic_log().write("Input queue full or closed; ending session");
+        return false;
     });
     constexpr std::size_t minimum_queue_bytes = 8 * 1024 * 1024;
     constexpr std::size_t maximum_queue_bytes = 64 * 1024 * 1024;
@@ -981,16 +1062,19 @@ int run(const remoe::ClientOptions& options) {
     // transport may still be delivering callbacks until its own destruction.
     struct DetachPlayback {
         ClientSessionState& state;
+        remoe::VideoWindow& window;
         ~DetachPlayback() {
+            window.detach_session();
             std::lock_guard lock(state.mutex);
             state.window = nullptr;
             state.queue = nullptr;
-            state.transport = nullptr;
+            state.input = nullptr;
         }
-    } detach_playback{*state};
+    } detach_playback{*state, window};
     {
         std::lock_guard lock(state->mutex);
         state->window = &window;
+        state->input = &input;
         window.update_host_encode_time(state->host_encode_time_us);
         if (weak_network) {
             window.update_weak_network_status(state->received_rtp_frame,
@@ -1003,7 +1087,15 @@ int run(const remoe::ClientOptions& options) {
     remoe::protocol::StreamReady ready;
     if (!control_channel->send_binary(std::span<const std::uint8_t>(
             reinterpret_cast<const std::uint8_t*>(&ready), sizeof(ready)))) {
+        if (resuming) return 0;
         throw std::runtime_error("failed to acknowledge the WebRTC video stream");
+    }
+    if (resuming && !window.wait_for_reconnect(0)) return 0;
+    {
+        std::lock_guard lock(state->mutex);
+        if (!state->error.empty()) throw std::runtime_error(state->error);
+        if (state->closed) return 0;
+        if (resuming) window.resume_playback(codec);
     }
     present_trace.mark("ready");
     std::thread decoder(decode_frames, std::ref(window), std::ref(queue),
@@ -1045,6 +1137,12 @@ int run(const remoe::ClientOptions& options) {
     std::atomic_bool clipboard_running{true};
     std::thread clipboard_monitor([&] {
         while (clipboard_running && control_channel->is_open()) {
+            if (auto command = state->download.take_command()) {
+                if (!control_channel->send_binary(remoe::make_file_clipboard_message(*command))) {
+                    state->download.disconnect();
+                    break;
+                }
+            }
             bool sending = false;
             {
                 std::lock_guard lock(state->clipboard_mutex);
@@ -1080,10 +1178,22 @@ int run(const remoe::ClientOptions& options) {
     queue.stop();
     clipboard_running = false;
     clock_running = false;
+    bool drain_input;
+    {
+        std::lock_guard lock(state->mutex);
+        state->input = nullptr;
+        state->window = nullptr;
+        state->queue = nullptr;
+        drain_input = !state->closed && state->error.empty();
+    }
+    // WM_CLOSE queues releases for held keys/buttons. Preserve their order
+    // on local close, but discard pending input after a disconnect.
+    input.stop(drain_input);
     diagnostic_log().write("Session cleanup: transport close begin");
     control_channel->close(); // Signal direct TCP/TLS disconnect before waiting on worker cleanup.
     diagnostic_log().write("Session cleanup: transport closed; joining clipboard monitor");
     clipboard_monitor.join();
+    state->download.disconnect();
     diagnostic_log().write("Session cleanup: clipboard joined; joining clock monitor");
     clock_monitor.join();
     diagnostic_log().write("Session cleanup: clock joined; joining decoder");
@@ -1093,8 +1203,28 @@ int run(const remoe::ClientOptions& options) {
         std::lock_guard lock(state->mutex);
         if (!state->error.empty()) throw std::runtime_error(state->error);
     }
-    diagnostic_log().write("Session cleanup complete; returning to launcher");
+    diagnostic_log().write("Session cleanup complete");
     pipeline.rethrow_if_failed();
+    return result;
+}
+
+int run(const remoe::ClientOptions& options) {
+    std::unique_ptr<remoe::VideoWindow> playback;
+    int result = run_session(options, playback);
+    unsigned attempts = 0;
+    while (!options.direct_host.empty() && playback && playback->reconnect_requested()) {
+        // The broker waits two seconds after a worker exits. Allow for a slower
+        // startup, but do not keep reconnecting to a repeatedly closing Host.
+        if (attempts == 6) {
+            diagnostic_log().write("Direct reconnect exhausted");
+            throw std::runtime_error("Direct connection interrupted. Could not reconnect to the Host.");
+        }
+        if (!playback->wait_for_reconnect(attempts == 0 ? 500 : 1000)) return 0;
+        diagnostic_log().write("Direct reconnect attempt " + std::to_string(++attempts));
+        const auto started = std::chrono::steady_clock::now();
+        result = run_session(options, playback);
+        if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(30)) attempts = 0;
+    }
     return result;
 }
 
@@ -1104,8 +1234,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     try {
         diagnostic_log().write("remoe_client process started; protocol=" +
                                std::to_string(remoe::protocol::kVersion));
-        const auto options = remoe::parse_client_options(
-            {__argv + 1, static_cast<std::size_t>(__argc - 1)});
+        // wWinMain initializes __wargv only. The option parser expects UTF-8,
+        // including the path of a direct connection key file.
+        std::vector<std::string> arguments;
+        for (int i = 1; i < __argc; ++i) {
+            const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, __wargv[i], -1,
+                                                 nullptr, 0, nullptr, nullptr);
+            if (!size) throw std::runtime_error("Invalid client command line");
+            auto& arg = arguments.emplace_back(size, '\0');
+            if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, __wargv[i], -1,
+                                     arg.data(), size, nullptr, nullptr))
+                throw std::runtime_error("Invalid client command line");
+            arg.pop_back();
+        }
+        std::vector<const char*> argv;
+        for (const auto& arg : arguments) argv.push_back(arg.c_str());
+        const auto options = remoe::parse_client_options(argv);
         if (!options) {
             print_help();
             return 0;

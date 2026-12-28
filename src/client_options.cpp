@@ -125,8 +125,7 @@ VideoCodecs client_video_codecs(ClientCodecPreference preference, std::span<cons
 }
 
 std::unique_ptr<WebRtcTransport> connect_client_transport(const ClientOptions& options,
-                                                         WebRtcTransport::Callbacks callbacks,
-                                                         VideoCodecs codecs) {
+    WebRtcTransport::Callbacks callbacks, VideoCodecs codecs, std::chrono::milliseconds timeout) {
     if (!options.receive_audio) callbacks.on_audio_frame = {};
     if (options.video_mode == ClientVideoMode::WeakNetwork) {
         // Both callbacks opt the offerer into a video DataChannel. Leave the
@@ -134,7 +133,6 @@ std::unique_ptr<WebRtcTransport> connect_client_transport(const ClientOptions& o
         callbacks.on_video_binary = {};
         callbacks.on_video_data_open = {};
     }
-    constexpr auto timeout = std::chrono::seconds(15);
     const auto audio_bitrate_bps = options.audio_bitrate_kbps * 1000;
     if (!options.direct_host.empty()) {
         return connect_direct(options.direct_host, options.direct_port, options.direct_key,

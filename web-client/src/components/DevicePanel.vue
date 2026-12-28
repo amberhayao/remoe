@@ -8,10 +8,13 @@ defineProps<{
   accountId: string | null;
   busy: boolean;
   error: string;
+  takeoverHostId?: string;
 }>();
 
 const emit = defineEmits<{
   connect: [id: string];
+  cancelTakeover: [];
+  confirmTakeover: [id: string];
   refresh: [];
   logout: [];
   pair: [code: string, name: string];
@@ -72,9 +75,17 @@ function removeHost(host: HostSummary) {
           <strong>{{ host.name }}</strong>
           <span>{{ host.online ? '在线' : relativeTime(host.lastSeenAt) }}</span>
         </div>
-        <button :disabled="busy || !host.online" @click="emit('connect', host.id)">连接</button>
+        <button :disabled="busy || !host.online || takeoverHostId === host.id" @click="emit('connect', host.id)">连接</button>
         <button class="icon-button" title="重命名" :disabled="busy" @click="editName(host)">✎</button>
         <button class="icon-button danger" title="删除" :disabled="busy" @click="removeHost(host)">×</button>
+        <div v-if="takeoverHostId === host.id" class="host-takeover notice">
+          <p role="status">这台电脑已有连接。接管会断开当前连接。</p>
+          <div class="inline-actions">
+            <button type="button" class="secondary small" @click="emit('cancelTakeover')">取消</button>
+            <button type="button" class="small" :disabled="busy || !host.online"
+              @click="emit('confirmTakeover', host.id)">确认接管</button>
+          </div>
+        </div>
       </article>
     </div>
     <p v-else class="empty-state">还没有配对 Host。启动 remoe_host 后，把它打印的配对码填到下面。</p>
