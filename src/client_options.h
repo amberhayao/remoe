@@ -45,7 +45,7 @@ struct ClientHostRate {
     bool target_changed = false;
 
     // Initial telemetry only establishes a baseline. Even after a change has
-    // been reported, v11 cannot tell us if the Host later stops adapting.
+    // been reported, v12 cannot tell us if the Host later stops adapting.
     bool observe(const protocol::StreamStatus& status, std::uint32_t ceiling_bps) noexcept;
 };
 

@@ -17,7 +17,7 @@ class ProtocolCodecTest {
             scalePercent = 75,
         )
         assertArrayEquals(
-            hex("524d43460b0024005a0000000100000040787d014b000000010000000000000000000000"),
+            hex("524d43460c0024005a0000000100000040787d014b000000010000000000000000000000"),
             ClientConfigCodec.encode(cbr),
         )
         assertEquals(cbr, ClientConfigCodec.decode(ClientConfigCodec.encode(cbr)))
@@ -30,7 +30,7 @@ class ProtocolCodecTest {
             quality = 24,
         )
         assertArrayEquals(
-            hex("524d43460b0024003c00000001000000005a620264000000010000000100000018000000"),
+            hex("524d43460c0024003c00000001000000005a620264000000010000000100000018000000"),
             ClientConfigCodec.encode(fixedQuality),
         )
         assertEquals(fixedQuality, ClientConfigCodec.decode(ClientConfigCodec.encode(fixedQuality)))
@@ -57,7 +57,7 @@ class ProtocolCodecTest {
             bitrateBps = 20_000_000,
         )
         val av1Golden = hex(
-            "524d4f450b002c004156303180070000380400003c00000001000000002d3101" +
+            "524d4f450c002c004156303180070000380400003c00000001000000002d3101" +
                 "000000000000000000000000",
         )
         assertArrayEquals(av1Golden, StreamHeaderCodec.encode(av1))
@@ -72,7 +72,7 @@ class ProtocolCodecTest {
             codecProfile = 0x42e02a,
         )
         val h264Golden = hex(
-            "524d4f450b002c004832363400050000d00200001e0000000100000000127a00" +
+            "524d4f450c002c004832363400050000d00200001e0000000100000000127a00" +
                 "2ae042000000000000000000",
         )
         assertArrayEquals(h264Golden, StreamHeaderCodec.encode(h264))
@@ -83,7 +83,7 @@ class ProtocolCodecTest {
     fun h265StreamHeaderMatchesVersion11GoldenBytes() {
         val expected = StreamHeader(VideoCodec.H265, 1280, 720, 30, bitrateBps = 8_000_000)
         val golden = hex(
-            "524d4f450b002c004832363500050000d00200001e0000000100000000127a00" +
+            "524d4f450c002c004832363500050000d00200001e0000000100000000127a00" +
                 "000000000000000000000000",
         )
         assertArrayEquals(golden, StreamHeaderCodec.encode(expected))
@@ -120,13 +120,13 @@ class ProtocolCodecTest {
 
     @Test
     fun streamReadyAndClockSyncMatchPackedGoldenBytes() {
-        val ready = hex("535244590b000800")
+        val ready = hex("535244590c000800")
         assertArrayEquals(ready, StreamReadyCodec.encode())
         StreamReadyCodec.decode(ready)
         assertProtocolFailure(ready.mutatedU16(4, 12)) { StreamReadyCodec.decode(it) }
 
         val request = ClockSyncRequest(0x89abcdefu, 0x0123456789abcdefuL)
-        val requestGolden = hex("43434c4b0b001800efcdab8900000000efcdab8967452301")
+        val requestGolden = hex("43434c4b0c001800efcdab8900000000efcdab8967452301")
         assertArrayEquals(requestGolden, ClockSyncCodec.encodeRequest(request))
         assertEquals(request, ClockSyncCodec.decodeRequest(requestGolden))
 
@@ -137,7 +137,7 @@ class ProtocolCodecTest {
             hostSendUs = 0xf1f2f3f4f5f6f7f8uL,
         )
         val responseGolden = hex(
-            "43434c4b0b002800efcdab8900000000efcdab8967452301" +
+            "43434c4b0c002800efcdab8900000000efcdab8967452301" +
                 "1817161514131211f8f7f6f5f4f3f2f1",
         )
         assertArrayEquals(responseGolden, ClockSyncCodec.encodeResponse(response))
@@ -154,7 +154,7 @@ class ProtocolCodecTest {
             value1 = -120,
             sequence = UInt.MAX_VALUE,
         )
-        val golden = hex("494e50540b0018000700000088ffffff00000000ffffffff")
+        val golden = hex("494e50540c0018000700000088ffffff00000000ffffffff")
         assertArrayEquals(golden, InputEventCodec.encode(event))
         assertEquals(event, InputEventCodec.decode(golden))
 
@@ -175,7 +175,7 @@ class ProtocolCodecTest {
     fun clipboardMatchesUtf8GoldenAndRejectsMalformedFrames() {
         val value = ClipboardText("remoe 剪贴板 🚀", 23u)
         val golden = hex(
-            "434c49500b0010001400000017000000" +
+            "434c49500c0010001400000017000000" +
                 "72656d6f6520e589aae8b4b4e69dbf20f09f9a80",
         )
         assertArrayEquals(golden, ClipboardCodec.encode(value))
@@ -207,7 +207,7 @@ class ProtocolCodecTest {
     fun signalFramesMatchGoldenAndBufferSplitOrMergedInput() {
         val description = SignalFrame(SignalType.DESCRIPTION, "sdp-value", "answer")
         val golden = hex(
-            "57524d530b001400010000000900000006000000" +
+            "57524d530c001400010000000900000006000000" +
                 "7364702d76616c7565616e73776572",
         )
         assertArrayEquals(golden, SignalFrameCodec.encode(description))

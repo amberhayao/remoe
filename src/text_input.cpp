@@ -44,7 +44,7 @@ bool append_text_events(std::span<const std::uint8_t> payload, std::vector<INPUT
 }
 
 // Keep the RTXT prefix (backspaces, byte count, sequence) and add a base.
-// This extension still runs inside a v11 control session.
+// This extension still runs inside a v12 control session.
 struct TextEditHeader {
     std::uint32_t magic;
     std::uint16_t version;

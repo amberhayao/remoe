@@ -9,7 +9,7 @@
 namespace remoe::protocol {
 
 struct DecodedStreamStatus {
-    StreamStatus rate; // Normalized to v11 for the existing rate consumer.
+    StreamStatus rate; // Normalized to the base size for the existing rate consumer.
     std::uint32_t encode_time_us = 0;
 };
 
@@ -20,17 +20,13 @@ inline std::optional<DecodedStreamStatus> decode_stream_status(
     DecodedStreamStatus result;
     std::memcpy(&result.rate, data.data(), sizeof(result.rate));
     if (result.rate.magic != kStreamStatusMagic || result.rate.header_size != data.size() ||
-        (result.rate.version != kVersion &&
-         !(extended && v12_agreed && result.rate.version == kStreamStatusV12Version))) {
+        result.rate.version != kVersion || (extended && !v12_agreed)) {
         return std::nullopt;
     }
-    // A historical custom host appended the same field while retaining v11.
-    // Accept that wire format for reading only; never send it to a v11 peer.
     if (extended) {
         std::memcpy(&result.encode_time_us, data.data() + offsetof(StreamStatusV12, encode_time_us),
                     sizeof(result.encode_time_us));
     }
-    result.rate.version = kVersion;
     result.rate.header_size = sizeof(StreamStatus);
     return result;
 }

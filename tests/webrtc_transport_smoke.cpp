@@ -230,11 +230,10 @@ void check_stream_status(SharedState& state, remoe::WebRtcTransport& offerer,
         throw std::runtime_error("Unexpected per-session stream status capability");
     // Actual control-channel serialization from the same method the Host uses.
     std::vector<std::uint8_t> expected = {
-        0x52, 0x4d, 0x53, 0x54, 11, 0, 20, 0, 4, 3, 2, 1,
+        0x52, 0x4d, 0x53, 0x54, 12, 0, 20, 0, 4, 3, 2, 1,
         8, 7, 6, 5, 4, 3, 2, 1,
     };
     if (upgraded) {
-        expected[4] = 12;
         expected[6] = 24;
         expected.insert(expected.end(), {0xd2, 0x04, 0, 0});
     }
@@ -251,10 +250,10 @@ void check_stream_status(SharedState& state, remoe::WebRtcTransport& offerer,
     if (upgraded) {
         if (remoe::protocol::decode_stream_status(expected, false))
             throw std::runtime_error("Accepted unnegotiated v12 stream status");
-        expected[4] = 11; // Historical custom Host sends a v11 header and a 4-byte tail.
-        if (const auto custom = remoe::protocol::decode_stream_status(expected, false);
-            !custom || custom->encode_time_us != 1234u)
-            throw std::runtime_error("Failed to read historical custom status");
+        expected[4] = 11;
+        if (remoe::protocol::decode_stream_status(expected, true))
+            throw std::runtime_error("Accepted a different control protocol version");
+        expected[4] = 12;
         expected[6] = 20;
         if (remoe::protocol::decode_stream_status(expected, true))
             throw std::runtime_error("Accepted mismatched stream status size");

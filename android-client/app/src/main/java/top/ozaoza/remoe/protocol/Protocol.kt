@@ -1,7 +1,7 @@
 package top.ozaoza.remoe.protocol
 
 object Protocol {
-    const val VERSION = 11
+    const val VERSION = 12
 
     const val CLIENT_CONFIG_MAGIC = 0x46434d52
     const val STREAM_MAGIC = 0x454f4d52

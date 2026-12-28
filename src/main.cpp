@@ -1202,7 +1202,7 @@ int run(const Options& options) {
         control_callbacks.allow_system_audio_send = options.send_system_audio;
         control_callbacks.control_extensions.push_back(remoe::SessionExtension::TextEdits);
         control_callbacks.control_extensions.push_back(remoe::SessionExtension::WeakNetwork);
-        // An Android peer must know which v11 file protocol this host understands
+        // An Android peer must know which v12 file protocol this host understands
         // before it sets the existing FCLP flag. This does not opt a client in.
         if (options.file_clipboard_mode != remoe::HostFileClipboardMode::Disabled) {
             control_callbacks.control_extensions.push_back(remoe::SessionExtension::FileClipboard);
@@ -1610,7 +1610,7 @@ int run(const Options& options) {
 
         StreamSettings settings;
         if (!validate_client_settings(request, options, settings)) {
-            std::cerr << "Client rejected: invalid protocol v11 stream request\n";
+            std::cerr << "Client rejected: invalid protocol v12 stream request\n";
             control_channel->close();
             continue;
         }

@@ -10,9 +10,9 @@ internal data class StreamStatus(
 )
 
 internal object StreamStatusCodec {
-    private const val LEGACY_SIZE = 20
+    private const val BASE_SIZE = 20
     private const val EXTENDED_SIZE = 24
-    private const val EXTENDED_VERSION = 12
+    private const val EXTENDED_VERSION = Protocol.VERSION
     private const val SDP_ATTRIBUTE = "a=x-remoe-stream-status:$EXTENDED_VERSION"
     private val mediaLine = Regex("(?m)^m=")
 
@@ -29,15 +29,12 @@ internal object StreamStatusCodec {
 
     fun decodeOrNull(data: ByteArray, v12Agreed: Boolean): StreamStatus? {
         val extended = data.size == EXTENDED_SIZE
-        if (!extended && data.size != LEGACY_SIZE) return null
+        if (!extended && data.size != BASE_SIZE) return null
         val buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
         if (buffer.int != Protocol.STREAM_STATUS_MAGIC) return null
         val version = buffer.short.toInt()
         val headerSize = buffer.short.toInt()
-        if (headerSize != data.size || (version != Protocol.VERSION &&
-                !(extended && v12Agreed && version == EXTENDED_VERSION))
-        ) return null
-        // A historical custom host used this same tail with a v11 header.
+        if (headerSize != data.size || version != Protocol.VERSION || (extended && !v12Agreed)) return null
         return StreamStatus(
             mediaBitrateBps = buffer.int.toUInt(),
             pacingBitrateBps = buffer.long.toULong(),

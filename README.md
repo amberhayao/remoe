@@ -391,10 +391,12 @@ MB/s 显示，不包含 UDP/IP 和链路层包头。
 为 2560×1440 时，`--scale 75` 会请求 1920×1080。最终宽高会向下对齐到偶数，并由
 `StreamHeader` 回传。缩放在 host 的 D3D11 GPU 视频处理器中完成，不回读 CPU。
 
-## WebRTC 传输协议 v11
+## WebRTC 传输协议 v12
+
+本版统一使用 v12。Windows 主机、Windows 客户端、Android 和 Web 需配套升级；不将任一种 v11 会话解释为 v12。
 
 仓库中的 `web-client/` 是 Chromium 优先的浏览器客户端。它使用 passkey 账号设备列表、STUN-only ICE、
-WebCodecs、标准 H.264/AV1 VideoTrack 和 protocol v11；可靠有序的 `remoe-control` DataChannel
+WebCodecs、标准 H.264/AV1 VideoTrack 和 protocol v12；可靠有序的 `remoe-control` DataChannel
 发送键鼠 `InputEvent` 与 UTF-8 文本剪贴板，无序零重传的 `remoe-video` DataChannel 直接把编码帧
 交给 `VideoDecoder`。这条 Web 专用路径绕过 Chromium 标准 VideoTrack 的播放抖动缓冲。性能面板
 通过 `ClockSyncRequest/Response` 和 Host 捕获时间戳计算端到端延迟。解码完成的画面采用
@@ -422,7 +424,7 @@ PeerConnection 建立后不再依赖信令服务器传输业务数据。可靠�
 Android 和 Windows 弱网模式使用 RTP/SRTP VideoTrack。Web 和 Windows 默认模式声明 flags bit 2，
 使用 `remoe-video` DataChannel 分片。Web 用 WebCodecs 解码，Windows 使用本机可用的视频解码器。
 
-以下会话级 SDP 属性分别协商，只有双方认可同一版本才使用。缺少或冲突的属性不启用对应扩展，不修改 v11 结构：
+以下会话级 SDP 属性分别协商，只有双方认可同一版本才使用。缺少或冲突的属性不启用对应扩展，不修改 v12 结构：
 - `x-remoe-text-edits:1`（输入镜像）、`x-remoe-clipboard-history:1`（电脑历史）、`x-remoe-displays:1`（会话屏幕）。
 - `x-remoe-file-clipboard:1` 供 Android 在用户允许后识别 FCLP，再设置原有 bit 5；不改变原有 Windows/网页标志用法。
 - `x-remoe-weak-network:1` 和 `x-remoe-adaptive-resolution:1` 是独立可选的 CBR 策略，后者仅用于 AV1。
@@ -443,7 +445,7 @@ NVENC、oneVPL 和 x264 均有运行时更新 CBR 的路径。驱动拒绝热调
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `RMCF` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `36` |
 | 8 | u32 | fps_num | client 请求的帧率分子 |
 | 12 | u32 | fps_den | 帧率分母，当前必须为 1 |
@@ -458,7 +460,7 @@ NVENC、oneVPL 和 x264 均有运行时更新 CBR 的路径。驱动拒绝热调
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `RMOE` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `44` |
 | 8 | u32 | codec | `AV01`、`H264` 或经协商的 `H265` |
 | 12 | u32 | width | 初始编码宽度 |
@@ -475,12 +477,12 @@ NVENC、oneVPL 和 x264 均有运行时更新 CBR 的路径。驱动拒绝热调
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `SRDY` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `8` |
 
 client 完成解码队列和窗口初始化后发送此消息；host 收到后才开始发送视频。
 
-### StreamStatus（20 bytes，可选）
+### StreamStatus（20 或 24 bytes，可选）
 
 Web 和 Windows 弱网客户端通过 `ClientConfig.flags` bit 1 声明支持。Host 在 `StreamHeader` 后
 发送初始状态，并在实际编码目标改变时更新。驱动拒绝热调时，目标值可能保持不变，
@@ -489,10 +491,11 @@ Web 和 Windows 弱网客户端通过 `ClientConfig.flags` bit 1 声明支持。
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `RMST` |
-| 4 | u16 | version | `11` |
-| 6 | u16 | header_size | `20` |
+| 4 | u16 | version | `12` |
+| 6 | u16 | header_size | `20`；协商 `x-remoe-stream-status:12` 时为 `24` |
 | 8 | u32 | media_bitrate_bps | Host 当前编码目标；固定质量为 0 |
 | 12 | u64 | pacing_bitrate_bps | Host 当前 RTP pacing 速率 |
+| 20 | u32 | encode_time_us | 仅 24 字节格式；0 表示没有样本 |
 
 ### CursorState（24 bytes，可选）
 
@@ -504,7 +507,7 @@ GDI Host 对支持该消息的 client 停止把光标合成进视频，避免 Po
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `CURS` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `24` |
 | 8 | u32 | flags | bit 0 = Windows 当前显示光标；bit 1 = 捕获器会把可见光标合成进视频；bit 2 = 光标位于捕获输出内 |
 | 12 | u32 | x | 横向归一化坐标，0–65535 |
@@ -534,7 +537,7 @@ Windows 弱网客户端和 AV1 Host 通过 SDP 属性 `x-remoe-repair:1` 协商�
 双方确认后，客户端建立无序、零重传的 `remoe-repair-v1` DataChannel。
 Host 按需发送 XOR 校验包，客户端反向发送交付速率和延迟过载信号。
 分辨率切换由新关键帧中的 AV1 序列头指示。未协商时保留标准 RTP 恢复路径和初始分辨率。
-这些扩展沿用协议 v11。
+这些扩展沿用协议 v12。
 
 Web 和 Windows 默认模式额外创建无序、零重传的 `remoe-video` DataChannel，并以 flags bit 2
 请求低延迟模式。Host 将编码帧通过下列分片交给客户端重组和解码。
@@ -544,7 +547,7 @@ Web 和 Windows 默认模式额外创建无序、零重传的 `remoe-video` Data
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `VCHK` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `36` |
 | 8 | u32 | flags | bit 0 = key frame |
 | 12 | u64 | frame_number | 递增帧号 |
@@ -557,7 +560,7 @@ Web 和 Windows 默认模式额外创建无序、零重传的 `remoe-video` Data
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `INPT` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `24` |
 | 8 | u16 | type | 1=绝对移动；2–6=左/右/中/X1/X2；7/8=垂直/水平滚轮；9=键盘；10=请求关键帧；11=相对移动；12=请求刷新 Host 光标状态 |
 | 10 | u16 | flags | bit 0=释放；bit 1=扩展扫描码 |
@@ -575,7 +578,7 @@ Enter / Tab，CRLF 只产生一次 Enter。外接键盘和功能键继续使用 
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `TEXT` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `16` |
 | 8 | u32 | payload_size | 随后的 UTF-8 文本字节数，最大 4096 |
 | 12 | u32 | sequence | client 递增文本消息编号 |
@@ -589,7 +592,7 @@ Enter / Tab，CRLF 只产生一次 Enter。外接键盘和功能键继续使用 
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `CLIP` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `16` |
 | 8 | u32 | payload_size | 随后的 UTF-8 文本字节数，最大 1 MiB |
 | 12 | u32 | sequence | 发送方递增消息编号 |
@@ -604,7 +607,7 @@ Windows 原生 client 会自动同步双方剪贴板。网页收到远程文本�
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `WRMS` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `20` |
 | 8 | u16 | type | 1=SDP；2=ICE candidate；3=DataChannel ready；4=完成确认 |
 | 10 | u16 | reserved | 0 |

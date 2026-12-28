@@ -945,7 +945,7 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
     if (!control_channel->send_binary(std::span<const std::uint8_t>(
             reinterpret_cast<const std::uint8_t*>(&request), sizeof(request)))) {
         if (resuming) return 0;
-        throw std::runtime_error("failed to send the protocol v11 stream request");
+        throw std::runtime_error("failed to send the protocol v12 stream request");
     }
 
     remoe::protocol::StreamHeader stream_header;

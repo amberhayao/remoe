@@ -11,7 +11,7 @@
 
 namespace remoe {
 
-// Clipboard history is negotiated independently of the v11 clipboard flags.
+// Clipboard history is negotiated independently of the v12 clipboard flags.
 // All integers on this channel are little endian.
 inline constexpr std::uint32_t kClipboardHistoryRequestMagic = 0x51484c43; // CLHQ
 inline constexpr std::uint32_t kClipboardHistoryChunkMagic = 0x48504c43; // CLPH

@@ -22,7 +22,7 @@ const scale = defineModel<number>('scale', { required: true });
 
 <template>
   <header v-if="!compact">
-    <p class="eyebrow">REMOE · PROTOCOL V11</p>
+    <p class="eyebrow">REMOE · PROTOCOL V12</p>
     <h1>浏览器远程连接</h1>
     <p class="intro">通过 STUN-only WebRTC VideoTrack 接收画面，并用 DataChannel 控制远程键鼠。</p>
   </header>

@@ -6,7 +6,7 @@ import org.junit.Test
 class TextEditCodecTest {
     @Test
     fun replacementMatchesHostGoldenBytes() {
-        val golden = "525458450b00180002000000070000000200000001000000e4b8adf09f9a80"
+        val golden = "525458450c00180002000000070000000200000001000000e4b8adf09f9a80"
             .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         assertArrayEquals(golden, TextEditCodec.encode(2, "中🚀", 2u, 1u))
         assertNotNull(TextEditCodec.encode(2, "", 1u, UInt.MAX_VALUE))

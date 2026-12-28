@@ -20,7 +20,7 @@
 - 通过可靠有序 DataChannel 发送配置、输入和剪贴板；
 - 支持 AV1/H.264 硬件解码、触控、物理键盘和诊断日志；
 - 保持 STUN-only，不部署或使用 TURN/其他中继；
-- 与当前 protocol v11 host 和信令服务兼容。
+- 与当前 protocol v12 host 和信令服务兼容。
 
 Android 端业务代码使用 Kotlin。允许引入预编译 `libwebrtc.aar`；项目不自行维护 C++、JNI
 或 NDK 构建。AAR 内部自带的原生 `.so` 不视为项目自行开发 NDK 代码。
@@ -273,7 +273,7 @@ Android 角色与现有 Windows/Web client 相同：client 是 offerer。
 6. 通过现有 WSS `/signal#sessionId` 发送 WRMS SDP/ICE；
 7. 收到并设置 remote answer/candidates；
 8. 收到远端 VideoTrack 后 attach 到 `SurfaceViewRenderer`；
-9. DataChannel open 后发送 protocol v11 `ClientConfig`；
+9. DataChannel open 后发送 protocol v12 `ClientConfig`；
 10. 收到并验证 `StreamHeader`；
 11. renderer、解码队列和 UI 准备完成后发送 `StreamReady`；
 12. 开始输入、剪贴板、时钟同步和 stats 采集。
@@ -295,13 +295,13 @@ Android 角色与现有 Windows/Web client 相同：client 是 offerer。
 - 正确设置 scaling type；远程控制默认适配窗口并保留宽高比；
 - stats 中必须显示实际 codec、decoder implementation、分辨率和 FPS。
 
-## 7. protocol v11
+## 7. protocol v12
 
 权威定义仍是：
 
 ```text
 src/protocol.h
-README.md 的 WebRTC 传输协议 v11 章节
+README.md 的 WebRTC 传输协议 v12 章节
 ```
 
 Android 端必须使用显式 little-endian 编解码，绝不能依赖 Kotlin/JVM 对象内存布局：
@@ -511,7 +511,7 @@ remoe-android-device-login-v1
 
 ## 12. 输入设计
 
-当前 protocol v11 `InputEvent` 支持 Windows 绝对鼠标坐标、FPS 接管模式使用的相对鼠标位移，
+当前 protocol v12 `InputEvent` 支持 Windows 绝对鼠标坐标、FPS 接管模式使用的相对鼠标位移，
 以及 Windows scan code。Android 触控手势仍维护绝对指针位置。
 
 第一版手势：
@@ -533,7 +533,7 @@ remoe-android-device-login-v1
 或 Activity pause 时释放所有按下的按钮/按键，防止远端卡键。
 
 Android 当前通过覆盖远程区域的透明触摸层接收手势；100% 视图下从左右黑边起手不会产生输入。
-客户端维护 protocol v11 的 `0..65535` 指针坐标，并把单指位移按当前视频显示尺寸转换为相对位移；
+客户端维护 protocol v12 的 `0..65535` 指针坐标，并把单指位移按当前视频显示尺寸转换为相对位移；
 画面上叠加较大的高对比度鼠标箭头，缩放或平移视口时同步重新定位。
 第二根手指加入后，根据中心位移和指间距变化将整次手势锁定为平移或捏合，直到所有手指抬起，
 避免缩放、滚轮和单击互相误触。缩放回 100% 时自动归中；断开、`ACTION_CANCEL` 和窗口失焦都会
@@ -544,7 +544,7 @@ Android 当前通过覆盖远程区域的透明触摸层接收手势；100% 视�
 Android IME 输出的是 Unicode 文本/组合输入，不应强行映射为 Windows scan code。中文、日文、Emoji
 等无法靠当前 Keyboard InputEvent 正确表达。
 
-当前采用 protocol v11 可选扩展：Android 在 `ClientConfig.flags` bit 4 请求 `TEXT` 消息，
+当前采用 protocol v12 可选扩展：Android 在 `ClientConfig.flags` bit 4 请求 `TEXT` 消息，
 16 字节 header 包含 magic/version/header_size/payload_size/sequence，随后为不含 NUL 的 UTF-8。
 单个 payload 最大 4096 bytes，较长输入按字符边界分片；Host 在验证完整消息后使用
 `KEYEVENTF_UNICODE` 注入，换行和 Tab 使用功能键。不修改剪贴板。Android 与 Host 需要同步更新，
@@ -691,7 +691,7 @@ Android 触控参考：
 
 验收：AAP-AN00 上明确看到 AV1，并能创建 decoder，不崩溃。
 
-### 阶段 B：protocol v11 Kotlin codec
+### 阶段 B：protocol v12 Kotlin codec
 
 - 实现所有消息 codec；
 - 复用 Web/C++ golden vectors；
@@ -770,7 +770,7 @@ invite、access token 或其他连接凭据。
 4. 编写 `RtcCodecProbe`；
 5. 真机运行并记录 `DefaultVideoDecoderFactory` 支持列表；
 6. 确认 AV1 decoder 后提交一个独立 commit；
-7. 再进入 protocol v11 Kotlin codec。
+7. 再进入 protocol v12 Kotlin codec。
 
 原因：手机 MediaCodec 支持 AV1 不等于选定的 libwebrtc AAR 编译时启用了 AV1。这个事实必须最先
 通过运行代码验证，否则后续 VideoTrack、扫码和完整 UI 都可能建立在错误依赖上。

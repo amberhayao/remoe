@@ -16,9 +16,9 @@ constexpr std::uint32_t kStreamStatusMagic = 0x54534D52; // "RMST"
 constexpr std::uint32_t kVideoChunkMagic = 0x4B484356; // "VCHK"
 constexpr std::uint32_t kClockSyncMagic = 0x4B4C4343; // "CCLK"
 constexpr std::uint32_t kCursorStateMagic = 0x53525543; // "CURS"
-constexpr std::uint16_t kVersion = 11;
-// v12 is a per-feature wire version. The bootstrap and ordinary control frames stay at v11.
-constexpr std::uint16_t kStreamStatusV12Version = 12;
+constexpr std::uint16_t kVersion = 12;
+// The optional encode-time tail remains separately negotiated within protocol v12.
+constexpr std::uint16_t kStreamStatusV12Version = kVersion;
 constexpr char kStreamStatusV12Attribute[] = "x-remoe-stream-status:12";
 constexpr std::uint32_t kCodecAv1 = 0x31305641;   // "AV01"
 constexpr std::uint32_t kCodecH264 = 0x34363248;  // "H264"
