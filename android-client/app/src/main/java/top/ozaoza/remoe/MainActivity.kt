@@ -1178,22 +1178,22 @@ class MainActivity : ComponentActivity() {
             view = remoteTouchLayer,
             contentView = readyRenderer,
             send = ::sendOutsideTextMirror,
-            onPointerMoved = { x, y ->
+        ).apply {
+            onRemotePointerMoved = { x, y ->
                 remotePointer.local = RemotePointer.Point(x, y)
                 renderRemoteCursor()
-            },
+            }
             onGestureStart = {
                 bindingHandler.removeCallbacks(cursorRefresh)
                 remotePointer.touchStarted(cursorMode(), SystemClock.elapsedRealtime())
                     .also { renderRemoteCursor() }
                     ?.let { it.x to it.y }
-            },
+            }
             onGestureEnd = {
                 remotePointer.touchEnded(SystemClock.elapsedRealtime())
                 bindingHandler.removeCallbacks(cursorRefresh)
                 bindingHandler.postDelayed(cursorRefresh, RemotePointer.TOUCH_HOLD_MS)
-            },
-        ).apply {
+            }
             onTouchDown = remoteToolbar::collapseLabelsNow
             applyControls()
         }

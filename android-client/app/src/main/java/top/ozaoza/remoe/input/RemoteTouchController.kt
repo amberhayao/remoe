@@ -12,11 +12,12 @@ class RemoteTouchController(
     private val view: View,
     private val contentView: View,
     send: (RemoteInputEvent) -> Boolean,
-    onPointerMoved: (Int, Int) -> Unit = { _, _ -> },
-    private val onGestureStart: () -> Pair<Int, Int>? = { null },
-    private val onGestureEnd: () -> Unit = {},
+    onPointerMoved: (Float, Float) -> Unit = { _, _ -> },
 ) : View.OnTouchListener {
     internal var onTouchDown: () -> Unit = {}
+    internal var onGestureStart: () -> Pair<Int, Int>? = { null }
+    internal var onGestureEnd: () -> Unit = {}
+    internal var onRemotePointerMoved: ((Int, Int) -> Unit)? = null
 
     private val viewport = RemoteViewportController(view, contentView)
     private val engine = TouchGestureEngine(
@@ -24,7 +25,10 @@ class RemoteTouchController(
         emit = send,
         relativeCoordinates = viewport::moveRemotePointer,
         absoluteCoordinates = viewport::remoteCoordinates,
-        onPointerMoved = onPointerMoved,
+        onPointerMoved = { x, y ->
+            // A host-aware overlay needs the original position so it can reproject on viewport changes.
+            onRemotePointerMoved?.invoke(x, y) ?: viewport.viewCoordinates(x, y, onPointerMoved)
+        },
         panViewport = ::panViewport,
         zoomViewport = ::zoomViewport,
         tapDistancePx = 18f * view.resources.displayMetrics.density,
