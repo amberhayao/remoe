@@ -43,7 +43,8 @@ object ClientConfigCodec {
         }
         if (value.scalePercent !in 10..100 ||
             value.flags and (Protocol.CLIENT_FLAG_CLIPBOARD_TEXT or
-                Protocol.CLIENT_FLAG_TEXT_INPUT or Protocol.CLIENT_FLAG_CLIPBOARD_FILE).inv() != 0
+                Protocol.CLIENT_FLAG_CURSOR_STATE or Protocol.CLIENT_FLAG_TEXT_INPUT or
+                Protocol.CLIENT_FLAG_CLIPBOARD_FILE).inv() != 0
         ) {
             throw ProtocolException("invalid ClientConfig scale or flags")
         }
@@ -225,6 +226,7 @@ object InputEventCodec {
                 value.value1 in 0..65_535 && value.value2 in 0..65_535
             InputType.MOUSE_MOVE_RELATIVE -> value.flags == 0 &&
                 value.value1 in -32_768..32_767 && value.value2 in -32_768..32_767
+            InputType.REQUEST_CURSOR_STATE -> value.flags == 0 && value.value1 == 0 && value.value2 == 0
             InputType.MOUSE_LEFT, InputType.MOUSE_RIGHT, InputType.MOUSE_MIDDLE,
             InputType.MOUSE_X1, InputType.MOUSE_X2 ->
                 value.flags and Protocol.INPUT_FLAG_RELEASE.inv() == 0 && value.value2 == 0

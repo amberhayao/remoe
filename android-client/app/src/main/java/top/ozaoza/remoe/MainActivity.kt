@@ -59,6 +59,7 @@ import top.ozaoza.remoe.binding.QrScannerActivity
 import top.ozaoza.remoe.clipboard.ClipboardPanel
 import top.ozaoza.remoe.clipboard.FileClipboardPanel
 import top.ozaoza.remoe.input.RemoteCursorView
+import top.ozaoza.remoe.input.RemotePointer
 import top.ozaoza.remoe.input.RemoteKeyPanels
 import top.ozaoza.remoe.input.RemoteStatsView
 import top.ozaoza.remoe.input.RemoteToolbar
@@ -78,6 +79,7 @@ import top.ozaoza.remoe.signaling.ConnectionInvite
 import top.ozaoza.remoe.signaling.InviteParser
 import top.ozaoza.remoe.protocol.InputType as RemoteInputType
 import top.ozaoza.remoe.protocol.RemoteInputEvent
+import top.ozaoza.remoe.protocol.CursorState
 import top.ozaoza.remoe.protocol.SessionExtension
 import top.ozaoza.remoe.protocol.DisplayCatalog
 import top.ozaoza.remoe.protocol.DisplayTarget
@@ -194,6 +196,13 @@ class MainActivity : ComponentActivity() {
         }
     }
     private val connectionOrientation = ConnectionOrientation()
+    private var remotePointer = RemotePointer()
+    private val cursorRefresh = Runnable { renderRemoteCursor() }
+    private var cursorFramePending = false
+    private val cursorFrame = Runnable {
+        cursorFramePending = false
+        renderRemoteCursor()
+    }
     private var remoteModeActive = false
     private var connectionPreparing = false
     private val qrScannerLauncher = registerForActivityResult(
@@ -1168,7 +1177,21 @@ class MainActivity : ComponentActivity() {
             view = remoteTouchLayer,
             contentView = readyRenderer,
             send = ::sendOutsideTextMirror,
-            onPointerMoved = ::positionRemoteCursor,
+            onPointerMoved = { x, y ->
+                remotePointer.local = RemotePointer.Point(x, y)
+                renderRemoteCursor()
+            },
+            onGestureStart = {
+                bindingHandler.removeCallbacks(cursorRefresh)
+                remotePointer.touchStarted(cursorMode(), SystemClock.elapsedRealtime())
+                    .also { renderRemoteCursor() }
+                    ?.let { it.x to it.y }
+            },
+            onGestureEnd = {
+                remotePointer.touchEnded(SystemClock.elapsedRealtime())
+                bindingHandler.removeCallbacks(cursorRefresh)
+                bindingHandler.postDelayed(cursorRefresh, RemotePointer.TOUCH_HOLD_MS)
+            },
         ).apply { applyControls() }
         remoteViewport.addView(readyRenderer, 0, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -1187,6 +1210,10 @@ class MainActivity : ComponentActivity() {
         renderedDisplayGeneration = 0
         touchController?.dispose()
         touchController = null
+        remoteCursor.removeCallbacks(cursorFrame)
+        cursorFramePending = false
+        bindingHandler.removeCallbacks(cursorRefresh)
+        remotePointer = RemotePointer()
         renderer?.let { readyRenderer ->
             remoteViewport.removeView(readyRenderer)
             readyRenderer.release()
@@ -1236,8 +1263,17 @@ class MainActivity : ComponentActivity() {
             }
             showStatus("${header.codec} ${header.width}×${header.height} · ${header.fpsNum} FPS · $rate")
             if (keyboardVisible && canMirrorText()) renderTextMirror("")
-            if (restoringViewport) touchController?.refreshPointerPosition()
+            if (restoringViewport || cursorMode() != RemotePointer.Mode.TOUCH) touchController?.refreshPointerPosition()
             else touchController?.syncPointerPosition()
+        }
+
+        override fun onCursorState(state: CursorState) = postSessionUi(generation) {
+            remotePointer.receive(state)
+            // Position reports can arrive more often than the UI draws.
+            if (!cursorFramePending) {
+                cursorFramePending = true
+                remoteCursor.postOnAnimation(cursorFrame)
+            }
         }
 
         override fun onPerformanceStats(stats: RtcPerformanceStats) = postSessionUi(generation) {
@@ -1249,6 +1285,8 @@ class MainActivity : ComponentActivity() {
             if (catalog.result != 0) showStatus("无法更改屏幕；请刷新清单后重试")
             if (catalog.generation != renderedDisplayGeneration) {
                 touchController?.cancel()
+                remotePointer.clearDisplay()
+                renderRemoteCursor()
                 remoteTouchLayer.breakTextMirror()
                 reconnectViewport = null
             } else {
@@ -1857,6 +1895,7 @@ class MainActivity : ComponentActivity() {
         touchModeButton.text = touchModeAction()
         touchController?.applyControls()
         updateCursorSize()
+        renderRemoteCursor()
         if (remoteModeActive) requestedOrientation = connectionOrientation.requested(controls.orientation)
     }
 
@@ -1933,10 +1972,23 @@ class MainActivity : ComponentActivity() {
         ))
     }
 
-    private fun positionRemoteCursor(x: Float, y: Float) {
-        remoteCursor.translationX = x - dp(3)
-        remoteCursor.translationY = y - dp(2)
-        if (remoteModeActive) remoteCursor.visibility = View.VISIBLE
+    private fun cursorMode() = when {
+        !controls.showVirtualCursor -> RemotePointer.Mode.HOST_ONLY
+        controls.virtualCursorFollowsSystem -> RemotePointer.Mode.FOLLOW_HOST
+        else -> RemotePointer.Mode.TOUCH
+    }
+
+    private fun renderRemoteCursor() {
+        if (!remoteModeActive) return
+        val point = remotePointer.drawnPoint(cursorMode(), SystemClock.elapsedRealtime())
+        var visible = false
+        if (point != null) touchController?.projectPointer(point.x, point.y) { x, y ->
+            remoteCursor.translationX = x - dp(3)
+            remoteCursor.translationY = y - dp(2)
+            visible = true
+        }
+        val visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        if (remoteCursor.visibility != visibility) remoteCursor.visibility = visibility
     }
 
     private fun matchWrap(top: Int = 0): LinearLayout.LayoutParams = LinearLayout.LayoutParams(

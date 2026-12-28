@@ -27,6 +27,8 @@ internal data class RemoteControlSettings(
     val cursorPercent: Int = 100,
     val freePan: Boolean = false,
     val mirroredText: Boolean = true,
+    val showVirtualCursor: Boolean = true,
+    val virtualCursorFollowsSystem: Boolean = false,
 ) {
     fun save(context: Context) {
         context.getSharedPreferences("remote_input", Context.MODE_PRIVATE).edit {
@@ -37,6 +39,8 @@ internal data class RemoteControlSettings(
             putInt("cursor_percent", cursorPercent)
             putBoolean("free_pan", freePan)
             putBoolean("mirrored_text", mirroredText)
+            putBoolean("show_virtual_cursor", showVirtualCursor)
+            putBoolean("virtual_cursor_follows_system", virtualCursorFollowsSystem)
         }
     }
 
@@ -57,6 +61,10 @@ internal data class RemoteControlSettings(
                 ).coerceIn(50, 200),
                 freePan = saved.getBoolean("free_pan", false),
                 mirroredText = saved.getBoolean("mirrored_text", true),
+                showVirtualCursor = saved.getBoolean("show_virtual_cursor", video.getBoolean("show_virtual_cursor", true)),
+                virtualCursorFollowsSystem = saved.getBoolean(
+                    "virtual_cursor_follows_system", video.getBoolean("virtual_cursor_follows_system", false),
+                ),
             )
         }
     }
@@ -115,6 +123,19 @@ internal fun showControlSettings(
     label("缩小或适应窗口时也能拖动画面，始终保留可拖回的可见部分。")
     val wheel = slider(1, 12, current.scrollStep) { "滚轮速度  $it / 12" }
     val cursor = slider(50, 200, current.cursorPercent) { "指针大小  $it%" }
+    val virtualCursor = CheckBox(context).apply {
+        text = "显示虚拟鼠标光标"
+        isChecked = current.showVirtualCursor
+        body.addView(this)
+    }
+    val followHost = CheckBox(context).apply {
+        text = "虚拟光标空闲时跟随主机光标"
+        isChecked = current.virtualCursorFollowsSystem
+        isEnabled = current.showVirtualCursor
+        body.addView(this)
+    }
+    virtualCursor.setOnCheckedChangeListener { _, checked -> followHost.isEnabled = checked }
+    label("关闭虚拟光标后，仅显示主机上报或画面自带的光标。跟随主机时，操作中仍以手指为准。")
     label("远程画面方向（不改变电脑显示设置）")
     val directions = RadioGroup(context).apply {
         orientation = RadioGroup.VERTICAL
@@ -151,6 +172,8 @@ internal fun showControlSettings(
                 cursorPercent = cursor.progress,
                 freePan = freePan.isChecked,
                 mirroredText = mirror.isChecked,
+                showVirtualCursor = virtualCursor.isChecked,
+                virtualCursorFollowsSystem = followHost.isChecked,
             ))
         }
         .show().apply {
@@ -161,6 +184,8 @@ internal fun showControlSettings(
                 mirror.isChecked = true
                 wheel.progress = 3
                 cursor.progress = 100
+                virtualCursor.isChecked = true
+                followHost.isChecked = false
                 directions.check(directions.getChildAt(0).id)
             }
         }

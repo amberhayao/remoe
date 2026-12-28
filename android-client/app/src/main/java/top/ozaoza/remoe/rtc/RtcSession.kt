@@ -30,6 +30,8 @@ import top.ozaoza.remoe.protocol.ClientConfigCodec
 import top.ozaoza.remoe.protocol.withFileClipboard
 import top.ozaoza.remoe.protocol.ClipboardCodec
 import top.ozaoza.remoe.protocol.ClipboardText
+import top.ozaoza.remoe.protocol.CursorState
+import top.ozaoza.remoe.protocol.CursorStateCodec
 import top.ozaoza.remoe.protocol.InputEventCodec
 import top.ozaoza.remoe.protocol.DisplayCatalog
 import top.ozaoza.remoe.protocol.DisplayMode
@@ -82,6 +84,7 @@ class RtcSession(
         fun onClipboardChanged() = Unit
         fun onFileClipboardChanged() = Unit
         fun onDisplayCatalog(catalog: DisplayCatalog) = Unit
+        fun onCursorState(state: CursorState) = Unit
     }
 
     internal val fileClipboard = fileClipboardContext?.let {
@@ -142,6 +145,7 @@ class RtcSession(
     private var peerDisconnected = false
     internal val videoTransportInterrupted: Boolean get() = iceDisconnected || peerDisconnected
     private var streamHeader: StreamHeader? = null
+    private var receivedCursorState = false
     private var localCandidateCount = 0
     private var remoteCandidateCount = 0
     private var lastIceStatsSummary: String? = null
@@ -625,7 +629,10 @@ class RtcSession(
             if (magic == SessionDisplayCodec.MAGIC) {
                 if (streamHeader != null && supportsExtension(SessionExtension.DISPLAYS)) {
                     SessionDisplayCodec.resumed(bytes)?.let { (token, generation) ->
-                        if (token == displayResumeToken) sessionDisplays.presented(generation)
+                        if (token == displayResumeToken && sessionDisplays.awaitingFrame?.generation == generation) {
+                            sessionDisplays.presented(generation)
+                            if (receivedCursorState) sendInputNow(RemoteInputEvent(InputType.REQUEST_CURSOR_STATE))
+                        }
                         return
                     }
                     val catalog = SessionDisplayCodec.catalog(bytes) ?: return
@@ -649,6 +656,15 @@ class RtcSession(
             if (magic == Protocol.STREAM_STATUS_MAGIC) {
                 val status = StreamStatusCodec.decodeOrNull(bytes, streamStatusV12Agreed) ?: return
                 hostEncodeMs = status.encodeTimeUs?.toDouble()?.div(1_000)
+                return
+            }
+            if (magic == Protocol.CURSOR_STATE_MAGIC) {
+                if (streamHeader != null) {
+                    CursorStateCodec.decodeOrNull(bytes)?.let { state ->
+                        receivedCursorState = true
+                        if (sessionDisplays.awaitingFrame == null) observer.onCursorState(state)
+                    }
+                }
                 return
             }
             if (streamHeader != null) throw IllegalArgumentException("重复的 StreamHeader")
@@ -857,7 +873,7 @@ class RtcSession(
     private fun maybeStartStream() {
         if (stopped || streamRequested || !remoteDescriptionSet || !bootstrapComplete || !videoTrackReady) return
         streamRequested = true
-        val config = clientConfig.withFileClipboard(
+        val config = clientConfig.copy(flags = clientConfig.flags or Protocol.CLIENT_FLAG_CURSOR_STATE).withFileClipboard(
             allowed = fileClipboard != null,
             negotiated = supportsExtension(SessionExtension.FILE_CLIPBOARD),
         )
