@@ -19,8 +19,11 @@ internal class ToolbarArea(
     private val handleWidth: Int,
     private val handleHeight: Int,
     private val rtl: Boolean,
+    private val horizontalGap: Int? = null,
 ) {
-    private val travelX = width - handleWidth
+    // Keep the menu to the left of at least one icon, including after a drag or rotation.
+    private val travelX = if (horizontalGap == null) width - handleWidth
+        else (width - 2 * handleWidth - horizontalGap).coerceAtLeast(0)
     private val travelY = height - handleHeight
 
     fun positionAt(x: Float, y: Float, previous: ToolbarPosition?): ToolbarPosition = ToolbarPosition(
@@ -47,13 +50,28 @@ internal class ToolbarArea(
         val top = minOf(handleY, panelY)
         val right = maxOf(handleX + handleWidth, panelX + panelWidth)
         val bottom = maxOf(handleY + handleHeight, panelY + panelHeight)
-        return Placement(left, top, right - left, bottom - top, handleX, handleY, panelX, panelY, panelHeight)
+        return Placement(left, top, right - left, bottom - top, handleX, handleY, panelX, panelY, panelHeight, panelWidth)
     }
 
-    private val defaultX: Float get() = if (rtl) 0f else 1f
+    fun placeHorizontal(position: ToolbarPosition?, desiredWidth: Int, gap: Int): Placement {
+        val handleX = ((position?.x ?: 0f) * travelX).roundToInt()
+        val handleY = ((position?.y ?: 0f) * travelY).roundToInt()
+        val room = width - handleX - handleWidth
+        val actualGap = minOf(gap, room / 4)
+        val panelWidth = minOf(desiredWidth, room - actualGap)
+        if (panelWidth == 0) {
+            return Placement(handleX, handleY, handleWidth, handleHeight, handleX, handleY, 0, 0, 0)
+        }
+        val panelX = handleX + handleWidth + actualGap
+        return Placement(handleX, handleY, panelX + panelWidth - handleX, handleHeight,
+            handleX, handleY, panelX, handleY, handleHeight, panelWidth)
+    }
+
+    private val defaultX: Float get() = if (horizontalGap != null || rtl) 0f else 1f
 
     data class Placement(
         val left: Int, val top: Int, val width: Int, val height: Int,
         val handleX: Int, val handleY: Int, val panelX: Int, val panelY: Int, val panelHeight: Int,
+        val panelWidth: Int = 0,
     )
 }

@@ -16,6 +16,8 @@ class RemoteTouchController(
     private val onGestureStart: () -> Pair<Int, Int>? = { null },
     private val onGestureEnd: () -> Unit = {},
 ) : View.OnTouchListener {
+    internal var onTouchDown: () -> Unit = {}
+
     private val viewport = RemoteViewportController(view, contentView)
     private val engine = TouchGestureEngine(
         touchSlopPx = ViewConfiguration.get(view.context).scaledTouchSlop.toFloat(),
@@ -78,6 +80,7 @@ class RemoteTouchController(
                     return false
                 }
                 gestureAccepted = true
+                onTouchDown()
                 onGestureStart()?.let { (x, y) ->
                     if (!engine.inDirectMode) engine.movePointerLocally(x, y)
                 }
