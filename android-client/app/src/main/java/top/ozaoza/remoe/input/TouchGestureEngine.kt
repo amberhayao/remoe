@@ -497,6 +497,12 @@ class TouchGestureEngine(
 
     internal fun pointerPosition() = mouseX to mouseY
 
+    internal fun movePointerLocally(x: Int, y: Int) {
+        mouseX = x
+        mouseY = y
+        refreshPointer()
+    }
+
     fun refreshPointer() = onPointerMoved(mouseX, mouseY)
 
     fun syncPointer() {

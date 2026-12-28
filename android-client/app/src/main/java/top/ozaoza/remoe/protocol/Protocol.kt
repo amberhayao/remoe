@@ -8,6 +8,7 @@ object Protocol {
     const val STREAM_STATUS_MAGIC = 0x54534d52
     const val STREAM_READY_MAGIC = 0x59445253
     const val CLOCK_SYNC_MAGIC = 0x4b4c4343
+    const val CURSOR_STATE_MAGIC = 0x53525543
     const val INPUT_MAGIC = 0x54504e49
     const val CLIPBOARD_MAGIC = 0x50494c43
     const val TEXT_INPUT_MAGIC = 0x54584554
@@ -27,6 +28,7 @@ object Protocol {
     const val SIGNAL_HEADER_SIZE = 20
 
     const val CLIENT_FLAG_CLIPBOARD_TEXT = 1
+    const val CLIENT_FLAG_CURSOR_STATE = 1 shl 3
     const val CLIENT_FLAG_TEXT_INPUT = 16
     const val CLIENT_FLAG_CLIPBOARD_FILE = 1 shl 5
     const val INPUT_FLAG_RELEASE = 1
@@ -76,6 +78,7 @@ enum class InputType(val wireValue: Int) {
     MOUSE_HORIZONTAL_WHEEL(8),
     KEYBOARD(9),
     MOUSE_MOVE_RELATIVE(11),
+    REQUEST_CURSOR_STATE(12),
     ;
 
     companion object {
