@@ -13,6 +13,7 @@
 #include "host_display_panel.h"
 #include "managed_virtual_display.h"
 #include "video_encoder.h"
+#include "virtual_display_fallback.h"
 #endif
 #include "adaptive_stream_controller.h"
 #include "adaptive_resolution.h"
@@ -1158,6 +1159,7 @@ int run(const Options& options) {
 #if !defined(REMOE_GDI_CAPTURE_HOST)
         namespace displays = remoe::display_session;
         remoe::ManagedVirtualDisplay session_vdd(vdd_instance);
+        remoe::ManagedVirtualDisplay fallback_vdd(vdd_instance);
         std::unique_ptr<remoe::DesktopCapture> selected_capture;
         std::optional<displays::Request> display_request; // input_mutex
         std::uint32_t display_generation = 0;            // input_mutex
@@ -2056,6 +2058,8 @@ int run(const Options& options) {
         std::vector<DisplayChoice> display_choices;
         std::wstring selected_monitor;
         bool selected_virtual = false;
+        displays::Mode last_physical_mode{};
+        remoe::VirtualDisplayFallback fallback;
         std::vector<remoe::EncodedVideoFrame> display_key_frame;
         auto next_display_check = Clock::now();
         std::optional<displays::Request> pending_display;
@@ -2097,6 +2101,7 @@ int run(const Options& options) {
                         if (selected_monitor.empty() && !display_locked) {
                             selected_monitor = choice.target.monitor_path;
                             selected_virtual = choice.virtual_display;
+                            if (!vdd_instance.empty() && !selected_virtual) last_physical_mode = size;
                         }
                         if (choice.virtual_display && !display_locked && session_vdd.available()) {
                             modes = remoe::ManagedVirtualDisplay::modes(choice.target);
@@ -2121,7 +2126,8 @@ int run(const Options& options) {
         };
 
         const auto move_display = [&](const DisplayChoice& choice, bool restore_same_source = false,
-                                      std::optional<displays::Mode> expected_mode = std::nullopt) {
+                                      std::optional<displays::Mode> expected_mode = std::nullopt,
+                                      bool automatic = false) {
             // Build both resources before committing. A stale monitor path is
             // resolved again inside DesktopCapture, never reinterpreted as an output index.
             const auto old_source = capture->source_name();
@@ -2150,6 +2156,7 @@ int run(const Options& options) {
                 throw std::runtime_error("selected display did not produce a key frame");
 
             std::lock_guard lock(input_mutex);
+            if (automatic && display_request && display_request->op != displays::Op::List) return false;
             input_thread.run([&](remoe::InputDesktopThread::State desktop) {
                 if (desktop.available) release_remote_inputs(pressed_keys, pressed_buttons);
             });
@@ -2160,6 +2167,7 @@ int run(const Options& options) {
             capture = candidate_capture;
             selected_monitor = choice.target.monitor_path;
             selected_virtual = choice.virtual_display;
+            if (!vdd_instance.empty() && !selected_virtual) last_physical_mode = {capture->width(), capture->height()};
             encoded_width = width;
             encoded_height = height;
             resolution = remoe::ResolutionLadder({width, height}, settings.bitrate_bps);
@@ -2177,6 +2185,16 @@ int run(const Options& options) {
             if (encoder_recovery.pending()) encoder_recovery.rebuilt();
             last_cursor_state.reset();
             return true;
+        };
+        const auto display_queue_idle = [&] {
+            return control_channel->video_pacing_statistics().queued_packets == 0 &&
+                   (!low_latency_video || control_channel->video_buffered_amount() == 0);
+        };
+        const auto end_fallback = [&](bool accepted, bool keep_virtual) {
+            if (!accepted || !fallback.active()) return;
+            if (keep_virtual) session_vdd.adopt(fallback_vdd);
+            else fallback_vdd.restore();
+            fallback.selected(accepted);
         };
 
         if (display_enabled) {
@@ -2196,30 +2214,50 @@ int run(const Options& options) {
                     pending_display = std::exchange(display_request, {});
                     if (pending_display) display_deadline = now + std::chrono::seconds(4);
                 }
-                // If the selected monitor has disappeared, try a still-active
-                // physical target instead of interpreting the old source name as a new monitor.
+                // Monitor paths preserve identity even when Windows reuses a source name.
                 if (!pending_display && !selected_monitor.empty() && !display_locked && now >= next_display_check) {
                     next_display_check = now + std::chrono::seconds(1);
                     try {
                         const auto physical = remoe::enumerate_physical_displays();
+                        const auto current = std::find_if(physical.begin(), physical.end(), [&](const auto& target) {
+                            return same_display(target.monitor_path, selected_monitor);
+                        });
                         const auto vdd = selected_virtual ? session_vdd.active() : std::nullopt;
                         const bool attached = selected_virtual ? vdd && same_display(vdd->monitor_path, selected_monitor) :
-                            std::any_of(physical.begin(), physical.end(), [&](const auto& target) {
-                                return same_display(target.monitor_path, selected_monitor);
-                            });
+                            current != physical.end();
                         {
                             std::lock_guard lock(input_mutex);
                             display_target_missing = !attached;
                         }
-                        if (!attached && physical.empty() && session_vdd.available()) {
+                        if (!vdd_instance.empty() && attached && !selected_virtual) {
+                            DEVMODEW mode{};
+                            mode.dmSize = sizeof(mode);
+                            if (EnumDisplaySettingsW(current->source_name.c_str(), ENUM_CURRENT_SETTINGS, &mode) &&
+                                displays::valid_mode({mode.dmPelsWidth, mode.dmPelsHeight}))
+                                last_physical_mode = {mode.dmPelsWidth, mode.dmPelsHeight};
+                        }
+                        const auto original = std::find_if(physical.begin(), physical.end(), [&](const auto& target) {
+                            return fallback.returns_to(target.monitor_path, same_display);
+                        });
+                        const bool open_fallback = remoe::VirtualDisplayFallback::should_open(
+                            !vdd_instance.empty(), !selected_virtual, attached, !physical.empty());
+                        if (original != physical.end()) {
+                            if (display_key_frame.empty() && display_queue_idle() &&
+                                move_display({*original, false}, true, std::nullopt, true)) {
+                                end_fallback(true, false);
+                                publish_displays(0, displays::Result::Ok);
+                            }
+                        } else if (display_key_frame.empty() &&
+                                   (open_fallback || (selected_virtual && !attached && physical.empty())) &&
+                                   session_vdd.available()) {
                             pending_display = displays::Request{displays::Op::OpenVirtual, 0, 0, 0};
                             display_deadline = now + std::chrono::seconds(4);
-                        }
-                        if (!attached && !physical.empty() && control_channel->video_pacing_statistics().queued_packets == 0) {
+                        } else if (!attached && !physical.empty() && display_key_frame.empty() && display_queue_idle()) {
                             capture->release_duplication();
                             for (const auto& target : physical) {
                                 try {
-                                    if (move_display({target, false}, true)) {
+                                    if (move_display({target, false}, true, std::nullopt, true)) {
+                                        end_fallback(true, false);
                                         publish_displays(0, displays::Result::Ok);
                                         break;
                                     }
@@ -2235,19 +2273,27 @@ int run(const Options& options) {
 
                 if (pending_display) {
                     const auto command = *pending_display;
+                    const bool automatic = command.token == 0;
+                    const bool takeover = automatic && !selected_virtual;
+                    auto& request_vdd = takeover || fallback.active() ? fallback_vdd : session_vdd;
                     bool finished = true;
                     bool changed = false;
                     auto result = displays::Result::Ok;
                     try {
+                        bool manual_waiting = false;
+                        if (automatic) {
+                            std::lock_guard lock(input_mutex);
+                            manual_waiting = display_request && display_request->op != displays::Op::List;
+                        }
                         if (command.op == displays::Op::List) {
                             // Refresh inventory without changing the media target.
                         } else if (display_locked) {
                             result = displays::Result::Unavailable;
+                        } else if (manual_waiting) {
+                            result = displays::Result::Unavailable;
                         } else if (now >= display_deadline) {
                             result = displays::Result::Failed;
-                            if (enabling_virtual) session_vdd.restore();
-                        } else if (control_channel->video_pacing_statistics().queued_packets != 0 ||
-                                   (low_latency_video && control_channel->video_buffered_amount() != 0)) {
+                        } else if (!display_queue_idle()) {
                             // Do not add more old-target frames while waiting for the queue to drain.
                             std::this_thread::sleep_for(std::chrono::milliseconds(5));
                             continue;
@@ -2255,16 +2301,35 @@ int run(const Options& options) {
                             const auto choice = std::find_if(display_choices.begin(), display_choices.end(),
                                 [&](const auto& target) { return target.id == command.a; });
                             if (choice == display_choices.end()) result = displays::Result::Unavailable;
-                            else changed = move_display(*choice);
+                            else changed = move_display(*choice, fallback.active() &&
+                                                                choice->virtual_display != selected_virtual);
                         } else if (command.op == displays::Op::OpenVirtual) {
-                            if (const auto target = session_vdd.active()) {
-                                if (!session_vdd.available()) result = displays::Result::Unavailable;
-                                else changed = move_display({*target, true}, display_target_missing);
+                            const auto target = request_vdd.active();
+                            if (takeover && (target || !enabling_virtual) && !remoe::enumerate_physical_displays().empty()) {
+                                result = displays::Result::Unavailable;
+                                next_display_check = now;
+                            } else if (target) {
+                                if (!request_vdd.available()) {
+                                    result = displays::Result::Unavailable;
+                                } else {
+                                    std::optional<displays::Mode> expected;
+                                    std::wstring replaced;
+                                    if (takeover) {
+                                        replaced = selected_monitor;
+                                        expected = remoe::VirtualDisplayFallback::match_mode(last_physical_mode,
+                                            remoe::ManagedVirtualDisplay::modes(*target, false));
+                                        if (expected && !request_vdd.resize(*expected, false))
+                                            throw std::runtime_error("virtual display rejected the physical display mode");
+                                    }
+                                    if (display_target_missing) capture->release_duplication();
+                                    changed = move_display({*target, true}, display_target_missing, expected, automatic);
+                                    if (takeover) fallback.opened(changed, std::move(replaced));
+                                }
                             } else if (enabling_virtual) {
                                 finished = false;
-                            } else if (!session_vdd.available()) {
+                            } else if (!request_vdd.available()) {
                                 result = displays::Result::Unavailable;
-                            } else if (session_vdd.enable()) {
+                            } else if (request_vdd.enable()) {
                                 enabling_virtual = true;
                                 finished = false;
                             } else {
@@ -2279,14 +2344,14 @@ int run(const Options& options) {
                                 const displays::Mode requested{command.a, command.b};
                                 if (requested != previous) {
                                     capture->release_duplication();
-                                    if (!session_vdd.resize(requested)) {
+                                    if (!request_vdd.resize(requested)) {
                                         result = displays::Result::Unavailable;
                                     } else {
                                         try {
                                             changed = move_display({*target, true}, true, requested);
                                         } catch (const std::exception&) {
                                             try {
-                                                if (!session_vdd.resize(previous)) throw std::runtime_error("virtual mode rollback failed");
+                                                if (!request_vdd.resize(previous, false)) throw std::runtime_error("virtual mode rollback failed");
                                                 std::lock_guard lock(input_mutex);
                                                 capture->reset_device();
                                                 if (encoder) capture->use_device(encoder->device());
@@ -2302,10 +2367,13 @@ int run(const Options& options) {
                         }
                     } catch (const std::exception& error) {
                         result = displays::Result::Failed;
-                        if (enabling_virtual) session_vdd.restore();
                         std::fprintf(stderr, "Display request failed: %s\n", error.what());
                     }
                     if (finished) {
+                        if (!changed && (takeover || (enabling_virtual && !fallback.active())))
+                            request_vdd.restore();
+                        if (!automatic && command.op != displays::Op::List)
+                            end_fallback(result == displays::Result::Ok, selected_virtual);
                         pending_display.reset();
                         enabling_virtual = false;
                         if (!changed) {
@@ -2785,6 +2853,7 @@ int run(const Options& options) {
             selected_capture.reset();
         }
         capture = initial_capture.get();
+        fallback_vdd.restore();
         session_vdd.restore();
 #endif
         std::cout << "Client disconnected\n";
