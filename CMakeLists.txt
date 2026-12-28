@@ -533,6 +533,7 @@ if(BUILD_TESTING)
     add_executable(remoe_weak_video_test tests/weak_video_test.cpp)
     target_link_libraries(remoe_weak_video_test PRIVATE remoe_webrtc_transport_with_receiver)
     add_test(NAME weak_video COMMAND remoe_weak_video_test)
+    set_tests_properties(weak_video PROPERTIES TIMEOUT 15)
 
     if(REMOE_BUILD_X264_HOST)
         add_executable(remoe_x264_encoder_smoke

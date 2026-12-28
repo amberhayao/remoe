@@ -1,7 +1,10 @@
 #include "weak_video.h"
 #include "adaptive_resolution.h"
 #include "av1_rtp_receiver.h"
+#include "client_input_sender.h"
 
+#include <atomic>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 
@@ -75,6 +78,88 @@ void test_repair() {
     check(delivered == 1, "late retransmit duplicated frame");
 }
 
+void test_blocked_feedback() {
+    // Model a concurrent SCTP send waiting for DTLS. A synchronous report
+    // inside incoming() would be waiting for that same SCTP sender.
+    std::promise<void> started, release;
+    auto gate = release.get_future();
+    const auto reader = std::this_thread::get_id();
+    bool wrong_thread = false, timed_out = false;
+    std::atomic_uint sent = 0;
+    Receiver pipeline(remoe::make_av1_rtp_receiver([] {}, {}),
+        [](rtc::binary, rtc::FrameInfo) {}, [&](const DelayReport&) {
+            wrong_thread |= reader == std::this_thread::get_id();
+            if (++sent == 1) {
+                started.set_value();
+                timed_out = gate.wait_for(3s) != std::future_status::ready;
+            }
+        });
+    auto receive = [&](unsigned index) {
+        auto packet = rtc::make_message(sizeof(rtc::RtpHeader) + 3);
+        auto* h = reinterpret_cast<rtc::RtpHeader*>(packet->data());
+        h->preparePacket();
+        h->setSeqNumber(static_cast<std::uint16_t>(index));
+        h->setPayloadType(96);
+        h->setSsrc(42);
+        h->setTimestamp(index * 27000);
+        h->setMarker(true);
+        rtc::message_vector messages{packet};
+        pipeline.incoming(messages, {});
+    };
+    receive(0);
+    std::this_thread::sleep_for(270ms);
+    receive(1);
+    check(started.get_future().wait_for(1s) == std::future_status::ready, "no feedback worker");
+    for (unsigned i = 2; i <= 4; ++i) {
+        std::this_thread::sleep_for(270ms);
+        receive(i);
+    }
+    release.set_value();
+    const auto deadline = Clock::now() + 1s;
+    while (sent < 2 && Clock::now() < deadline) std::this_thread::sleep_for(1ms);
+    pipeline.stop_feedback();
+    check(!wrong_thread && !timed_out, "RTP reader blocked on SCTP feedback");
+    check(sent == 2, "feedback backlog was lost or replayed");
+}
+
+void test_input_order() {
+    using namespace remoe::protocol;
+    std::vector<unsigned> observed;
+    std::promise<void> started, release;
+    auto gate = release.get_future();
+    bool timed_out = false;
+    remoe::ClientInputSender sender([&](const InputEvent& event) {
+        observed.push_back(event.sequence);
+        if (observed.size() == 1) {
+            started.set_value();
+            timed_out = gate.wait_for(3s) != std::future_status::ready;
+        }
+        return true;
+    });
+    InputEvent event;
+    auto post = [&](InputType type, unsigned sequence, bool up = false) {
+        event.type = type;
+        event.sequence = sequence;
+        event.flags = up ? kInputRelease : 0;
+        check(sender.post(event), "input queue stalled");
+    };
+    post(InputType::Keyboard, 0);
+    check(started.get_future().wait_for(1s) == std::future_status::ready, "no input worker");
+    for (unsigned i = 1; i <= 10000; ++i) post(InputType::MouseMove, i);
+    post(InputType::MouseLeft, 10001);
+    post(InputType::MouseMove, 10002);
+    post(InputType::MouseMoveRelative, 10003);
+    post(InputType::MouseMoveRelative, 10004);
+    post(InputType::RequestKeyFrame, 10005);
+    post(InputType::MouseLeft, 10006, true);
+    post(InputType::Keyboard, 10007, true);
+    release.set_value();
+    sender.stop(true);
+    check(!timed_out && !sender.post(event), "input blocked or accepted after shutdown");
+    check(observed == std::vector<unsigned>{0, 10000, 10001, 10002, 10003, 10004, 10005, 10006, 10007},
+          "input order, coalescing or release drain failed");
+}
+
 void test_trendline() {
     const Clock::time_point start{};
     DelayEstimator stable, congested;
@@ -129,6 +214,8 @@ void test_resize() {
 int main() {
     try {
         test_repair();
+        test_blocked_feedback();
+        test_input_order();
         test_trendline();
         test_resize();
         std::cout << "FEC, delay trendline, resize and AV1 sequence tests passed\n";

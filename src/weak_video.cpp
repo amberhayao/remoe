@@ -176,7 +176,11 @@ rtc::message_ptr ParityReceiver::repair(Clock::time_point now) {
 #if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
 Receiver::Receiver(std::shared_ptr<rtc::MediaHandler> decoder, Deliver deliver,
                    std::function<void(const DelayReport&)> report)
-    : decoder_(std::move(decoder)), deliver_(std::move(deliver)), report_(std::move(report)) {}
+    : decoder_(std::move(decoder)), deliver_(std::move(deliver)),
+      reports_([report = std::move(report)](const DelayReport& value) {
+          report(value);
+          return true;
+      }, [](const auto&, const auto&) { return true; }) {}
 
 void Receiver::incoming(rtc::message_vector& messages, const rtc::message_callback& send) {
     std::lock_guard lock(mutex_);
@@ -188,7 +192,9 @@ void Receiver::incoming(rtc::message_vector& messages, const rtc::message_callba
         input.push_back(packet);
         const auto* h = rtp(*packet);
         if (!h) continue;
-        if (auto report = delay_.observe(h->timestamp(), packet->size(), now)) report_(*report);
+        // This entire callback can run inside mbedtls_ssl_read. Even after
+        // unlocking mutex_, entering SCTP here would invert SCTP -> DTLS.
+        if (auto report = delay_.observe(h->timestamp(), packet->size(), now)) reports_.post(*report);
         if (auto repaired = fec_.media(packet, now)) input.push_back(std::move(repaired));
     }
     messages.clear();

@@ -1406,12 +1406,10 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
             };
             if (offers_repair()) {
                 protected_receiver = std::make_shared<weak::Receiver>(
-                    depacketizer, deliver, [weak_self](const weak::DelayReport& report) {
-                        const auto self = weak_self.lock();
-                        if (!self || self->closing.load()) return;
-                        const auto link = self->repair->channel.load();
-                        if (!link || !link->isOpen() || link->bufferedAmount() > 4096) return;
+                    depacketizer, deliver, [feedback = repair](const weak::DelayReport& report) {
                         try {
+                            const auto link = feedback->channel.load();
+                            if (!link || !link->isOpen() || link->bufferedAmount() > 4096) return;
                             (void)link->send(reinterpret_cast<const rtc::byte*>(&report), sizeof(report));
                         } catch (...) {} // Optional feedback can be lost during close.
                     });
@@ -1492,6 +1490,11 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
         }
         pacer.reset();
 
+#if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
+        // No receiver or channel locks held. Late RTP can no longer enqueue
+        // work once the channel starts tearing down.
+        if (protected_receiver) protected_receiver->stop_feedback();
+#endif
         try {
             if (const auto channel = repair->channel.exchange({})) {
                 channel->resetCallbacks();

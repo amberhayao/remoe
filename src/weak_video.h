@@ -1,5 +1,7 @@
 #pragma once
 
+#include "async_sender.h"
+
 #include <rtc/rtc.hpp>
 #include <array>
 #include <mutex>
@@ -72,14 +74,15 @@ public:
              std::function<void(const DelayReport&)> report);
     void incoming(rtc::message_vector& messages, const rtc::message_callback& send) override;
     void parity(rtc::binary data);
+    void stop_feedback() { reports_.stop(); }
 private:
     void process(rtc::message_vector& messages, const rtc::message_callback& send);
     std::mutex mutex_;
     std::shared_ptr<rtc::MediaHandler> decoder_;
     Deliver deliver_;
-    std::function<void(const DelayReport&)> report_;
     DelayEstimator delay_;
     ParityReceiver fec_;
+    AsyncSender<DelayReport, 1> reports_;
 };
 #endif
 } // namespace remoe::weak

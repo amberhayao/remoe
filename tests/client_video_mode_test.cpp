@@ -1,4 +1,5 @@
 #include "client_options.h"
+#include "client_input_sender.h"
 #include "direct_connection.h"
 #include "opus_audio.h"
 #include "video_chunk_assembler.h"
@@ -161,7 +162,7 @@ auto bytes(const auto& object) {
     return std::span(reinterpret_cast<const std::uint8_t*>(&object), sizeof(object));
 }
 
-void test_transport(const remoe::ClientOptions& options, auto accept_host) {
+void test_transport(const remoe::ClientOptions& options, unsigned frame_count, auto accept_host) {
     const bool weak = options.video_mode == ClientVideoMode::WeakNetwork;
     struct Seen {
         std::mutex mutex;
@@ -171,7 +172,7 @@ void test_transport(const remoe::ClientOptions& options, auto accept_host) {
         bool key = false, got_config = false, keyboard = false, control_key_request = false;
         std::atomic_bool pli{false}, remote_closed{false};
         std::atomic_bool receiver_report{false};
-        std::atomic_bool delivery_report{false};
+        std::atomic_uint delivery_reports{0}, last_input{0};
         remoe::VideoChunkAssembler assembler;
     };
     const auto seen = std::make_shared<Seen>();
@@ -187,12 +188,13 @@ void test_transport(const remoe::ClientOptions& options, auto accept_host) {
             if (event.magic != protocol::kInputMagic) return;
             seen->keyboard |= event.type == protocol::InputType::Keyboard && event.value1 == 0x1e;
             seen->control_key_request |= event.type == protocol::InputType::RequestKeyFrame;
+            if (event.type == protocol::InputType::MouseMove) seen->last_input = event.sequence;
         }
     };
     host_callbacks.on_video_keyframe_requested = [seen] { seen->pli = true; };
     host_callbacks.on_video_feedback = [seen](WebRtcTransport::VideoFeedback feedback) {
         if (feedback.receiver_report) seen->receiver_report = true;
-        if (feedback.delivered_bps) seen->delivery_report = true;
+        if (feedback.delivered_bps) ++seen->delivery_reports;
     };
     host_callbacks.on_closed = [seen] { seen->remote_closed = true; };
     auto host_future = std::async(std::launch::async, accept_host, std::move(host_callbacks));
@@ -265,8 +267,10 @@ void test_transport(const remoe::ClientOptions& options, auto accept_host) {
     remoe::OpusAudioEncoder encoder(host->audio_bitrate_bps());
     const auto opus = encoder.encode(std::vector<float>(1920, 0.02f));
     require(host->send_audio_frame(opus, 100'000), "Could not send independent Opus");
-    wait_for([&] { std::lock_guard lock(seen->mutex); return seen->frame == frame && seen->key && seen->audio == opus; },
-             "Client did not receive initial video key frame and Opus");
+    wait_for([&] { std::lock_guard lock(seen->mutex); return seen->frame == frame && seen->key; },
+             "Client did not receive initial video key frame");
+    wait_for([&] { std::lock_guard lock(seen->mutex); return seen->audio == opus; },
+             "Client did not receive initial Opus packet");
 
     event.type = protocol::InputType::RequestKeyFrame;
     require(client->send_binary(bytes(event)), "Could not request recovery on control channel");
@@ -289,11 +293,34 @@ void test_transport(const remoe::ClientOptions& options, auto accept_host) {
         require(seen->rtp_frames == (weak ? 2 : 0) && seen->data_frames == (weak ? 0 : 2), "Wrong actual receive path");
     }
     if (weak) {
-        for (unsigned i = 2; i < 45 && !seen->delivery_report; ++i) {
-            std::this_thread::sleep_for(16ms);
+        // Keep both directions busy across several feedback intervals. The
+        // fixture consumes protocol packets only, never injects system input.
+        std::atomic_bool send_failed = false;
+        remoe::ClientInputSender input([&](const protocol::InputEvent& move) {
+            if (client->send_binary(bytes(move))) return true;
+            send_failed = true;
+            return false;
+        });
+        protocol::InputEvent move;
+        const auto start = std::chrono::steady_clock::now();
+        for (unsigned i = 2; i < frame_count + 2; ++i) {
             require(send_frame(i), "Paced frame failed");
+            for (unsigned j = 0; j < 16; ++j) {
+                ++move.sequence;
+                move.value1 = static_cast<int>(move.sequence);
+                require(input.post(move), "Input producer stalled");
+                std::this_thread::sleep_until(start + move.sequence * 1ms);
+            }
         }
-        require(seen->delivery_report, "Delay feedback did not reach Host");
+        input.stop(true);
+        wait_for([&] { return !send_failed && seen->last_input == move.sequence &&
+            seen->delivery_reports >= frame_count / 32; }, "Concurrent input or feedback stalled");
+        {
+            std::lock_guard lock(seen->mutex);
+            require(seen->rtp_frames > static_cast<int>(frame_count / 2), "Video stalled during concurrent input");
+            std::cout << "Concurrent RTP frames=" << seen->rtp_frames << " feedback="
+                      << seen->delivery_reports.load() << " last input=" << seen->last_input.load() << '\n';
+        }
         wait_for([&] { return host->statistics().parity_sent && client->statistics().parity_received; },
                  "Protected RTP session did not carry parity");
     }
@@ -304,8 +331,9 @@ void test_transport(const remoe::ClientOptions& options, auto accept_host) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const unsigned frame_count = argc == 2 && std::string_view(argv[1]) == "--stress" ? 2000 : 100;
         test_modes();
         test_host_rate();
         // WebSocket bootstrap derives STUN from the signal host on UDP 3478.
@@ -337,7 +365,7 @@ int main() {
             options.audio_bitrate_kbps = 32;
             std::cout << remoe::client_video_mode_name(mode) << " direct\n" << std::flush;
             const auto deadline = std::chrono::steady_clock::now() + 10s;
-            test_transport(options, [&](auto callbacks) {
+            test_transport(options, frame_count, [&](auto callbacks) {
                 return listener->accept(options.direct_key, std::move(callbacks), [&] {
                     return std::chrono::steady_clock::now() >= deadline;
                 });
@@ -347,7 +375,7 @@ int main() {
             LoopbackSignaling signaling;
             options.direct_host.clear();
             options.signaling_url = remoe::create_webrtc_signaling_invite(signaling.url());
-            test_transport(options, [&](auto callbacks) {
+            test_transport(options, frame_count, [&](auto callbacks) {
                 return remoe::establish_webrtc_over_websocket(WebRtcTransport::Role::Answerer,
                     options.signaling_url, std::move(callbacks), 10s, {}, {}, WebRtcTransport::VideoCodec::AV1);
             });

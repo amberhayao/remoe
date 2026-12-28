@@ -1,4 +1,7 @@
 #include "video_window.h"
+#include "client_input_sender.h"
+#include <future>
+#include <vector>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -20,6 +23,8 @@ struct VideoWindowLifecycleTest {
             throw std::runtime_error("test window registration failed");
         }
         auto result = std::unique_ptr<VideoWindow>(new VideoWindow());
+        result->video_width_ = 320;
+        result->video_height_ = 240;
         result->window_ = CreateWindowExW(0, cls.lpszClassName, L"hidden lifecycle regression",
             WS_OVERLAPPEDWINDOW, 0, 0, 320, 240, nullptr, nullptr, cls.hInstance, result.get());
         if (!result->window_) throw std::runtime_error("hidden test window creation failed");
@@ -44,6 +49,41 @@ void assert_no_quit() {
 }
 int main() {
     try {
+        // A blocked network send must not keep the playback thread from
+        // processing WM_CLOSE or delivering the final key release.
+        {
+            using namespace std::chrono_literals;
+            using namespace remoe::protocol;
+            std::promise<void> sending, unblock;
+            auto gate = unblock.get_future();
+            bool timed_out = false;
+            std::vector<InputEvent> received;
+            remoe::ClientInputSender input([&](const InputEvent& event) {
+                received.push_back(event);
+                if (received.size() == 1) {
+                    sending.set_value();
+                    timed_out = gate.wait_for(3s) != std::future_status::ready;
+                }
+                return true;
+            });
+            auto window = remoe::VideoWindowLifecycleTest::create();
+            const auto hwnd = remoe::VideoWindowLifecycleTest::hwnd(*window);
+            window->set_input_callback([&](const auto& event) { return input.post(event); });
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(150, 90));
+            if (sending.get_future().wait_for(1s) != std::future_status::ready)
+                throw std::runtime_error("Mouse move never reached sender");
+            PostMessageW(hwnd, WM_KEYDOWN, 'A', 0x1e0001);
+            window->request_close();
+            const int result = window->message_loop();
+            unblock.set_value();
+            input.stop(true);
+            if (result || timed_out || IsWindow(hwnd) || received.size() != 3 ||
+                received[0].type != InputType::MouseMove || received[1].type != InputType::Keyboard ||
+                received[1].flags || received[2].type != InputType::Keyboard ||
+                !(received[2].flags & kInputRelease) || received[2].value1 != 0x1e)
+                throw std::runtime_error("Blocked sender stalled window or lost key release");
+            assert_no_quit();
+        }
         // SendMessage dispatches WM_CLOSE inside GetMessage, without returning a
         // queued MSG. Merely clearing running_ cannot release that blocking call.
         // The rescue wake bounds the pre-fix failure rather than hanging CTest.
