@@ -29,7 +29,8 @@ public:
     [[nodiscard]] std::optional<PhysicalDisplay> active() const { return find_virtual_display(instance_); }
     [[nodiscard]] const std::wstring& instance() const { return instance_; }
 
-    [[nodiscard]] static std::vector<display_session::Mode> modes(const PhysicalDisplay& target) {
+    [[nodiscard]] static std::vector<display_session::Mode> modes(const PhysicalDisplay& target,
+                                                                  bool catalog_limit = true) {
         std::vector<display_session::Mode> result;
         for (DWORD i = 0; ; ++i) {
             DEVMODEW mode{};
@@ -42,14 +43,14 @@ public:
         std::sort(result.begin(), result.end(), [](auto a, auto b) {
             return a.width != b.width ? a.width < b.width : a.height < b.height;
         });
-        if (result.size() > display_session::max_rows) result.resize(display_session::max_rows);
+        if (catalog_limit && result.size() > display_session::max_rows) result.resize(display_session::max_rows);
         return result;
     }
 
-    [[nodiscard]] bool resize(display_session::Mode size) {
+    [[nodiscard]] bool resize(display_session::Mode size, bool catalog_limit = true) {
         const auto target = active();
         if (!target || !available()) return false;
-        const auto choices = modes(*target);
+        const auto choices = modes(*target, catalog_limit);
         if (std::find(choices.begin(), choices.end(), size) == choices.end()) return false;
         DEVMODEW current{};
         current.dmSize = sizeof(current);
@@ -68,6 +69,17 @@ public:
             path_ = std::move(restore_path);
         }
         return true;
+    }
+
+    // Both scopes manage the same adapter. Keep the oldest snapshot when a
+    // manual selection adopts the automatic fallback for the rest of the session.
+    void adopt(ManagedVirtualDisplay& fallback) noexcept {
+        enabled_here_ |= std::exchange(fallback.enabled_here_, false);
+        if (!original_) {
+            original_ = fallback.original_;
+            path_.swap(fallback.path_);
+        }
+        fallback.original_.reset();
     }
 
     void restore() noexcept {

@@ -1,7 +1,9 @@
 #include "physical_display.h"
 #include "host_display_panel.h"
+#include "virtual_display_fallback.h"
 
 #include <algorithm>
+#include <array>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -118,6 +120,39 @@ void check_panel_selection() {
         {}, {}, {}, true); }, "Virtual management without a selected instance was accepted");
 }
 
+void check_virtual_fallback() {
+    using remoe::VirtualDisplayFallback;
+    using remoe::display_session::Mode;
+    require(VirtualDisplayFallback::should_open(true, true, false, false), "lost physical target needs fallback");
+    require(!VirtualDisplayFallback::should_open(false, true, false, false), "unmanaged or fixed target enabled VDD");
+    require(!VirtualDisplayFallback::should_open(true, false, false, false), "virtual selection became a physical takeover");
+    require(!VirtualDisplayFallback::should_open(true, true, true, false), "attached target triggered takeover");
+    require(!VirtualDisplayFallback::should_open(true, true, false, true), "available physical fallback was skipped");
+
+    constexpr Mode wide{3440, 1440};
+    constexpr std::array modes{Mode{1920, 1080}, wide, Mode{3840, 2160}};
+    require(VirtualDisplayFallback::match_mode(wide, modes) == wide, "lost ultrawide mode was not inherited");
+    require(!VirtualDisplayFallback::match_mode({2560, 1440}, modes), "fallback guessed an unsupported mode");
+    require(!VirtualDisplayFallback::match_mode({}, modes), "unknown physical mode changed VDD");
+
+    const auto same_monitor = [](const std::wstring& a, const std::wstring& b) {
+        return remoe::display_detail::same_display_name(a.c_str(), b.c_str());
+    };
+    VirtualDisplayFallback fallback;
+    fallback.opened(false, L"panel-a");
+    require(!fallback.active() && !fallback.returns_to(L"panel-a", same_monitor), "failed takeover armed a return");
+    fallback.opened(true, L"panel-a");
+    const remoe::PhysicalDisplay original{L"PANEL-A", L"DISPLAY3", L"original"};
+    const remoe::PhysicalDisplay other{L"panel-b", L"DISPLAY3", L"other"};
+    require(fallback.active() && fallback.returns_to(original.monitor_path, same_monitor) &&
+            !fallback.returns_to(other.monitor_path, same_monitor), "return used output name instead of monitor identity");
+    fallback.selected(false);
+    require(fallback.returns_to(original.monitor_path, same_monitor), "failed switch discarded the original monitor");
+    fallback.selected(true);
+    require(!fallback.active() && !fallback.returns_to(original.monitor_path, same_monitor),
+            "successful return or manual selection kept the automatic target");
+}
+
 void check_index_parsing() {
     using remoe::parse_physical_display_index;
     require(parse_physical_display_index("0") == 0, "first display must be selectable");
@@ -136,6 +171,7 @@ int main() {
         check_selection();
         check_panel_selection();
         check_capture_source();
+        check_virtual_fallback();
         check_index_parsing();
         return 0;
     } catch (const std::exception& error) {
