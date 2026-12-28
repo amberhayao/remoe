@@ -199,6 +199,12 @@ foreach(required_file
     endif()
 endforeach()
 
+add_library(remoe_physical_display STATIC src/physical_display.cpp)
+target_include_directories(remoe_physical_display PUBLIC src)
+target_compile_definitions(remoe_physical_display PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+target_compile_options(remoe_physical_display PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+target_link_libraries(remoe_physical_display PRIVATE user32)
+
 add_executable(remoe_host
     src/text_input.cpp
     src/text_input.h
@@ -257,6 +263,7 @@ target_link_libraries(remoe_host PRIVATE
     comdlg32
     remoe_webrtc_transport
     remoe_audio
+    remoe_physical_display
     advapi32
     d3d11
     dxgi
@@ -282,7 +289,7 @@ if(TARGET remoe_vpl_dispatcher)
 endif()
 target_compile_definitions(remoe_recorder PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 target_compile_options(remoe_recorder PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
-target_link_libraries(remoe_recorder PRIVATE d3d11 dxgi ole32 shell32 user32 gdi32 winmm)
+target_link_libraries(remoe_recorder PRIVATE remoe_physical_display d3d11 dxgi ole32 shell32 user32 gdi32 winmm)
 install(TARGETS remoe_recorder RUNTIME DESTINATION bin)
 
 if(REMOE_BUILD_X264_HOST)
@@ -357,6 +364,7 @@ if(REMOE_BUILD_X264_HOST)
         comdlg32
         remoe_webrtc_transport
         remoe_audio
+        remoe_physical_display
         yuv
         remoe_x264
         advapi32
@@ -468,6 +476,9 @@ if(BUILD_TESTING)
     add_test(NAME file_clipboard_win32 COMMAND remoe_file_clipboard_test --clipboard)
     set_tests_properties(file_clipboard_win32 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 20)
     add_test(NAME file_clipboard COMMAND remoe_file_clipboard_test)
+    add_executable(remoe_clipboard_privacy_test tests/clipboard_privacy_test.cpp)
+    target_include_directories(remoe_clipboard_privacy_test PRIVATE src)
+    add_test(NAME clipboard_privacy COMMAND remoe_clipboard_privacy_test)
     add_executable(remoe_stdio_log_test tests/stdio_log_test.cpp)
     target_include_directories(remoe_stdio_log_test PRIVATE src)
     target_compile_definitions(remoe_stdio_log_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -482,9 +493,23 @@ if(BUILD_TESTING)
     target_compile_definitions(remoe_desktop_capture_recovery_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(remoe_desktop_capture_recovery_smoke PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
-    target_link_libraries(remoe_desktop_capture_recovery_smoke PRIVATE d3d11 dxgi user32)
+    target_link_libraries(remoe_desktop_capture_recovery_smoke PRIVATE remoe_physical_display d3d11 dxgi user32)
     add_test(NAME desktop_capture_recovery COMMAND remoe_desktop_capture_recovery_smoke)
     set_tests_properties(desktop_capture_recovery PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 LABELS hardware)
+
+    add_executable(remoe_capture_failure_contract_test tests/capture_failure_contract_test.cpp)
+    target_include_directories(remoe_capture_failure_contract_test PRIVATE src)
+    target_compile_definitions(remoe_capture_failure_contract_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(remoe_capture_failure_contract_test PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+    add_test(NAME capture_failure_contract COMMAND remoe_capture_failure_contract_test)
+
+    add_executable(remoe_physical_display_test tests/physical_display_test.cpp)
+    target_compile_definitions(remoe_physical_display_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(remoe_physical_display_test PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+    target_link_libraries(remoe_physical_display_test PRIVATE remoe_physical_display)
+    add_test(NAME physical_display COMMAND remoe_physical_display_test)
 
     add_executable(remoe_host_recovery_test tests/host_recovery_test.cpp)
     target_include_directories(remoe_host_recovery_test PRIVATE src)

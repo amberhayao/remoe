@@ -1,0 +1,100 @@
+#include "physical_display.h"
+
+#include <algorithm>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+namespace {
+
+void require(bool condition, const char* message) {
+    if (!condition) throw std::logic_error(message);
+}
+
+template <typename Operation>
+void require_rejected(Operation operation, const char* message) {
+    try { operation(); } catch (const std::runtime_error&) { return; }
+    throw std::logic_error(message);
+}
+
+void check_physical_path_filter() {
+    using remoe::display_detail::is_active_physical_path;
+    DISPLAYCONFIG_PATH_INFO path{};
+    path.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
+    path.targetInfo.targetAvailable = TRUE;
+    require(!is_active_physical_path(path), "inactive paths are not offered");
+    path.flags = DISPLAYCONFIG_PATH_ACTIVE;
+    require(is_active_physical_path(path), "active HDMI path is offered");
+    path.targetInfo.targetAvailable = FALSE;
+    require(!is_active_physical_path(path), "forced but unavailable paths are not offered");
+    path.targetInfo.targetAvailable = TRUE;
+    for (const auto port : {DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+                           DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL}) {
+        path.targetInfo.outputTechnology = port;
+        require(is_active_physical_path(path), "known physical connectors are offered");
+    }
+    for (const auto port : {DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST,
+                           DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
+                           DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
+                           DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER}) {
+        path.targetInfo.outputTechnology = port;
+        require(!is_active_physical_path(path), "nonphysical or unknown connectors are excluded");
+    }
+}
+
+void check_selection() {
+    using remoe::PhysicalDisplay;
+    using remoe::select_physical_display;
+    using remoe::display_detail::find_physical_display;
+    using remoe::display_detail::normalize_physical_displays;
+    std::vector<PhysicalDisplay> original{
+        {L"panel-b", L"display1", L"second"},
+        {L"panel-a", L"display2", L"first"},
+        {L"panel-d", L"display2", L"clone"},
+        {L"PANEL-A", L"display2", L"duplicate"},
+        {L"panel-c", L"", L"missing source"},
+        {L"", L"display3", L"missing monitor path"},
+    };
+    auto shuffled = original;
+    std::reverse(shuffled.begin(), shuffled.end());
+    normalize_physical_displays(original);
+    normalize_physical_displays(shuffled);
+    require(original.size() == 3 && shuffled.size() == 3, "missing metadata or duplicate target was listed");
+    for (std::uint32_t index = 0; index < 3; ++index) {
+        require(remoe::display_detail::same_display_name(original[index].monitor_path.c_str(),
+                                                        shuffled[index].monitor_path.c_str()),
+                "index depends on enumeration order");
+    }
+    require(select_physical_display(original, 0).source_name == L"display2", "list order is tied to backend numbering");
+    require(select_physical_display(original, 2).source_name == L"display2", "cloned physical targets were collapsed");
+    require_rejected([&] { (void)select_physical_display(original, 3); }, "out of range index accepted");
+    require_rejected([&] { (void)select_physical_display({}, 0); }, "empty enumeration selected a fallback");
+    original[0].source_name = L"display7";
+    require(find_physical_display(original, L"PANEL-A").source_name == L"display7", "recovery retained stale source numbering");
+    original.erase(original.begin());
+    require_rejected([&] { (void)find_physical_display(original, L"panel-a"); }, "disconnected physical monitor fell back");
+}
+
+void check_index_parsing() {
+    using remoe::parse_physical_display_index;
+    require(parse_physical_display_index("0") == 0, "first display must be selectable");
+    require(parse_physical_display_index("4294967295") == (std::numeric_limits<std::uint32_t>::max)(),
+            "index must not wrap during parsing");
+    for (const auto value : {"", "-1", "+1", " 1", "1 ", "0x10", "1.0", "4294967296"}) {
+        require_rejected([&] { (void)parse_physical_display_index(value); }, "invalid physical display index accepted");
+    }
+}
+
+} // namespace
+
+int main() {
+    try {
+        check_physical_path_filter();
+        check_selection();
+        check_index_parsing();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << std::endl;
+        return 1;
+    }
+}

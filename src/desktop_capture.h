@@ -1,5 +1,6 @@
 #pragma once
 
+#include "capture_result.h"
 #include "input_desktop_thread.h"
 
 #include <d3d11.h>
@@ -8,12 +9,13 @@
 
 #include <chrono>
 #include <cstdint>
+#include <string>
 
 namespace remoe {
 
 class DesktopCapture {
 public:
-    explicit DesktopCapture(std::uint32_t output_index);
+    explicit DesktopCapture(std::uint32_t output_index, std::wstring physical_monitor_path = {});
 
     DesktopCapture(const DesktopCapture&) = delete;
     DesktopCapture& operator=(const DesktopCapture&) = delete;
@@ -30,20 +32,35 @@ public:
     void use_device(ID3D11Device* device);
     // Caller must destroy its encoder first and serialize display-geometry readers.
     void reset_device();
+    // Let the next probe reopen the same bound output without replacing the device.
+    void release_duplication();
 
     // Copy a cached desktop image into an encoder surface (BGRA or NV12).
     void copy_frame(ID3D11Texture2D* source, ID3D11Texture2D* destination);
 
-    // Returns true when a new desktop image was acquired, false on timeout.
+    // NoFrame is a healthy timeout; InvalidFrame had no usable image. Neither
+    // invalid frames nor transient desktop loss consume the media rebuild budget.
+    // Unexpected COM/device errors still throw.
+    CaptureResult acquire_frame(ID3D11Texture2D* destination, std::uint32_t content_width,
+                                std::uint32_t content_height, std::chrono::milliseconds timeout);
+
+    // Keep the recorder's legacy contract, including its capture exceptions.
     bool acquire(ID3D11Texture2D* destination, std::uint32_t content_width,
-                 std::uint32_t content_height, std::chrono::milliseconds timeout);
+                 std::uint32_t content_height, std::chrono::milliseconds timeout) {
+        return acquire_frame_impl(destination, content_width, content_height, timeout,
+                                  capture_detail::DuplicationMode::Legacy) == CaptureResult::Frame;
+    }
 
     [[nodiscard]] bool take_recovered() noexcept { return std::exchange(recovered_, false); }
 
 private:
     void initialize_device();
-    bool acquire_on_desktop(ID3D11Texture2D* destination, std::uint32_t content_width,
-                            std::uint32_t content_height, std::chrono::milliseconds timeout);
+    CaptureResult acquire_frame_impl(ID3D11Texture2D* destination, std::uint32_t content_width,
+                                    std::uint32_t content_height, std::chrono::milliseconds timeout,
+                                    capture_detail::DuplicationMode mode);
+    CaptureResult acquire_on_desktop(ID3D11Texture2D* destination, std::uint32_t content_width,
+                                      std::uint32_t content_height, std::chrono::milliseconds timeout,
+                                      capture_detail::DuplicationMode mode);
     void create_duplication();
     [[nodiscard]] HRESULT try_create_duplication();
     void scale_texture(ID3D11Texture2D* source, ID3D11Texture2D* destination,
@@ -52,6 +69,7 @@ private:
                        DXGI_FORMAT source_format, DXGI_FORMAT destination_format);
 
     std::uint32_t output_index_ = 0;
+    std::wstring physical_monitor_path_;
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
     std::int32_t left_ = 0;

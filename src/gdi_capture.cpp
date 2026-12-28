@@ -1,25 +1,34 @@
 #include "gdi_capture.h"
+#include "physical_display.h"
 
-#include <algorithm>
+#include <iostream>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 namespace remoe {
 namespace {
 
-struct MonitorDescription {
-    RECT rectangle{};
-    std::wstring device_name;
+struct MonitorSelection {
+    const std::wstring& source_name;
+    std::uint32_t remaining;
+    MONITORINFOEXW selected{};
+    bool found = false;
 };
 
-BOOL CALLBACK collect_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM context) {
+BOOL CALLBACK select_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM context) {
     MONITORINFOEXW information{};
     information.cbSize = sizeof(information);
     if (!GetMonitorInfoW(monitor, &information)) return TRUE;
-    auto& monitors = *reinterpret_cast<std::vector<MonitorDescription>*>(context);
-    monitors.push_back({information.rcMonitor, information.szDevice});
-    return TRUE;
+    auto& selection = *reinterpret_cast<MonitorSelection*>(context);
+    if (!selection.source_name.empty()) {
+        if (!display_detail::same_display_name(information.szDevice, selection.source_name.c_str())) return TRUE;
+    } else if (selection.remaining != 0) {
+        --selection.remaining;
+        return TRUE;
+    }
+    selection.selected = information;
+    selection.found = true;
+    return FALSE;
 }
 
 std::runtime_error win32_error(const char* operation, DWORD error = GetLastError()) {
@@ -29,28 +38,34 @@ std::runtime_error win32_error(const char* operation, DWORD error = GetLastError
 
 } // namespace
 
-GdiCapture::GdiCapture(std::uint32_t output_index) {
+GdiCapture::GdiCapture(std::uint32_t output_index, std::wstring physical_monitor_path)
+    : physical_monitor_path_(std::move(physical_monitor_path)) {
     SetProcessDPIAware();
+    resolve_output(output_index);
+}
 
-    std::vector<MonitorDescription> monitors;
-    if (!EnumDisplayMonitors(nullptr, nullptr, collect_monitor,
-                             reinterpret_cast<LPARAM>(&monitors))) {
+void GdiCapture::resolve_output(std::uint32_t output_index) {
+    const std::wstring physical_source = physical_monitor_path_.empty() ? std::wstring{} :
+        resolve_physical_display_source(physical_monitor_path_);
+    MonitorSelection selection{physical_source, output_index};
+    if (!EnumDisplayMonitors(nullptr, nullptr, select_monitor,
+                             reinterpret_cast<LPARAM>(&selection)) && !selection.found) {
         throw win32_error("EnumDisplayMonitors");
     }
-    if (output_index >= monitors.size()) {
-        throw std::runtime_error("GDI display output index is out of range");
+    if (!selection.found) {
+        throw std::runtime_error(physical_source.empty() ? "GDI display output index is out of range" :
+                                                           "selected physical display has no attached GDI monitor");
     }
 
-    const auto& selected = monitors[output_index];
-    left_ = selected.rectangle.left;
-    top_ = selected.rectangle.top;
-    width_ = static_cast<std::uint32_t>(selected.rectangle.right - selected.rectangle.left);
-    height_ = static_cast<std::uint32_t>(selected.rectangle.bottom - selected.rectangle.top);
-    device_name_ = selected.device_name;
-    if (width_ == 0 || height_ == 0) {
+    const RECT& rectangle = selection.selected.rcMonitor;
+    if (rectangle.right <= rectangle.left || rectangle.bottom <= rectangle.top) {
         throw std::runtime_error("selected GDI display has invalid dimensions");
     }
-
+    device_name_ = selection.selected.szDevice;
+    left_ = rectangle.left;
+    top_ = rectangle.top;
+    width_ = static_cast<std::uint32_t>(rectangle.right - rectangle.left);
+    height_ = static_cast<std::uint32_t>(rectangle.bottom - rectangle.top);
 }
 
 void GdiCapture::create_resources() {
@@ -101,12 +116,13 @@ void GdiCapture::release_resources() noexcept {
 void GdiCapture::reset_device() {
     desktop_thread_.run([&](InputDesktopThread::State) {
         release_resources();
+        if (!physical_monitor_path_.empty()) resolve_output(0);
         recovered_ = true;
     });
 }
 
-bool GdiCapture::acquire(std::chrono::milliseconds) {
-    bool acquired = false;
+CaptureResult GdiCapture::acquire_frame(std::chrono::milliseconds) {
+    CaptureResult result = CaptureResult::Unavailable;
     desktop_thread_.run([&](InputDesktopThread::State state) {
         if (desktop_generation_ != state.generation || !state.available) {
             release_resources();
@@ -121,7 +137,7 @@ bool GdiCapture::acquire(std::chrono::milliseconds) {
             }
             if (cursor_compositing_enabled_) draw_cursor();
             GdiFlush();
-            acquired = true;
+            result = CaptureResult::Frame;
             warning_shown_ = false;
         } catch (const std::exception& error) {
             release_resources();
@@ -129,7 +145,8 @@ bool GdiCapture::acquire(std::chrono::milliseconds) {
             warning_shown_ = true;
         }
     });
-    return acquired;
+    // BitBlt reads even a static screen; GDI never reports NoFrame.
+    return result;
 }
 
 void GdiCapture::draw_cursor() {
