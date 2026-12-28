@@ -61,6 +61,7 @@ interface PerformanceStats {
   requestedBitrateMbps: number;
   hostBitrateMbps: number | null;
   pacingBitrateMbps: number | null;
+  hostEncodeMs: number | null;
   bitrateMbps: number;
   dataRateKBps: number;
   lostPackets: number;
@@ -130,6 +131,7 @@ const performanceStats = reactive<PerformanceStats>({
   requestedBitrateMbps: 0,
   hostBitrateMbps: null,
   pacingBitrateMbps: null,
+  hostEncodeMs: null,
   bitrateMbps: 0,
   dataRateKBps: 0,
   lostPackets: 0,
@@ -415,6 +417,7 @@ function leaveRemoteMode() {
     requestedBitrateMbps: 0,
     hostBitrateMbps: null,
     pacingBitrateMbps: null,
+    hostEncodeMs: null,
     bitrateMbps: 0,
     dataRateKBps: 0,
     lostPackets: 0,
@@ -624,10 +627,12 @@ async function connect(inviteOverride?: string) {
           `${rate} · ${stream.codec}`;
       },
       onStreamStatus: (streamStatus: {
-        mediaBitrateBps: number; pacingBitrateBps: number;
+        mediaBitrateBps: number; pacingBitrateBps: number; encodeTimeUs: number | null;
       }) => {
         performanceStats.hostBitrateMbps = streamStatus.mediaBitrateBps / 1_000_000;
         performanceStats.pacingBitrateMbps = streamStatus.pacingBitrateBps / 1_000_000;
+        performanceStats.hostEncodeMs = streamStatus.encodeTimeUs === null ? null :
+          streamStatus.encodeTimeUs / 1_000;
       },
       onFrame: (frame: VideoFrame, _stream: StreamDescription,
         onPresented?: (presentedAt: number) => void) => {

@@ -17,6 +17,9 @@ constexpr std::uint32_t kVideoChunkMagic = 0x4B484356; // "VCHK"
 constexpr std::uint32_t kClockSyncMagic = 0x4B4C4343; // "CCLK"
 constexpr std::uint32_t kCursorStateMagic = 0x53525543; // "CURS"
 constexpr std::uint16_t kVersion = 11;
+// v12 is a per-feature wire version. The bootstrap and ordinary control frames stay at v11.
+constexpr std::uint16_t kStreamStatusV12Version = 12;
+constexpr char kStreamStatusV12Attribute[] = "x-remoe-stream-status:12";
 constexpr std::uint32_t kCodecAv1 = 0x31305641;   // "AV01"
 constexpr std::uint32_t kCodecH264 = 0x34363248;  // "H264"
 constexpr std::size_t kMaxClipboardTextSize = 1024 * 1024;
@@ -129,6 +132,14 @@ struct StreamStatus {
     std::uint64_t pacing_bitrate_bps = 0;
 };
 
+// Sent only after the offer and answer both advertise the SDP attribute above.
+struct StreamStatusV12 {
+    StreamStatus base{kStreamStatusMagic, kStreamStatusV12Version, sizeof(StreamStatusV12)};
+    // Mean wall time spent in successful encoder calls this reporting interval.
+    // Zero means no sample (also used for the first rate report).
+    std::uint32_t encode_time_us = 0;
+};
+
 // Optional host-to-client system cursor state, advertised with
 // kClientCursorState. Coordinates are normalized to the captured output.
 struct CursorState {
@@ -226,6 +237,8 @@ static_assert(sizeof(ClientConfig) == 36);
 static_assert(sizeof(StreamHeader) == 44);
 static_assert(sizeof(StreamReady) == 8);
 static_assert(sizeof(StreamStatus) == 20);
+static_assert(sizeof(StreamStatusV12) == 24);
+static_assert(offsetof(StreamStatusV12, encode_time_us) == 20);
 static_assert(sizeof(CursorState) == 24);
 static_assert(sizeof(VideoChunkHeader) == 36);
 static_assert(sizeof(ClockSyncRequest) == 24);

@@ -1,4 +1,5 @@
 #include "webrtc_transport.h"
+#include "stream_status.h"
 
 #include <array>
 #include <chrono>
@@ -165,6 +166,11 @@ bool pump_until(SharedState& state, remoe::WebRtcTransport& offerer,
                 const auto pos = event.value.find("a=x-remoe-repair:1");
                 if (pos != std::string::npos)
                     event.value.erase(pos, event.value.find('\n', pos) + 1 - pos);
+                const auto status = event.value.find("a=x-remoe-stream-status:12");
+                if (status != std::string::npos) {
+                    if (!event.from_offerer) throw std::runtime_error("Unexpected v12 echo to a legacy client");
+                    event.value.erase(status, event.value.find('\n', status) + 1 - status);
+                }
             }
             destination.set_remote_description(event.value, event.metadata);
         } else {
@@ -172,6 +178,43 @@ bool pump_until(SharedState& state, remoe::WebRtcTransport& offerer,
         }
     }
     return false;
+}
+
+void check_stream_status(SharedState& state, remoe::WebRtcTransport& offerer,
+                         remoe::WebRtcTransport& answerer, bool upgraded) {
+    if (offerer.has_stream_status_v12() != upgraded || answerer.has_stream_status_v12() != upgraded)
+        throw std::runtime_error("Unexpected per-session stream status capability");
+    // Actual control-channel serialization from the same method the Host uses.
+    std::vector<std::uint8_t> expected = {
+        0x52, 0x4d, 0x53, 0x54, 11, 0, 20, 0, 4, 3, 2, 1,
+        8, 7, 6, 5, 4, 3, 2, 1,
+    };
+    if (upgraded) {
+        expected[4] = 12;
+        expected[6] = 24;
+        expected.insert(expected.end(), {0xd2, 0x04, 0, 0});
+    }
+    if (!answerer.send_stream_status(0x01020304, 0x0102030405060708ULL, 1234) ||
+        !pump_until(state, offerer, answerer, std::chrono::steady_clock::now() + 5s, [&] {
+            return state.offerer_binary == expected;
+        })) throw std::runtime_error("Wrong stream status bytes on the control channel");
+
+    const auto decoded = remoe::protocol::decode_stream_status(expected, upgraded);
+    if (!decoded || decoded->rate.media_bitrate_bps != 0x01020304 ||
+        decoded->rate.pacing_bitrate_bps != 0x0102030405060708ULL ||
+        decoded->encode_time_us != (upgraded ? 1234u : 0u))
+        throw std::runtime_error("Failed to decode delivered stream status");
+    if (upgraded) {
+        if (remoe::protocol::decode_stream_status(expected, false))
+            throw std::runtime_error("Accepted unnegotiated v12 stream status");
+        expected[4] = 11; // Historical custom Host sends a v11 header and a 4-byte tail.
+        if (const auto custom = remoe::protocol::decode_stream_status(expected, false);
+            !custom || custom->encode_time_us != 1234u)
+            throw std::runtime_error("Failed to read historical custom status");
+        expected[6] = 20;
+        if (remoe::protocol::decode_stream_status(expected, true))
+            throw std::runtime_error("Accepted mismatched stream status size");
+    }
 }
 
 } // namespace
@@ -259,6 +302,7 @@ int main() {
             std::cerr << "Timed out delivering DataChannel messages\n";
             return 1;
         }
+        check_stream_status(state, offerer, answerer, true);
 
         // Fixed-quality screen content can produce an access unit larger than
         // the pacer's nominal byte budget. It must be admitted as one complete
@@ -338,6 +382,7 @@ int main() {
             return 1;
         }
         if (av1_answerer.has_video_repair() || av1_offerer.has_video_repair()) return 1;
+        check_stream_status(av1_state, av1_offerer, av1_answerer, false);
         if (!av1_answerer.configure_video_pacing(10'000'000)) {
             std::cerr << "AV1 sender rejected RTP pacing setup\n";
             return 1;
