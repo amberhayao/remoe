@@ -15,6 +15,8 @@
 namespace remoe {
 constexpr std::uint32_t kFileClipboardMagic = 0x504C4346; // FCLP, little endian
 constexpr std::uint64_t kMaxClipboardFileSize = 64ull * 1024 * 1024;
+constexpr std::uint64_t kMaxClipboardSessionBytes = 256ull * 1024 * 1024;
+constexpr std::uint32_t kMaxClipboardSessionFiles = 256;
 constexpr std::size_t kClipboardFileChunk = 16 * 1024;
 constexpr std::size_t kClipboardFileQueueLimit = 256 * 1024;
 constexpr auto kClipboardFileActivePoll = std::chrono::milliseconds(2);

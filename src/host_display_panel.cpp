@@ -102,6 +102,8 @@ private:
             selection_->send_system_audio = IsDlgButtonChecked(dialog_, IDC_HOST_SYSTEM_AUDIO) == BST_CHECKED;
             if (IsDlgButtonChecked(dialog_, IDC_HOST_FILES_CONFIRM) == BST_CHECKED) {
                 selection_->file_clipboard_mode = HostFileClipboardMode::ConfirmEach;
+            } else if (IsDlgButtonChecked(dialog_, IDC_HOST_FILES_INBOX) == BST_CHECKED) {
+                selection_->file_clipboard_mode = HostFileClipboardMode::ConfirmIntoInbox;
             } else if (IsDlgButtonChecked(dialog_, IDC_HOST_FILES_AUTO) == BST_CHECKED) {
                 selection_->file_clipboard_mode = HostFileClipboardMode::Automatic;
             }
@@ -116,7 +118,7 @@ private:
         if (message == WM_INITDIALOG) {
             CheckRadioButton(dialog_, IDC_HOST_DISPLAY_AUTO, IDC_HOST_DISPLAY_VIRTUAL, initial_mode_);
             CheckDlgButton(dialog_, IDC_HOST_CLIP_HISTORY, initial_history_ ? BST_CHECKED : BST_UNCHECKED);
-            CheckRadioButton(dialog_, IDC_HOST_FILES_OFF, IDC_HOST_FILES_AUTO, IDC_HOST_FILES_OFF);
+            CheckRadioButton(dialog_, IDC_HOST_FILES_OFF, IDC_HOST_FILES_INBOX, IDC_HOST_FILES_OFF);
             SetDlgItemTextW(dialog_, IDC_HOST_VDD_DEVICE, vdd_device_.c_str());
             update_controls();
             if (initial_display_) refresh_displays(initial_display_);

@@ -72,5 +72,42 @@ int main() {
     ingest(box, packet(3, 6, 0, 0), now);
     const auto before_cancel = box.revision();
     check(box.reject().has_value() && !box.approve(before_cancel, now), "local reject invalidates the approved view");
+
+    using Mode = HostFileClipboardMode;
+    check(!confirms_files(Mode::Disabled) && !confirms_files(Mode::Automatic) &&
+          confirms_files(Mode::ConfirmEach) && confirms_files(Mode::ConfirmIntoInbox), "interactive modes only");
+    ingest(box, begin, now);
+    check(receive_prompt(Mode::ConfirmIntoInbox, box.pending(), true) == ReceivePrompt::Receiving,
+          "an unfinished offer cannot turn F9 into a clipboard action");
+    ingest(box, packet(2, 1, 3, 0, "abc"), now);
+    ingest(box, packet(3, 1, 3, 3), now);
+    check(receive_prompt(Mode::ConfirmEach, box.pending(), false) == ReceivePrompt::ConfirmCopy,
+          "the legacy confirmation still selects copy");
+    check(receive_prompt(Mode::ConfirmIntoInbox, box.pending(), false) == ReceivePrompt::ConfirmSave,
+          "the first Inbox confirmation selects save, not copy");
+    const auto shown = box.revision();
+    check(box.approve(shown, now).has_value(), "the Inbox saves only an approved completed file");
+    check(receive_prompt(Mode::ConfirmIntoInbox, box.pending(), false) == ReceivePrompt::None,
+          "failed save or cleared session does not offer copy");
+    check(receive_prompt(Mode::ConfirmIntoInbox, box.pending(), true) == ReceivePrompt::CopySaved &&
+          receive_prompt(Mode::ConfirmEach, box.pending(), true) == ReceivePrompt::None,
+          "a separate clipboard action is available only for a saved Inbox file");
+    check(receive_prompt(Mode::Disabled, nullptr, true) == ReceivePrompt::None &&
+          receive_prompt(Mode::Automatic, nullptr, true) == ReceivePrompt::None,
+          "other modes never expose the Inbox copy prompt");
+
+    InboxQuota bytes;
+    check(!bytes.allows(kMaxClipboardFileSize + 1), "Inbox retains the single-file size limit");
+    for (std::uint64_t used = 0; used < kMaxClipboardSessionBytes; used += kMaxClipboardFileSize) {
+        check(bytes.allows(kMaxClipboardFileSize), "full-size file up to the session limit");
+        bytes.store(kMaxClipboardFileSize);
+    }
+    check(!bytes.allows(1) && bytes.allows(0), "the inclusive byte budget rejects an additional byte");
+    InboxQuota count;
+    for (std::uint32_t i = 0; i < kMaxClipboardSessionFiles; ++i) {
+        check(count.allows(0), "zero-sized files count toward the session limit");
+        count.store(0);
+    }
+    check(!count.allows(0), "the session file count is capped even for empty files");
     return ok ? 0 : 1;
 }

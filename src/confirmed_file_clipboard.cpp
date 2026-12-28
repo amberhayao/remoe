@@ -1,5 +1,5 @@
 #include "confirmed_file_clipboard.h"
-#include "confirmed_file_clipboard_model.h"
+#include "confirmed_file_inbox.h"
 
 #include <cfgmgr32.h>
 #include <setupapi.h>
@@ -11,6 +11,7 @@
 namespace remoe {
 namespace {
 using confirmed_file::Clock;
+using confirmed_file::ReceivePrompt;
 constexpr wchar_t kWindowClass[] = L"RemoeConfirmedFileClipboard";
 constexpr std::size_t kMaxQueuedPackets = 128;
 
@@ -183,8 +184,8 @@ std::wstring display_name(std::string_view utf8) {
 class ConfirmedFileWorker {
 public:
     ConfirmedFileWorker(ConfirmedFileClipboard& owner, std::stop_token stop,
-        const ConfirmedFileClipboard::Callbacks& cb, const FileClipboardLog& log)
-        : owner_(owner), stop_(stop), cb_(cb), log_(log), transfer_(log) {}
+        HostFileClipboardMode mode, const ConfirmedFileClipboard::Callbacks& cb, const FileClipboardLog& log)
+        : owner_(owner), stop_(stop), mode_(mode), cb_(cb), log_(log), transfer_(log) {}
 
     ~ConfirmedFileWorker() {
         if (raw_registered_) {
@@ -207,6 +208,10 @@ public:
             } else {
                 // Drop pending confirmation and file data on leaving the local desktop.
                 (void)inbox_.reject();
+                if (saved_) {
+                    saved_.reset();
+                    notice_ = L"File remains in the Inbox. The clipboard action was cleared.";
+                }
                 source_.reset();
                 transfer_.cancel_receive();
                 transfer_.cancel_send();
@@ -231,6 +236,8 @@ public:
 private:
     bool live() const { return !stop_.stop_requested() && !owner_.closed_ && cb_.connected(); }
     bool can_transfer() const { return live() && local_desktop(); }
+    bool can_confirm() const { return can_transfer() && GetForegroundWindow() == window_; }
+    ReceivePrompt receive_prompt() const { return confirmed_file::receive_prompt(mode_, inbox_.pending(), saved_.has_value()); }
 
     bool open() {
         WNDCLASSW cls{};
@@ -303,7 +310,7 @@ private:
         (void)cb_.send(make_file_clipboard_message(header));
     }
 
-    bool save(const confirmed_file::PendingFile& item) {
+    bool save_and_publish(const confirmed_file::PendingFile& item) {
         if (!can_transfer() || GetClipboardSequenceNumber() != item.sequence) return false;
         auto h = item.header;
         h.kind = 1; h.offset = 0;
@@ -323,12 +330,52 @@ private:
         return path && can_transfer() && cb_.publish(*path, item.header, item.sequence);
     }
 
+    void save_in_inbox(const confirmed_file::PendingFile& item) {
+        if (!inbox_quota_.allows(item.header.size)) {
+            result(item.header, false);
+            notice_ = L"Could not save the file: session Inbox quota reached.";
+            return;
+        }
+        auto saved = confirmed_file::save_inbox_file(local_app_data(), item, [this] { return can_confirm(); });
+        if (!saved) {
+            result(item.header, false);
+            notice_ = L"Could not save the file to the Inbox. Check its availability, name and free space.";
+            return;
+        }
+        inbox_quota_.store(item.header.size);
+        if (saved_) result(saved_->header, false); // Only the last saved item can be copied from this panel.
+        saved_ = std::move(saved);
+        // The existing FCLP success receipt means published, not merely saved.
+        notice_ = L"File saved in the Inbox. Verify untrusted files before opening.";
+    }
+
+    void publish_from_inbox() {
+        if (!saved_ || !can_confirm()) return;
+        const auto sequence = GetClipboardSequenceNumber();
+        const auto header = saved_->header;
+        if (!confirmed_file::with_inbox_file(local_app_data(), *saved_, [&](const std::wstring& path) {
+                return can_confirm() && cb_.publish(path, header, sequence);
+            })) {
+            notice_ = L"Could not copy the file. The saved file was not deleted.";
+            return;
+        }
+        saved_.reset();
+        result(header, true);
+        notice_ = L"File copied to the Windows file clipboard. Verify it before opening.";
+    }
+
     void act(USHORT key) {
         const auto now = Clock::now();
         if (key == VK_F10) {
             if (transfer_.sending()) transfer_.cancel_send();
             else if (source_) source_.reset();
             else if (const auto rejected = inbox_.reject()) result(*rejected, false);
+            else if (saved_) {
+                result(saved_->header, false);
+                saved_.reset();
+                notice_ = L"File remains in the Inbox. Copy to clipboard cancelled.";
+                return;
+            }
             notice_ = L"File operation cancelled.";
         } else if (key == VK_F8 && !transfer_.sending() && !inbox_.pending()) {
             source_ = stage_source(log_);
@@ -343,8 +390,12 @@ private:
             notice_ = transfer_.sending() ? L"" : L"The selected file could not be opened.";
             if (!transfer_.sending()) source_.reset();
         } else if (key == VK_F9 && !transfer_.sending()) {
+            const auto prompt = receive_prompt();
+            if (prompt == ReceivePrompt::CopySaved) { publish_from_inbox(); return; }
+            if (prompt != ReceivePrompt::ConfirmCopy && prompt != ReceivePrompt::ConfirmSave) return;
             if (auto item = inbox_.approve(armed_revision_, now)) {
-                const bool accepted = save(*item);
+                if (prompt == ReceivePrompt::ConfirmSave) { save_in_inbox(*item); return; }
+                const bool accepted = save_and_publish(*item);
                 result(item->header, accepted);
                 notice_ = accepted ? L"File copied to the Windows file clipboard. Verify it before opening." :
                     L"Could not publish the file (clipboard changed, or transfer unavailable).";
@@ -373,7 +424,12 @@ private:
                 (void)transfer_.receive(bytes);
                 continue;
             }
-            inbox_.ingest(*frame, h.kind == 1 ? GetClipboardSequenceNumber() : 0, Clock::now());
+            if (h.kind == 4 && frame->payload.empty() && saved_ && h.id == saved_->header.id && h.size == saved_->header.size) {
+                saved_.reset();
+                notice_ = L"File remains in the Inbox. The peer cancelled the clipboard action.";
+            }
+            const DWORD sequence = h.kind == 1 && mode_ == HostFileClipboardMode::ConfirmEach ? GetClipboardSequenceNumber() : 0;
+            inbox_.ingest(*frame, sequence, Clock::now());
             if (h.kind == 3 && (!inbox_.pending() || !inbox_.pending()->complete ||
                 h.id != inbox_.pending()->header.id || h.size != inbox_.pending()->header.size)) result(h, false);
         }
@@ -392,14 +448,25 @@ private:
         std::wstring text = L"Focus this window and use a local USB or PS/2 keyboard.\r\n"
             L"Outbox: %LOCALAPPDATA%\\RemoeFileTransfer\\Outbox\r\n"
             L"F8: inspect the copied Outbox file.  F10: decline or cancel.\r\n\r\n";
+        if (mode_ == HostFileClipboardMode::ConfirmIntoInbox) {
+            text += L"Inbox: %LOCALAPPDATA%\\" + std::wstring(confirmed_file::kInboxRoot) + L"\\" +
+                confirmed_file::kInboxName + L"\r\n\r\n";
+        }
         if (transfer_.sending()) text += L"Sending the confirmed file...";
         else if (source_) text += L"F9: send this file to the connected peer:\r\n" + display_name(source_->name) +
             L" (" + std::to_wstring(source_->size) + L" bytes)";
         else if (const auto* pending = inbox_.pending()) {
-            if (pending->complete) text += L"F9: accept and replace the Windows file clipboard with:\r\n";
-            else text += L"Waiting for the incoming file before asking for approval:\r\n";
+            switch (receive_prompt()) {
+            case ReceivePrompt::ConfirmCopy: text += L"F9: accept and replace the Windows file clipboard with:\r\n"; break;
+            case ReceivePrompt::ConfirmSave: text += L"F9: save to the Inbox. Existing files are not overwritten:\r\n"; break;
+            default: text += L"Waiting for the incoming file before asking for approval:\r\n"; break;
+            }
             text += display_name(pending->name) + L" (" + std::to_wstring(pending->header.size) + L" bytes)";
-        } else text += notice_;
+        } else {
+            text += notice_;
+            if (receive_prompt() == ReceivePrompt::CopySaved)
+                text += L"\r\nF9: replace the Windows file clipboard with this saved file (optional):\r\n" + display_name(saved_->name);
+        }
         if (text == displayed_ && rendered_revision_ == inbox_.revision()) return false;
         // Key-down on one displayed item can never approve its replacement.
         armed_key_ = 0;
@@ -411,10 +478,13 @@ private:
 
     ConfirmedFileClipboard& owner_;
     std::stop_token stop_;
+    const HostFileClipboardMode mode_;
     const ConfirmedFileClipboard::Callbacks& cb_;
     const FileClipboardLog& log_;
     FileClipboardTransfer transfer_;
     confirmed_file::Inbox inbox_;
+    confirmed_file::InboxQuota inbox_quota_;
+    std::optional<confirmed_file::SavedInboxFile> saved_;
     std::optional<Source> source_;
     HWND window_ = nullptr, label_ = nullptr;
     bool owns_class_ = false, raw_registered_ = false;
@@ -438,9 +508,11 @@ void ConfirmedFileClipboard::enqueue(Packet packet) noexcept {
     } catch (...) { disconnect(); }
 }
 
-void ConfirmedFileClipboard::run(std::stop_token stop, const Callbacks& cb, const FileClipboardLog& log) noexcept {
+void ConfirmedFileClipboard::run(std::stop_token stop, HostFileClipboardMode mode, const Callbacks& cb,
+    const FileClipboardLog& log) noexcept {
     try {
-        ConfirmedFileWorker worker(*this, stop, cb, log);
+        if (!confirms_files(mode)) return;
+        ConfirmedFileWorker worker(*this, stop, mode, cb, log);
         worker.run();
     } catch (...) {
         log_file_clipboard(log, "confirmed_worker_failed");
