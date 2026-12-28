@@ -1132,7 +1132,7 @@ int run(const Options& options) {
         std::atomic_bool clipboard_enabled{false};
         std::atomic_bool file_clipboard_enabled{false};
 #if !defined(REMOE_GDI_CAPTURE_HOST)
-        const bool confirm_files = options.file_clipboard_mode == remoe::HostFileClipboardMode::ConfirmEach;
+        const bool confirm_files = remoe::confirms_files(options.file_clipboard_mode);
         std::atomic_bool confirmed_files_enabled{false};
         remoe::ConfirmedFileClipboard confirmed_files;
 #endif
@@ -1809,7 +1809,7 @@ int run(const Options& options) {
         if (confirmed_files_enabled) {
             const auto connected = [&] { return session_running && g_running && control_channel->is_open(); };
             confirmed_file_worker = std::jthread([&, connected](std::stop_token stop) {
-                confirmed_files.run(stop, {
+                confirmed_files.run(stop, options.file_clipboard_mode, {
                     connected,
                     [&](auto bytes) { return connected() && control_channel->send_binary(bytes); },
                     [&] { return control_channel->buffered_amount(); },

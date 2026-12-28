@@ -2,7 +2,7 @@
 #include "resource.h"
 #pragma code_page(65001)
 
-IDD_HOST_DISPLAY_PANEL DIALOGEX 0, 0, 300, 297
+IDD_HOST_DISPLAY_PANEL DIALOGEX 0, 0, 300, 312
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "remoe 主机 - 启动设置"
 FONT 9, "Segoe UI"
@@ -18,10 +18,11 @@ BEGIN
     CONTROL "记录电脑剪贴板历史（仅当前 Windows 用户）(&H)", IDC_HOST_CLIP_HISTORY, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 140, 276, 12
     LTEXT "无连接时也在本机记录普通文本；兼容客户端须主动请求。关闭不删除旧记录，不影响普通剪贴板同步。", -1, 12, 155, 276, 22
     CONTROL "文件剪贴板：关闭（默认）", IDC_HOST_FILES_OFF, "Button", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 12, 182, 276, 12
-    CONTROL "文件剪贴板：本地键盘逐件确认", IDC_HOST_FILES_CONFIRM, "Button", BS_AUTORADIOBUTTON, 12, 197, 276, 12
-    CONTROL "文件剪贴板：原有自动同步", IDC_HOST_FILES_AUTO, "Button", BS_AUTORADIOBUTTON, 12, 212, 276, 12
-    LTEXT "仅本次启动。自动同步时，已启用文件的对端可能收到复制到此电脑剪贴板的文件。", -1, 12, 227, 276, 22, WS_GROUP
-    CONTROL "共享电脑声音（仅本次主机运行）(&O)", IDC_HOST_SYSTEM_AUDIO, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 252, 276, 12
-    DEFPUSHBUTTON "启动主机(&S)", IDOK, 178, 274, 53, 14
-    PUSHBUTTON "取消", IDCANCEL, 236, 274, 52, 14
+    CONTROL "文件剪贴板：本地键盘逐件确认后复制", IDC_HOST_FILES_CONFIRM, "Button", BS_AUTORADIOBUTTON, 12, 197, 276, 12
+    CONTROL "文件剪贴板：本地键盘逐件保存，另行复制", IDC_HOST_FILES_INBOX, "Button", BS_AUTORADIOBUTTON, 12, 212, 276, 12
+    CONTROL "文件剪贴板：原有自动同步", IDC_HOST_FILES_AUTO, "Button", BS_AUTORADIOBUTTON, 12, 227, 276, 12
+    LTEXT "仅本次启动。自动同步时，已启用文件的对端可能收到复制到此电脑剪贴板的文件。", -1, 12, 242, 276, 22, WS_GROUP
+    CONTROL "共享电脑声音（仅本次主机运行）(&O)", IDC_HOST_SYSTEM_AUDIO, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 267, 276, 12
+    DEFPUSHBUTTON "启动主机(&S)", IDOK, 178, 289, 53, 14
+    PUSHBUTTON "取消", IDCANCEL, 236, 289, 52, 14
 END

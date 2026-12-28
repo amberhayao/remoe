@@ -271,6 +271,7 @@ add_remoe_hardware_host(remoe_host
     src/host_display_panel.h
     src/host_display_panel.rc
     src/confirmed_file_clipboard.cpp
+    src/confirmed_file_inbox.cpp
     src/desktop_capture.cpp
     src/desktop_capture.h
     src/video_encoder.cpp)

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "file_clipboard.h"
+#include "confirmed_file_clipboard.h"
 
 #include <utility>
 
@@ -31,6 +31,30 @@ struct PendingFile {
     DWORD sequence;
     Clock::time_point deadline;
     bool complete = false;
+};
+
+enum class ReceivePrompt { None, Receiving, ConfirmCopy, ConfirmSave, CopySaved };
+
+inline ReceivePrompt receive_prompt(HostFileClipboardMode mode, const PendingFile* pending, bool saved) noexcept {
+    if (!confirms_files(mode)) return ReceivePrompt::None;
+    if (pending) {
+        if (!pending->complete) return ReceivePrompt::Receiving;
+        return mode == HostFileClipboardMode::ConfirmIntoInbox ? ReceivePrompt::ConfirmSave : ReceivePrompt::ConfirmCopy;
+    }
+    return mode == HostFileClipboardMode::ConfirmIntoInbox && saved ? ReceivePrompt::CopySaved : ReceivePrompt::None;
+}
+
+class InboxQuota {
+public:
+    bool allows(std::uint64_t size) const noexcept {
+        return size <= kMaxClipboardFileSize && files_ < kMaxClipboardSessionFiles &&
+            size <= kMaxClipboardSessionBytes - bytes_;
+    }
+    void store(std::uint64_t size) noexcept { if (allows(size)) { ++files_; bytes_ += size; } }
+
+private:
+    std::uint64_t bytes_ = 0;
+    std::uint32_t files_ = 0;
 };
 
 // FCLP does not wait at Begin. Keep one validated file in RAM until the

@@ -9,7 +9,11 @@
 
 namespace remoe {
 
-enum class HostFileClipboardMode { Disabled, ConfirmEach, Automatic };
+enum class HostFileClipboardMode { Disabled, ConfirmEach, Automatic, ConfirmIntoInbox };
+
+constexpr bool confirms_files(HostFileClipboardMode mode) noexcept {
+    return mode == HostFileClipboardMode::ConfirmEach || mode == HostFileClipboardMode::ConfirmIntoInbox;
+}
 
 // One object per foreground control connection. Network callbacks only pass
 // owned packets into a bounded inbox. All local UI and file I/O run on run().
@@ -25,7 +29,8 @@ public:
 
     void enqueue(Packet packet) noexcept;
     void disconnect() noexcept { closed_ = true; }
-    void run(std::stop_token stop, const Callbacks& callbacks, const FileClipboardLog& log) noexcept;
+    void run(std::stop_token stop, HostFileClipboardMode mode, const Callbacks& callbacks,
+        const FileClipboardLog& log) noexcept;
 
 private:
     friend class ConfirmedFileWorker;
