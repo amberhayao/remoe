@@ -18,6 +18,8 @@ namespace {
 
 constexpr UINT_PTR kTitleTimer = 1;
 constexpr UINT kDownload = 4100;
+constexpr UINT kReconnect = WM_APP + 1;
+constexpr UINT kFirstFrame = WM_APP + 2;
 
 void check_hr(HRESULT hr, const char* operation) {
     if (FAILED(hr)) {
@@ -309,6 +311,53 @@ void VideoWindow::request_close() noexcept {
     if (window_) PostMessageW(window_, WM_CLOSE, 0, 0);
 }
 
+void VideoWindow::request_reconnect() noexcept {
+    if (running_) PostMessageW(window_, kReconnect, 0, 0);
+}
+
+void VideoWindow::notify_first_frame() noexcept {
+    if (running_) PostMessageW(window_, kFirstFrame, 0, 0);
+}
+
+void VideoWindow::detach_session() noexcept {
+    input_callback_ = {};
+    download_callback_ = {};
+    pressed_keys_.clear();
+    pressed_buttons_.clear();
+    if (GetCapture() == window_) ReleaseCapture();
+}
+
+bool VideoWindow::wait_for_reconnect(DWORD milliseconds) {
+    const auto deadline = GetTickCount64() + milliseconds;
+    while (reconnect_requested_) {
+        MSG msg{};
+        while (reconnect_requested_ && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                reconnect_requested_ = false;
+                return false;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        const auto now = GetTickCount64();
+        if (!reconnect_requested_ || now >= deadline) break;
+        if (MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(deadline - now),
+                                        QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED)
+            throw std::runtime_error("Failed to process messages during reconnect");
+    }
+    return reconnect_requested_;
+}
+
+void VideoWindow::resume_playback() {
+    reconnect_requested_ = false;
+    waiting_for_frame_ = true;
+    input_sequence_ = 0;
+    update_transfer_statistics(0, 0);
+    update_frame_age(0);
+    running_ = true;
+    SetWindowTextW(window_, L"remoe client | 已重新连接，等待画面…");
+}
+
 void VideoWindow::set_input_callback(
     std::function<bool(const protocol::InputEvent&)> callback) {
     input_callback_ = std::move(callback);
@@ -398,6 +447,10 @@ void VideoWindow::update_transfer_statistics(double video_mbps,
 }
 
 void VideoWindow::set_download_callback(std::function<std::wstring(HWND, bool)> callback) {
+    if (GetMenu(window_)) {
+        download_callback_ = std::move(callback);
+        return;
+    }
     const HMENU menu = CreateMenu();
     if (!menu || !AppendMenuW(menu, MF_STRING, kDownload, L"从服务端下载文件…") || !SetMenu(window_, menu)) {
         if (menu) DestroyMenu(menu);
@@ -408,7 +461,7 @@ void VideoWindow::set_download_callback(std::function<std::wstring(HWND, bool)> 
 }
 
 void VideoWindow::refresh_download(bool clicked) {
-    if (!download_callback_ || !running_) return;
+    if (!download_callback_ || !running_ || waiting_for_frame_) return;
     if (clicked) release_local_inputs();
     auto label = download_callback_(window_, clicked);
     if (running_ && label != download_label_) {
@@ -419,7 +472,7 @@ void VideoWindow::refresh_download(bool clicked) {
 }
 
 void VideoWindow::refresh_title() noexcept {
-    if (!running_ || !window_) return;
+    if (!running_ || !window_ || waiting_for_frame_) return;
     wchar_t mode[144]{};
     if (weak_network_) {
         const auto target_bps = host_target_bps_.load();
@@ -471,7 +524,10 @@ LRESULT CALLBACK VideoWindow::window_proc(HWND window, UINT message, WPARAM wpar
         return 0;
     }
     if (message == WM_DESTROY) {
-        if (self) self->running_ = false;
+        if (self) {
+            self->running_ = false;
+            self->reconnect_requested_ = false;
+        }
         // This is one playback session, not the owner thread/process lifetime.
         // MSVC std::async can reuse this thread: a queued WM_QUIT would instantly
         // terminate the next session after it successfully received its header.
@@ -483,7 +539,26 @@ LRESULT CALLBACK VideoWindow::window_proc(HWND window, UINT message, WPARAM wpar
     }
     if (message == WM_ERASEBKGND) return 1;
     if (self) {
-        if (static_cast<std::uintptr_t>(GetMessageExtraInfo()) ==
+        if (message == kReconnect && self->running_) {
+            self->running_ = false;
+            self->reconnect_requested_ = true;
+            self->loop_exit_reason_ = "direct transport lost";
+            SetWindowTextW(window, L"remoe client | 连接中断，正在重连…");
+            if (const auto menu = GetMenu(window)) {
+                ModifyMenuW(menu, kDownload, MF_BYCOMMAND | MF_STRING | MF_GRAYED, kDownload, L"正在重连…");
+                self->download_label_.clear();
+                DrawMenuBar(window);
+            }
+            return 0;
+        }
+        if (message == kFirstFrame && self->running_ && self->waiting_for_frame_) {
+            self->waiting_for_frame_ = false;
+            self->refresh_title();
+            self->refresh_download(false);
+            return 0;
+        }
+        if (!self->running_ || self->waiting_for_frame_ ||
+            static_cast<std::uintptr_t>(GetMessageExtraInfo()) ==
             protocol::kInjectedInputMarker) {
             switch (message) {
             case WM_MOUSEMOVE:

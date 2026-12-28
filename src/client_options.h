@@ -4,6 +4,7 @@
 #include "video_preferences.h"
 #include "webrtc_transport.h"
 
+#include <chrono>
 #include <optional>
 #include <span>
 #include <string>
@@ -30,7 +31,7 @@ std::optional<ClientOptions> parse_client_options(std::span<const char* const> a
 VideoPreferences session_video_preferences(VideoPreferences preferences, ClientVideoMode mode) noexcept;
 protocol::ClientConfig make_client_config(const ClientOptions& options);
 std::unique_ptr<WebRtcTransport> connect_client_transport(const ClientOptions& options,
-                                                         WebRtcTransport::Callbacks callbacks);
+    WebRtcTransport::Callbacks callbacks, std::chrono::milliseconds timeout = std::chrono::seconds(15));
 
 struct ClientHostRate {
     std::uint32_t last_target_bps = 0;

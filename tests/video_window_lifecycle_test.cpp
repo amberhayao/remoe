@@ -62,6 +62,50 @@ int main() {
             SendMessageW(hwnd, WM_TIMER, 1, 0);
             if (clicks != 1) throw std::runtime_error("Download menu command not dispatched exactly once");
         }
+        // The old worker disappears after a console session switch. Keep the
+        // same HWND, discard pending input and wait for the new desktop frame.
+        {
+            auto window = remoe::VideoWindowLifecycleTest::create();
+            const HWND hwnd = remoe::VideoWindowLifecycleTest::hwnd(*window);
+            int old_events = 0, new_events = 0, downloads = 0;
+            window->set_input_callback([&](const auto&) { ++old_events; return true; });
+            window->set_download_callback([](HWND, bool) { return L"old transfer"; });
+            const auto menu = GetMenu(hwnd);
+            const UINT command = GetMenuItemID(menu, 0);
+            SendMessageW(hwnd, WM_KEYDOWN, 'A', 0x1e0001);
+            window->request_reconnect();
+            if (window->message_loop() || !window->reconnect_requested() || !IsWindow(hwnd))
+                throw std::runtime_error("Transport loss destroyed the playback window");
+            window->detach_session();
+            PostMessageW(hwnd, WM_KEYDOWN, 'B', 0x300001);
+            if (!window->wait_for_reconnect(10)) throw std::runtime_error("Reconnect cancelled unexpectedly");
+            window->set_input_callback([&](const auto&) { ++new_events; return true; });
+            window->set_download_callback([&](HWND, bool clicked) {
+                if (clicked) ++downloads;
+                return L"new transfer";
+            });
+            window->resume_playback();
+            SendMessageW(hwnd, WM_KEYDOWN, 'C', 0x2e0001);
+            SendMessageW(hwnd, WM_COMMAND, command, 0);
+            window->notify_first_frame();
+            PostMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+            PostMessageW(hwnd, WM_COMMAND, command, 0);
+            PostMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(150, 90));
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            if (GetMenu(hwnd) != menu || window->message_loop() || window->reconnect_requested() ||
+                IsWindow(hwnd) || old_events != 1 || new_events != 1 || downloads != 1)
+                throw std::runtime_error("Reconnect leaked input, lost callbacks or ignored local close");
+            assert_no_quit();
+        }
+        {
+            auto window = remoe::VideoWindowLifecycleTest::create();
+            const HWND hwnd = remoe::VideoWindowLifecycleTest::hwnd(*window);
+            window->request_reconnect();
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            if (window->message_loop() || window->wait_for_reconnect(1000) || IsWindow(hwnd))
+                throw std::runtime_error("Closing during retry failed to cancel reconnect");
+            assert_no_quit();
+        }
         // A blocked network send must not keep the playback thread from
         // processing WM_CLOSE or delivering the final key release.
         {

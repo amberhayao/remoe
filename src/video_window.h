@@ -36,6 +36,13 @@ public:
     [[nodiscard]] const std::atomic_bool* running_flag() const noexcept { return &running_; }
     void stop() noexcept { running_ = false; }
     void request_close() noexcept;
+    void request_reconnect() noexcept;
+    void notify_first_frame() noexcept;
+    // Owner thread only. Keep the HWND and swap chain across Host worker changes.
+    [[nodiscard]] bool reconnect_requested() const noexcept { return reconnect_requested_; }
+    bool wait_for_reconnect(DWORD milliseconds);
+    void resume_playback();
+    void detach_session() noexcept;
     int message_loop();
     [[nodiscard]] const char* loop_exit_reason() const noexcept { return loop_exit_reason_; }
     void update_transfer_statistics(double video_mbps, double network_mb_per_second) noexcept;
@@ -70,6 +77,8 @@ private:
 
     HWND window_ = nullptr;
     std::atomic_bool running_{true};
+    bool reconnect_requested_ = false;
+    bool waiting_for_frame_ = false;
     const char* loop_exit_reason_ = "not started";
     const bool weak_network_ = false;
     std::atomic_bool rtp_received_{false};
