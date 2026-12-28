@@ -62,6 +62,7 @@ import top.ozaoza.remoe.input.RemoteCursorView
 import top.ozaoza.remoe.input.RemoteKeyPanels
 import top.ozaoza.remoe.input.RemoteStatsView
 import top.ozaoza.remoe.input.RemoteToolbar
+import top.ozaoza.remoe.input.ToolbarIcon
 import top.ozaoza.remoe.input.RemoteTouchController
 import top.ozaoza.remoe.input.RemoteKeyboardController
 import top.ozaoza.remoe.input.RemoteKeyboardView
@@ -265,7 +266,7 @@ class MainActivity : ComponentActivity() {
         keyboardButton = secondaryButton("键盘").apply {
             isFocusable = false
             setOnClickListener {
-                setRemoteMenuExpanded(false)
+                remoteToolbar.collapseAfterAction()
                 if (keyboardVisible) hideRemoteKeyboard() else showRemoteKeyboard()
             }
         }
@@ -275,20 +276,20 @@ class MainActivity : ComponentActivity() {
         }
         displayButton = action("屏幕") { showDisplayPicker() }.apply { visibility = View.GONE }
         remoteToolbar = RemoteToolbar(this, remoteMenuButton, listOf(
-            keyboardButton,
-            action("屏幕键盘") { openKeyPanel(shortcuts = false) },
-            action("快捷键") { openKeyPanel(shortcuts = true) },
-            touchModeButton,
+            keyboardButton.withIcon(ToolbarIcon.KEYBOARD),
+            action("屏幕键盘") { openKeyPanel(shortcuts = false) }.withIcon(ToolbarIcon.SCREEN_KEYBOARD),
+            action("快捷键") { openKeyPanel(shortcuts = true) }.withIcon(ToolbarIcon.SHORTCUTS),
+            touchModeButton.withIcon(ToolbarIcon.TOUCH),
             action("旋转画面") {
                 val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
                 val direction = if (landscape) RemoteOrientation.PORTRAIT else RemoteOrientation.LANDSCAPE
                 updateControls(controls.copy(orientation = direction))
-            },
-            action("适应窗口") { touchController?.fitViewport() },
-            action("手势与画面") { editControls() },
-            performanceButton,
-            action("工具栏设置") { remoteToolbar.showSettings() },
-            remoteStopButton,
+            }.withIcon(ToolbarIcon.ROTATE),
+            action("适应窗口") { touchController?.fitViewport() }.withIcon(ToolbarIcon.FIT),
+            action("手势与画面") { editControls() }.withIcon(ToolbarIcon.CONTROLS),
+            performanceButton.withIcon(ToolbarIcon.PERFORMANCE),
+            action("工具栏设置") { remoteToolbar.showSettings() }.withIcon(ToolbarIcon.SETTINGS),
+            remoteStopButton.withIcon(ToolbarIcon.DISCONNECT),
             action("剪贴板") {
                 hideRemoteKeyboard()
                 session?.let { active ->
@@ -302,8 +303,8 @@ class MainActivity : ComponentActivity() {
                         fileClipboardPanel::show.takeIf { active.fileClipboard?.ready == true },
                     )
                 }
-            },
-            displayButton,
+            }.withIcon(ToolbarIcon.CLIPBOARD),
+            displayButton.withIcon(ToolbarIcon.DISPLAY),
         ), ::setRemoteMenuExpanded).apply { visibility = View.GONE }
         performanceStatsView = RemoteStatsView(this).apply { visibility = View.GONE }
         renderPerformanceStats(RtcPerformanceStats())
@@ -1169,7 +1170,10 @@ class MainActivity : ComponentActivity() {
             contentView = readyRenderer,
             send = ::sendOutsideTextMirror,
             onPointerMoved = ::positionRemoteCursor,
-        ).apply { applyControls() }
+        ).apply {
+            onTouchDown = remoteToolbar::collapseLabelsNow
+            applyControls()
+        }
         remoteViewport.addView(readyRenderer, 0, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -1765,7 +1769,7 @@ class MainActivity : ComponentActivity() {
 
     private fun setPerformanceStatsVisible(visible: Boolean) {
         showPerformanceStats = visible
-        performanceButton.text = if (visible) "隐藏性能" else "性能"
+        remoteToolbar.setActionLabel(performanceButton, if (visible) "隐藏性能" else "性能", active = visible)
         performanceStatsView.visibility = if (visible) View.VISIBLE else View.GONE
         if (visible) remoteToolbar.bringToFront()
         if (!visible) renderPerformanceStats(RtcPerformanceStats())
@@ -1830,10 +1834,12 @@ class MainActivity : ComponentActivity() {
         displayPicker = dialog.show()
     }
 
+    private fun Button.withIcon(icon: ToolbarIcon) = RemoteToolbar.Action(this, icon)
+
     private fun action(label: String, run: () -> Unit): Button = secondaryButton(label).apply {
         isFocusable = false
         setOnClickListener {
-            setRemoteMenuExpanded(false)
+            remoteToolbar.collapseAfterAction()
             run()
         }
     }
@@ -1854,7 +1860,7 @@ class MainActivity : ComponentActivity() {
                 if (canMirrorText()) renderTextMirror("")
             }
         }
-        touchModeButton.text = touchModeAction()
+        remoteToolbar.setActionLabel(touchModeButton, touchModeAction(), active = controls.direct)
         touchController?.applyControls()
         updateCursorSize()
         if (remoteModeActive) requestedOrientation = connectionOrientation.requested(controls.orientation)
@@ -1890,7 +1896,7 @@ class MainActivity : ComponentActivity() {
     private fun closeKeyPanel() {
         if (!::keyPanels.isInitialized || !keyPanels.active) return
         keyPanels.hidePanels()
-        closeOverlay.isEnabled = false
+        closeOverlay.isEnabled = remoteToolbar.isExpanded
         reserveKeyboardSpace()
     }
 
