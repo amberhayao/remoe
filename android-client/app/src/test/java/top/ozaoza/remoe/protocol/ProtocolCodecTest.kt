@@ -123,7 +123,7 @@ class ProtocolCodecTest {
         val ready = hex("535244590c000800")
         assertArrayEquals(ready, StreamReadyCodec.encode())
         StreamReadyCodec.decode(ready)
-        assertProtocolFailure(ready.mutatedU16(4, 12)) { StreamReadyCodec.decode(it) }
+        assertProtocolFailure(ready.mutatedU16(4, 11)) { StreamReadyCodec.decode(it) }
 
         val request = ClockSyncRequest(0x89abcdefu, 0x0123456789abcdefuL)
         val requestGolden = hex("43434c4b0c001800efcdab8900000000efcdab8967452301")
