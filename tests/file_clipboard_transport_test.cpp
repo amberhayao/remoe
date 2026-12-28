@@ -1,4 +1,5 @@
 #include "file_clipboard.h"
+#include "file_download.h"
 #include "webrtc_transport.h"
 #include <Windows.h>
 #include <array>
@@ -17,6 +18,8 @@ struct State {
     std::deque<Event> events;
     std::array<bool, 2> opened{};
     std::array<remoe::FileClipboardTransfer, 2> receivers;
+    remoe::download::Host host;
+    remoe::download::Client client;
     std::array<std::optional<std::filesystem::path>, 2> received;
     std::string error;
 };
@@ -35,6 +38,15 @@ remoe::WebRtcTransport::Callbacks callbacks(State& state, bool offerer) {
         state.changed.notify_all();
     };
     cb.on_binary = [&, offerer](auto message) {
+        remoe::FileClipboardHeader h;
+        if (message.size() >= sizeof(h)) {
+            std::memcpy(&h, message.data(), sizeof(h));
+            if (h.kind >= remoe::download::Request) {
+                if (offerer) state.client.receive(h, std::span<const std::uint8_t>(message).subspan(sizeof(h)));
+                else state.host.control(h, message.size());
+                return;
+            }
+        }
         const int index = offerer ? 0 : 1;
         if (auto path = state.receivers[index].receive(message)) {
             { std::lock_guard lock(state.mutex); state.received[index] = path; }
@@ -119,6 +131,57 @@ int main() {
             const auto new_seconds = measure(reverse, false);
             std::cout << "Loopback scheduling speedup: " << old_seconds / new_seconds << "x\n";
         }
+        // Exercise a complete explicit download over the same open channel.
+        const auto destination = root / "download.bin";
+        constexpr std::size_t large = 94 * 1024 * 1024;
+        {
+            std::ofstream out(source, std::ios::binary);
+            for (std::size_t i = 0; i < large; i += expected.size()) {
+                expected[0] = static_cast<std::uint8_t>(i / expected.size());
+                out.write(reinterpret_cast<const char*>(expected.data()), (std::min)(expected.size(), large - i));
+            }
+        }
+        remoe::FileClipboardTransfer automatic;
+        automatic.offer(source);
+        require(!automatic.sending(), "94 MiB must not be offered automatically");
+        const auto started = std::chrono::steady_clock::now();
+        const auto choose = [&](const auto& name, auto size) {
+            require(name == L"speed.bin" && size == large, "incorrect download offer");
+            return destination;
+        };
+        state.client.update(true, choose);
+        {
+            std::jthread worker([&](std::stop_token stop) {
+                while (!stop.stop_requested()) {
+                    state.host.serve([&](auto& file, const auto&) { file.offer(source); },
+                        [&](auto data) { return answerer.send_binary(data); },
+                        [&] { return answerer.buffered_amount(); }, [&] { return !stop.stop_requested(); });
+                    std::this_thread::sleep_for(2ms);
+                }
+            });
+            while (!std::filesystem::exists(destination)) {
+                require(std::chrono::steady_clock::now() - started < 55s, "download timed out");
+                state.client.update(false, choose);
+                if (auto cmd = state.client.take_command()) {
+                    require(cmd->kind != remoe::download::Cancel, "download rejected");
+                    require(offerer.send_binary(remoe::make_file_clipboard_message(*cmd)), "command failed");
+                }
+                std::this_thread::sleep_for(5ms);
+            }
+        }
+        require(std::filesystem::file_size(destination) == large, "download size differs");
+        {
+            std::ifstream input(destination, std::ios::binary);
+            std::vector<std::uint8_t> actual(expected.size());
+            for (std::size_t i = 0; i < large; i += expected.size()) {
+                expected[0] = static_cast<std::uint8_t>(i / expected.size());
+                const auto count = (std::min)(expected.size(), large - i);
+                input.read(reinterpret_cast<char*>(actual.data()), count);
+                require(input && !std::memcmp(expected.data(), actual.data(), count), "download bytes differ");
+            }
+        }
+        std::cout << "Host -> Client explicit 94 MiB verified, seconds="
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() << '\n';
         offerer.close(); answerer.close();
         std::filesystem::remove_all(root);
         return 0;

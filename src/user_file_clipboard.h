@@ -2,6 +2,8 @@
 
 #include <Windows.h>
 #include <wtsapi32.h>
+#include <commdlg.h>
+#include <userenv.h>
 
 #include "file_clipboard.h"
 
@@ -15,11 +17,12 @@
 #include <string_view>
 
 namespace remoe {
-// Only used by the interactive LocalSystem worker, never by the session-0 broker.
+// Only used by an interactive Host, never by the session-0 broker.
 // Run the read in a process with the logged-on user's primary token: impersonating
 // the existing SYSTEM process does not give it that process's clipboard view.
 namespace user_file_clipboard {
 inline constexpr std::string_view kMode = "--internal-user-file-clipboard";
+inline constexpr std::string_view kPickerMode = "--internal-user-file-picker";
 struct CloseHandleOnExit {
     void operator()(void* handle) const noexcept { CloseHandle(handle); }
 };
@@ -51,16 +54,27 @@ template <typename T> bool parse_number(std::string_view text, T& value) noexcep
 }
 
 // No networking, service commands, or writes to the clipboard in this mode.
-inline int run_reader(std::string_view output, std::string_view sequence) {
+inline int run_reader(std::string_view output, std::string_view sequence, bool pick) {
     std::uintptr_t pipe_value = 0;
     DWORD requested = 0;
     if (!parse_number(output, pipe_value) || !pipe_value || !parse_number(sequence, requested)) return 2;
     const HANDLE pipe = reinterpret_cast<HANDLE>(pipe_value);
     if (GetFileType(pipe) != FILE_TYPE_PIPE || !on_default_desktop() ||
-        GetClipboardSequenceNumber() != requested) return 2;
+        (!pick && GetClipboardSequenceNumber() != requested)) return 2;
     Reply reply;
-    const auto file = read_clipboard_file({}, &reply.sequence);
-    if (file && on_default_desktop() && reply.sequence == GetClipboardSequenceNumber()) {
+    if (pick) {
+        OPENFILENAMEW dialog{sizeof(dialog)};
+        dialog.lpstrTitle = L"remoe · 选择要下载到客户端的文件";
+        dialog.lpstrFilter = L"所有文件\0*.*\0";
+        dialog.lpstrFile = reply.path.data();
+        dialog.nMaxFile = static_cast<DWORD>(reply.path.size());
+        dialog.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
+                       OFN_DONTADDTORECENT | OFN_NODEREFERENCELINKS;
+        if (!GetOpenFileNameW(&dialog) || !on_default_desktop()) return 3;
+        reply.count = static_cast<DWORD>(wcslen(reply.path.data()));
+    } else {
+        const auto file = read_clipboard_file({}, &reply.sequence);
+        if (!file || !on_default_desktop() || reply.sequence != GetClipboardSequenceNumber()) return 3;
         const auto& name = file->native();
         if (!name.empty() && name.size() < reply.path.size()) {
             reply.count = static_cast<DWORD>(name.size());
@@ -72,13 +86,18 @@ inline int run_reader(std::string_view output, std::string_view sequence) {
     return WriteFile(pipe, &reply, sizeof(reply), &written, nullptr) && written == sizeof(reply) ? 0 : 4;
 }
 
-inline std::optional<Capture> capture(DWORD session, DWORD sequence, const FileClipboardLog& log) {
+// A picker may stay open while the remote user navigates. Only the download
+// worker waits for it. Clipboard probes retain their original short timeout.
+inline std::optional<Capture> capture(DWORD session, DWORD sequence, const FileClipboardLog& log,
+                                      const std::function<bool()>& keep_picking = {}, bool service = true) {
+    const bool pick = static_cast<bool>(keep_picking);
     const auto fail = [&](const char* stage, DWORD error) -> std::optional<Capture> {
         log_file_clipboard(log, stage, {}, error);
         return std::nullopt;
     };
     HANDLE raw_token = nullptr;
-    if (!session || !WTSQueryUserToken(session, &raw_token))
+    if (!session || !(service ? WTSQueryUserToken(session, &raw_token) :
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &raw_token)))
         return fail("user_capture_token_failed", GetLastError());
     Handle token(raw_token);
     // Explicit application path; no shell or user-selected input in the command line.
@@ -119,15 +138,27 @@ inline std::optional<Capture> capture(DWORD session, DWORD sequence, const FileC
     const std::wstring root = std::filesystem::path(system).parent_path().native();
     std::wstring env = L"SystemRoot=" + root;
     env.append(2, L'\0');
-    std::wstring command = L"\"" + exe + L"\" --internal-user-file-clipboard " +
+    std::wstring command = L"\"" + exe + (pick ? L"\" --internal-user-file-picker " : L"\" --internal-user-file-clipboard ") +
         std::to_wstring(reinterpret_cast<std::uintptr_t>(raw_write)) + L" " + std::to_wstring(sequence);
-    if (!CreateProcessAsUserW(token.get(), exe.c_str(), command.data(), nullptr, nullptr, TRUE,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS,
-            env.data(), system, &startup.StartupInfo, &process))
-        return fail("user_capture_start_failed", GetLastError());
+    void* user_env = nullptr;
+    if (pick && !CreateEnvironmentBlock(&user_env, token.get(), FALSE))
+        return fail("picker_environment_failed", GetLastError());
+    const DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW |
+                        (pick ? NORMAL_PRIORITY_CLASS : IDLE_PRIORITY_CLASS);
+    const BOOL started = service
+        ? CreateProcessAsUserW(token.get(), exe.c_str(), command.data(), nullptr, nullptr, TRUE, flags,
+                               pick ? user_env : env.data(), system, &startup.StartupInfo, &process)
+        : CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE, flags,
+                         user_env, system, &startup.StartupInfo, &process);
+    const DWORD start_error = GetLastError();
+    if (user_env) DestroyEnvironmentBlock(user_env);
+    if (!started) return fail("user_capture_start_failed", start_error);
     Handle reader(process.hProcess), thread(process.hThread);
     write.reset();
-    const DWORD wait = WaitForSingleObject(reader.get(), 1200);
+    DWORD wait;
+    do {
+        wait = WaitForSingleObject(reader.get(), pick ? 100 : 1200);
+    } while (pick && wait == WAIT_TIMEOUT && keep_picking());
     if (wait != WAIT_OBJECT_0) {
         const DWORD error = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
         TerminateProcess(reader.get(), 1);
@@ -148,7 +179,8 @@ inline std::optional<Capture> capture(DWORD session, DWORD sequence, const FileC
     return Capture{reply.sequence, std::wstring_view(reply.path.data(), reply.count), std::move(token)};
 }
 
-inline void offer_as_user(FileClipboardTransfer& transfer, const Capture& file, const FileClipboardLog& log) {
+template<class Transfer>
+inline void offer_as_user(Transfer& transfer, const Capture& file, const FileClipboardLog& log) {
     if (!file.path.is_absolute()) {
         log_file_clipboard(log, "user_capture_relative_path");
         return;

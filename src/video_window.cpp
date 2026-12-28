@@ -17,6 +17,7 @@ namespace remoe {
 namespace {
 
 constexpr UINT_PTR kTitleTimer = 1;
+constexpr UINT kDownload = 4100;
 
 void check_hr(HRESULT hr, const char* operation) {
     if (FAILED(hr)) {
@@ -396,6 +397,27 @@ void VideoWindow::update_transfer_statistics(double video_mbps,
     network_mb_per_second_ = network_mb_per_second;
 }
 
+void VideoWindow::set_download_callback(std::function<std::wstring(HWND, bool)> callback) {
+    const HMENU menu = CreateMenu();
+    if (!menu || !AppendMenuW(menu, MF_STRING, kDownload, L"从服务端下载文件…") || !SetMenu(window_, menu)) {
+        if (menu) DestroyMenu(menu);
+        throw std::runtime_error("Failed to create file download menu");
+    }
+    download_callback_ = std::move(callback);
+    DrawMenuBar(window_);
+}
+
+void VideoWindow::refresh_download(bool clicked) {
+    if (!download_callback_ || !running_) return;
+    if (clicked) release_local_inputs();
+    auto label = download_callback_(window_, clicked);
+    if (running_ && label != download_label_) {
+        download_label_ = std::move(label);
+        ModifyMenuW(GetMenu(window_), kDownload, MF_BYCOMMAND | MF_STRING, kDownload, download_label_.c_str());
+        DrawMenuBar(window_);
+    }
+}
+
 void VideoWindow::refresh_title() noexcept {
     if (!running_ || !window_) return;
     wchar_t mode[144]{};
@@ -471,8 +493,17 @@ LRESULT CALLBACK VideoWindow::window_proc(HWND window, UINT message, WPARAM wpar
             }
         }
         switch (message) {
+        case WM_COMMAND:
+            if (LOWORD(wparam) == kDownload && !lparam) {
+                self->refresh_download(true);
+                return 0;
+            }
+            break;
         case WM_TIMER:
-            if (wparam == kTitleTimer) self->refresh_title();
+            if (wparam == kTitleTimer) {
+                self->refresh_title();
+                self->refresh_download(false);
+            }
             return 0;
         case WM_MOUSEMOVE:
             self->send_mouse_move(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));

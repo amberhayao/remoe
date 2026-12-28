@@ -49,6 +49,19 @@ void assert_no_quit() {
 }
 int main() {
     try {
+        {
+            auto window = remoe::VideoWindowLifecycleTest::create();
+            const HWND hwnd = remoe::VideoWindowLifecycleTest::hwnd(*window);
+            int clicks = 0;
+            window->set_download_callback([&](HWND owner, bool clicked) {
+                if (owner == hwnd && clicked) ++clicks;
+                return L"download";
+            });
+            const UINT command = GetMenuItemID(GetMenu(hwnd), 0);
+            SendMessageW(hwnd, WM_COMMAND, command, 0);
+            SendMessageW(hwnd, WM_TIMER, 1, 0);
+            if (clicks != 1) throw std::runtime_error("Download menu command not dispatched exactly once");
+        }
         // A blocked network send must not keep the playback thread from
         // processing WM_CLOSE or delivering the final key release.
         {

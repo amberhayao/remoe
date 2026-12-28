@@ -3,6 +3,7 @@
 #include "adaptive_resolution.h"
 #include "clipboard.h"
 #include "file_clipboard.h"
+#include "file_download.h"
 #include "frame_age.h"
 #include "launcher_window.h"
 #include "protocol.h"
@@ -13,6 +14,7 @@
 #include "vpl_decoder.h"
 
 #include <Windows.h>
+#include <commdlg.h>
 
 #include <algorithm>
 #include <atomic>
@@ -535,6 +537,7 @@ int run(const remoe::ClientOptions& options) {
         std::mutex clipboard_mutex;
         remoe::FileClipboardLog file_clipboard_log = [](std::string_view line) { diagnostic_log().write(line); };
         remoe::FileClipboardTransfer file_clipboard{file_clipboard_log};
+        remoe::download::Client download;
         DWORD file_receive_sequence = 0;
         std::atomic<DWORD> clipboard_sequence{GetClipboardSequenceNumber()};
         std::atomic_uint32_t outbound_clipboard_sequence{0};
@@ -671,6 +674,10 @@ int run(const remoe::ClientOptions& options) {
             remoe::FileClipboardHeader h;
             std::memcpy(&h, message.data(), sizeof(h));
             if (h.magic == remoe::kFileClipboardMagic) {
+                if (h.kind >= remoe::download::Request) {
+                    state->download.receive(h, std::span<const std::uint8_t>(message).subspan(sizeof(h)));
+                    return;
+                }
                 std::lock_guard lock(state->clipboard_mutex);
                 if (h.kind == 1) state->file_receive_sequence = GetClipboardSequenceNumber();
                 if (auto path = state->file_clipboard.receive(message)) {
@@ -919,6 +926,26 @@ int run(const remoe::ClientOptions& options) {
         return false;
     });
     remoe::VideoWindow window(stream_header.width, stream_header.height, weak_network);
+    window.set_download_callback([state](HWND owner, bool clicked) {
+        return state->download.update(clicked, [owner](const std::wstring& name, std::uint64_t size) {
+            wchar_t path[4096]{}, title[128]{};
+            wcscpy_s(path, name.c_str());
+            swprintf_s(title, L"保存到本机 · %.2f MiB · 请选择新文件名", size / 1048576.);
+            OPENFILENAMEW dialog{sizeof(dialog)};
+            dialog.hwndOwner = owner;
+            dialog.lpstrTitle = title;
+            dialog.lpstrFilter = L"所有文件\0*.*\0";
+            dialog.lpstrFile = path;
+            dialog.nMaxFile = static_cast<DWORD>(std::size(path));
+            dialog.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT |
+                           OFN_NODEREFERENCELINKS | OFN_NOTESTFILECREATE;
+            while (GetSaveFileNameW(&dialog)) {
+                if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return std::filesystem::path(path);
+                MessageBoxW(owner, L"同名文件已存在，请换一个文件名。", L"remoe", MB_ICONINFORMATION);
+            }
+            return std::filesystem::path{};
+        });
+    });
     window.set_input_callback([&input](const remoe::protocol::InputEvent& event) {
         if (input.post(event)) return true;
         diagnostic_log().write("Input queue full or closed; ending session");
@@ -1001,6 +1028,12 @@ int run(const remoe::ClientOptions& options) {
     std::atomic_bool clipboard_running{true};
     std::thread clipboard_monitor([&] {
         while (clipboard_running && control_channel->is_open()) {
+            if (auto command = state->download.take_command()) {
+                if (!control_channel->send_binary(remoe::make_file_clipboard_message(*command))) {
+                    state->download.disconnect();
+                    break;
+                }
+            }
             bool sending = false;
             {
                 std::lock_guard lock(state->clipboard_mutex);
@@ -1044,6 +1077,7 @@ int run(const remoe::ClientOptions& options) {
     control_channel->close(); // Signal direct TCP/TLS disconnect before waiting on worker cleanup.
     diagnostic_log().write("Session cleanup: transport closed; joining clipboard monitor");
     clipboard_monitor.join();
+    state->download.disconnect();
     diagnostic_log().write("Session cleanup: clipboard joined; joining clock monitor");
     clock_monitor.join();
     diagnostic_log().write("Session cleanup: clock joined; joining decoder");

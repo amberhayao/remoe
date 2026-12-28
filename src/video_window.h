@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <stdexcept>
+#include <string>
 #include <unordered_set>
 
 namespace remoe {
@@ -42,6 +43,7 @@ public:
     void update_weak_network_status(bool rtp_received, std::uint32_t host_target_bps,
                                     bool target_changed) noexcept;
     void set_input_callback(std::function<bool(const protocol::InputEvent&)> callback);
+    void set_download_callback(std::function<std::wstring(HWND, bool)> callback);
 
     // Called by the decoder thread. Returns false when the one-frame DXGI
     // presentation queue is busy and this decoded frame should be superseded.
@@ -63,6 +65,7 @@ private:
     void release_local_inputs();
     bool send_input(protocol::InputEvent event);
     void refresh_title() noexcept;
+    void refresh_download(bool clicked);
 
     HWND window_ = nullptr;
     std::atomic_bool running_{true};
@@ -93,6 +96,8 @@ private:
     std::atomic_uint32_t video_width_{0};
     std::atomic_uint32_t video_height_{0};
     std::function<bool(const protocol::InputEvent&)> input_callback_;
+    std::function<std::wstring(HWND, bool)> download_callback_;
+    std::wstring download_label_;
     std::uint32_t input_sequence_ = 0;
     std::unordered_set<std::uint32_t> pressed_keys_;
     std::unordered_set<protocol::InputType> pressed_buttons_;

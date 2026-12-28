@@ -9,6 +9,7 @@
 #include "adaptive_resolution.h"
 #include "clipboard.h"
 #include "file_clipboard.h"
+#include "file_download.h"
 #include "user_file_clipboard.h"
 #include "encoded_video_frame.h"
 #include "host_identity.h"
@@ -984,6 +985,7 @@ int run(const Options& options) {
                          static_cast<int>(line.size()), line.data());
         };
         remoe::FileClipboardTransfer file_clipboard{file_clipboard_log}; // serialized by input_thread
+        remoe::download::Host download;
         DWORD file_receive_sequence = 0;
         std::optional<DWORD> published_file_sequence;
         FileClipboardUpdateWindow file_updates;
@@ -1118,6 +1120,10 @@ int run(const Options& options) {
                 std::memcpy(&h, message.data(), sizeof(h));
                 if (h.magic == remoe::kFileClipboardMagic) {
                     if (!file_clipboard_enabled) return;
+                    if (h.kind >= remoe::download::Request) {
+                        download.control(h, message.size());
+                        return;
+                    }
                     input_thread.run([&](remoe::InputDesktopThread::State desktop) {
                         if (!desktop.available || !desktop.default_desktop) { file_clipboard.cancel_receive(); return; }
                         if (h.kind == 1) file_receive_sequence = GetClipboardSequenceNumber();
@@ -1464,6 +1470,25 @@ int run(const Options& options) {
             continue;
         }
 
+        // The remote picker must leave input and clipboard processing responsive.
+        std::jthread download_worker([&](std::stop_token stop) {
+            DWORD session = 0;
+            ProcessIdToSessionId(GetCurrentProcessId(), &session);
+            const auto connected = [&] {
+                return !stop.stop_requested() && g_running && session_running && control_channel->is_open();
+            };
+            const auto pick = [&](remoe::download::Source& source, const auto& active) {
+                auto file = remoe::user_file_clipboard::capture(session, 0, file_clipboard_log, active,
+                                                                remoe::is_running_as_local_system());
+                if (file && active()) remoe::user_file_clipboard::offer_as_user(source, *file, file_clipboard_log);
+            };
+            while (file_clipboard_enabled && connected()) {
+                download.serve(pick, [&](auto bytes) { return connected() && control_channel->send_binary(bytes); },
+                    [&] { return control_channel->buffered_amount(); },
+                    [&] { return connected() && remoe::user_file_clipboard::on_default_desktop(); });
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        });
         // Joins before control_channel is destroyed, including exception paths.
         std::jthread audio_worker([&](std::stop_token stop) {
             while (!stop.stop_requested() && session_running && g_running &&
@@ -1852,6 +1877,8 @@ int run(const Options& options) {
             }
         }
         session_running = false;
+        download_worker.request_stop();
+        download_worker.join();
         clipboard_monitor.request_stop();
         clipboard_monitor.join();
         audio_worker.request_stop();
@@ -1925,9 +1952,12 @@ int run_service_worker(const Options& options, const std::wstring& stop_event_na
 
 int main(int argc, char** argv) {
     try {
-        if (argc > 1 && std::string_view(argv[1]) == remoe::user_file_clipboard::kMode) {
+        if (argc > 1 && (std::string_view(argv[1]) == remoe::user_file_clipboard::kMode ||
+                         std::string_view(argv[1]) == remoe::user_file_clipboard::kPickerMode)) {
             if (argc != 4) return 2;
-            return remoe::user_file_clipboard::run_reader(argv[2], argv[3]);
+            const bool pick = std::string_view(argv[1]) == remoe::user_file_clipboard::kPickerMode;
+            if (pick && remoe::is_running_as_local_system()) return 2;
+            return remoe::user_file_clipboard::run_reader(argv[2], argv[3], pick);
         }
         for (int index = 1; index < argc; ++index) {
             if (std::string_view(argv[index]) == "--install-firewall-rule") {

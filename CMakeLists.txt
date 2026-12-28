@@ -205,6 +205,7 @@ add_executable(remoe_host
     src/remoe.rc
     src/remoe_host.manifest
     src/file_clipboard.cpp
+    src/file_download.cpp
     src/clipboard.cpp
     src/clipboard.h
     src/host_identity.cpp
@@ -253,6 +254,7 @@ target_link_options(remoe_host PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/MANIFESTUAC:NO>)
 
 target_link_libraries(remoe_host PRIVATE
+    comdlg32
     remoe_webrtc_transport
     remoe_audio
     advapi32
@@ -322,6 +324,7 @@ if(REMOE_BUILD_X264_HOST)
         src/remoe.rc
         src/remoe_host.manifest
         src/file_clipboard.cpp
+        src/file_download.cpp
         src/clipboard.cpp
         src/clipboard.h
         src/encoded_video_frame.h
@@ -351,6 +354,7 @@ if(REMOE_BUILD_X264_HOST)
     target_link_options(remoe_host_x264 PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/MANIFESTUAC:NO>)
     target_link_libraries(remoe_host_x264 PRIVATE
+        comdlg32
         remoe_webrtc_transport
         remoe_audio
         yuv
@@ -375,6 +379,7 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         src/account_client.cpp
         src/account_client.h
         src/file_clipboard.cpp
+        src/file_download.cpp
         src/clipboard.cpp
         src/clipboard.h
         src/client_identity.cpp
@@ -409,6 +414,7 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
     target_compile_options(remoe_client PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
     target_link_libraries(remoe_client PRIVATE
+        comdlg32
         remoe_webrtc_transport_with_receiver
         remoe_audio
         remoe_vpl_dispatcher
@@ -447,18 +453,18 @@ if(BUILD_TESTING)
     target_compile_definitions(remoe_opus_transport_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     add_test(NAME opus_transport COMMAND remoe_opus_transport_test)
     set_tests_properties(opus_transport PROPERTIES TIMEOUT 35)
-    add_executable(remoe_file_clipboard_transport_test tests/file_clipboard_transport_test.cpp src/file_clipboard.cpp)
+    add_executable(remoe_file_clipboard_transport_test tests/file_clipboard_transport_test.cpp src/file_clipboard.cpp src/file_download.cpp)
     target_include_directories(remoe_file_clipboard_transport_test PRIVATE src)
     target_compile_definitions(remoe_file_clipboard_transport_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(remoe_file_clipboard_transport_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /EHsc /utf-8>)
-    target_link_libraries(remoe_file_clipboard_transport_test PRIVATE remoe_webrtc_transport shell32 user32 advapi32 wtsapi32)
+    target_link_libraries(remoe_file_clipboard_transport_test PRIVATE remoe_webrtc_transport shell32 user32 advapi32 wtsapi32 ole32)
     add_test(NAME file_clipboard_transport COMMAND remoe_file_clipboard_transport_test)
     set_tests_properties(file_clipboard_transport PROPERTIES TIMEOUT 100 LABELS performance)
-    add_executable(remoe_file_clipboard_test tests/file_clipboard_test.cpp src/file_clipboard.cpp)
+    add_executable(remoe_file_clipboard_test tests/file_clipboard_test.cpp src/file_clipboard.cpp src/file_download.cpp)
     target_include_directories(remoe_file_clipboard_test PRIVATE src)
     target_compile_definitions(remoe_file_clipboard_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(remoe_file_clipboard_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /EHsc /utf-8>)
-    target_link_libraries(remoe_file_clipboard_test PRIVATE shell32 user32 advapi32 wtsapi32)
+    target_link_libraries(remoe_file_clipboard_test PRIVATE shell32 user32 advapi32 wtsapi32 ole32)
     add_test(NAME file_clipboard_win32 COMMAND remoe_file_clipboard_test --clipboard)
     set_tests_properties(file_clipboard_win32 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 20)
     add_test(NAME file_clipboard COMMAND remoe_file_clipboard_test)
