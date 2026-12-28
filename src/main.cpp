@@ -2707,7 +2707,10 @@ int run(const Options& options) {
                     if (desktop.available) cursor_state = query_cursor_state(
                         capture->left(), capture->top(), capture->width(), capture->height());
                 });
-                const bool changed = cursor_state &&
+                // Clear the previous position while the input desktop cannot be queried.
+                // Use the normal change filter so an outage emits one hidden report.
+                if (!cursor_state) cursor_state.emplace();
+                const bool changed =
                     (refresh_requested || !last_cursor_state ||
                      cursor_state->flags != last_cursor_state->flags ||
                      cursor_state->x != last_cursor_state->x ||

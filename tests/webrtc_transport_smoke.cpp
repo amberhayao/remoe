@@ -242,6 +242,20 @@ void check_stream_status(SharedState& state, remoe::WebRtcTransport& offerer,
             return state.offerer_binary == expected;
         })) throw std::runtime_error("Wrong stream status bytes on the control channel");
 
+    // Keep this packet in sync with the Android CursorStateCodec fixture.
+    remoe::protocol::CursorState cursor;
+    cursor.flags = remoe::protocol::kCursorVisible | remoe::protocol::kCursorInsideOutput;
+    cursor.x = 65535;
+    cursor.sequence = 0xffffffffu;
+    const std::vector<std::uint8_t> cursor_bytes = {
+        0x43, 0x55, 0x52, 0x53, 12, 0, 24, 0, 5, 0, 0, 0,
+        0xff, 0xff, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+    };
+    if (!answerer.send_binary({reinterpret_cast<const std::uint8_t*>(&cursor), sizeof(cursor)}) ||
+        !pump_until(state, offerer, answerer, std::chrono::steady_clock::now() + 5s, [&] {
+            return state.offerer_binary == cursor_bytes;
+        })) throw std::runtime_error("Wrong V12 cursor report on the control channel");
+
     const auto decoded = remoe::protocol::decode_stream_status(expected, upgraded);
     if (!decoded || decoded->rate.media_bitrate_bps != 0x01020304 ||
         decoded->rate.pacing_bitrate_bps != 0x0102030405060708ULL ||
