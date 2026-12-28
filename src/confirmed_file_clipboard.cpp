@@ -495,7 +495,8 @@ private:
 };
 
 void ConfirmedFileClipboard::enqueue(Packet packet) noexcept {
-    if (closed_ || packet.size() > sizeof(FileClipboardHeader) + kClipboardFileChunk) return;
+    // Native downloads share FCLP framing, not the local approval queue or its capacity.
+    if (closed_ || !confirmed_file::decode(packet)) return;
     try {
         std::lock_guard lock(mutex_);
         if (closed_) return;

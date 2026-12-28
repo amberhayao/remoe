@@ -38,6 +38,12 @@ int main() {
 
     ingest(box, begin, now);
     const auto staging = box.revision();
+    for (std::uint32_t kind = 8; kind <= 15; ++kind) {
+        const auto download = packet(kind, 1, 3, 0);
+        check(!decode(download), "native download must not consume an approval slot");
+        ingest(box, download, now);
+    }
+    check(box.pending() && box.revision() == staging, "download disrupted a pending clipboard file");
     check(box.pending() && !box.approve(staging, now), "Begin alone must not yield an approved file");
     ingest(box, packet(1, 2, 3, 0, "other.txt"), now);
     ingest(box, packet(4, 2, 3, 0), now);
