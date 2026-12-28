@@ -6,7 +6,37 @@ class RemoteViewportController(
     private val inputView: View,
     private val contentView: View,
 ) {
-    private val transform = ViewportTransform()
+    private val transform = ViewportTransform(maximumScale = 12f, minimumScale = 0.35f)
+
+    // FrameLayout rounds the centered child position down when the size difference is odd.
+    private val offsetX get() = contentView.left - inputView.left + (contentView.width - inputView.width) / 2f
+    private val offsetY get() = contentView.top - inputView.top + (contentView.height - inputView.height) / 2f
+
+    fun hasLayout(): Boolean = contentView.width > 1 && contentView.height > 1 &&
+        inputView.width > 1 && inputView.height > 1
+
+    private fun geometry() = ViewportTransform.Geometry(
+        contentView.width, contentView.height, inputView.width, inputView.height,
+    )
+
+    internal fun snapshot() = transform.snapshot(geometry())
+
+    internal fun restore(snapshot: ViewportTransform.Snapshot) {
+        if (transform.restore(snapshot, geometry())) applyTransform()
+    }
+
+    fun panOffset() = ViewportTransform.Point(transform.translationX, transform.translationY)
+
+    internal fun setFreePan(enabled: Boolean): Boolean {
+        val margin = if (enabled) 48f * inputView.resources.displayMetrics.density else null
+        if (transform.freePanMarginPx == margin) return false
+        transform.freePanMarginPx = margin
+        onLayoutChanged()
+        return true
+    }
+
+    fun restorePan(offset: ViewportTransform.Point): Boolean =
+        panBy(offset.x - transform.translationX, offset.y - transform.translationY)
 
     fun zoomBy(
         scaleFactor: Float,
@@ -17,7 +47,7 @@ class RemoteViewportController(
     ) {
         transform.zoomBy(
             scaleFactor,
-            ViewportTransform.Point(focusX, focusY),
+            ViewportTransform.Point(focusX - offsetX, focusY - offsetY),
             ViewportTransform.Point(focusDeltaX, focusDeltaY),
             contentView.width,
             contentView.height,
@@ -42,7 +72,7 @@ class RemoteViewportController(
 
     fun remoteCoordinates(point: TouchGestureEngine.Point): Pair<Int, Int>? {
         val mapped = transform.mapToContent(
-            ViewportTransform.Point(point.x, point.y),
+            ViewportTransform.Point(point.x - offsetX, point.y - offsetY),
             contentView.width,
             contentView.height,
             inputView.width,
@@ -73,18 +103,23 @@ class RemoteViewportController(
         remoteY: Int,
         onCoordinates: (Float, Float) -> Unit,
     ): Boolean {
-        if (contentView.width <= 1 || contentView.height <= 1 ||
-            inputView.width <= 1 || inputView.height <= 1
-        ) return false
+        if (!hasLayout()) return false
         val contentX = remoteX.coerceIn(0, 65_535) * (contentView.width - 1f) / 65_535f
         val contentY = remoteY.coerceIn(0, 65_535) * (contentView.height - 1f) / 65_535f
-        onCoordinates(
-            inputView.width / 2f +
-                (contentX - contentView.width / 2f) * transform.scale + transform.translationX,
-            inputView.height / 2f +
-                (contentY - contentView.height / 2f) * transform.scale + transform.translationY,
+        val point = transform.mapFromContent(
+            ViewportTransform.Point(contentX, contentY),
+            contentView.width,
+            contentView.height,
+            inputView.width,
+            inputView.height,
         )
+        onCoordinates(point.x + offsetX, point.y + offsetY)
         return true
+    }
+
+    fun onLayoutChanged() {
+        transform.clamp(contentView.width, contentView.height, inputView.width, inputView.height)
+        applyTransform()
     }
 
     fun reset() {

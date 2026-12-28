@@ -8,6 +8,22 @@ import java.nio.charset.StandardCharsets
 
 data class BindInvite(val server: HttpUrl, val token: String)
 
+internal object BindingServer {
+    fun parse(value: String?): HttpUrl? {
+        val candidate = value?.trim() ?: return null
+        val uri = runCatching { URI(candidate) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("https", ignoreCase = true) || uri.host == null ||
+            uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null ||
+            uri.rawAuthority.endsWith(':')
+        ) return null
+        return candidate.toHttpUrlOrNull()?.takeIf(::isValid)
+    }
+
+    fun isValid(server: HttpUrl): Boolean =
+        server.isHttps && server.username.isEmpty() && server.password.isEmpty() &&
+            server.query == null && server.fragment == null
+}
+
 object BindInviteParser {
     private val tokenPattern = Regex("^[A-Za-z0-9_-]{32,256}$")
 
@@ -17,20 +33,21 @@ object BindInviteParser {
         } catch (_: Exception) {
             throw IllegalArgumentException("这不是有效的 remoe 绑定二维码")
         }
-        val query = uri.rawQuery.orEmpty().split('&')
-            .filter { it.isNotEmpty() }
-            .associate { part ->
-                val pair = part.split('=', limit = 2)
-                decode(pair[0]) to decode(pair.getOrElse(1) { "" })
+        val query = mutableMapOf<String, String>()
+        for (part in uri.rawQuery.orEmpty().split('&').filter { it.isNotEmpty() }) {
+            val pair = part.split('=', limit = 2)
+            val key = decode(pair[0])
+            require(query.put(key, decode(pair.getOrElse(1) { "" })) == null) {
+                "绑定二维码包含重复字段"
             }
-        require(uri.scheme == "remoe" && uri.host == "bind" && query["v"] == "1") {
+        }
+        require(uri.scheme == "remoe" && uri.rawAuthority == "bind" && uri.rawFragment == null &&
+            uri.rawPath in listOf("", "/") && query["v"] == "1"
+        ) {
             "这不是有效的 remoe 绑定二维码"
         }
-        val server = query["server"]?.toHttpUrlOrNull()
-            ?: throw IllegalArgumentException("绑定服务器地址无效")
-        require(server.scheme == "https" && server.username.isEmpty() && server.password.isEmpty()) {
-            "绑定服务器必须使用 HTTPS"
-        }
+        val server = BindingServer.parse(query["server"])
+            ?: throw IllegalArgumentException("绑定服务器地址必须使用 HTTPS，且不得包含用户信息、查询或片段")
         val token = query["token"].orEmpty()
         require(tokenPattern.matches(token)) { "绑定令牌无效" }
         return BindInvite(server, token)

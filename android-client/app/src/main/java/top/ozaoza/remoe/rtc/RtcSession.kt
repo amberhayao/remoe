@@ -17,10 +17,13 @@ import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.VideoTrack
+import top.ozaoza.remoe.clipboard.SessionClipboard
+import top.ozaoza.remoe.clipboard.clipboardUtf8Size
 import top.ozaoza.remoe.diagnostics.DiagnosticLog
 import top.ozaoza.remoe.protocol.ClientConfig
 import top.ozaoza.remoe.protocol.ClientConfigCodec
 import top.ozaoza.remoe.protocol.ClipboardCodec
+import top.ozaoza.remoe.protocol.ClipboardText
 import top.ozaoza.remoe.protocol.InputEventCodec
 import top.ozaoza.remoe.protocol.InputType
 import top.ozaoza.remoe.protocol.Protocol
@@ -32,6 +35,7 @@ import top.ozaoza.remoe.protocol.SignalType
 import top.ozaoza.remoe.protocol.StreamHeader
 import top.ozaoza.remoe.protocol.StreamHeaderCodec
 import top.ozaoza.remoe.protocol.StreamReadyCodec
+import top.ozaoza.remoe.protocol.StreamStatusCodec
 import top.ozaoza.remoe.protocol.TextInputCodec
 import top.ozaoza.remoe.signaling.ConnectionInvite
 import top.ozaoza.remoe.signaling.SignalWebSocket
@@ -56,9 +60,12 @@ class RtcSession(
         fun onStreamHeader(header: StreamHeader)
         fun onPerformanceStats(stats: RtcPerformanceStats)
         fun onDiagnostics(summary: String)
-        fun onError(message: String)
+        fun onError(message: String, cause: SessionEnd)
+        fun onClipboardChanged() = Unit
     }
 
+    internal val clipboard = SessionClipboard()
+    private val clipboardTextEnabled = clientConfig.flags and Protocol.CLIENT_FLAG_CLIPBOARD_TEXT != 0
     private val signalBuffer = SignalFrameBuffer()
     private val pendingCandidates = mutableListOf<IceCandidate>()
     private val remoteMidToMLineIndex = mutableMapOf<String, Int>()
@@ -73,6 +80,11 @@ class RtcSession(
     private var control: DataChannel? = null
     private var remoteTrack: VideoTrack? = null
     private var remoteDescriptionSet = false
+    @Volatile
+    private var offeredStreamStatusV12 = false
+    private var streamStatusV12Agreed = false
+    @Volatile
+    private var hostEncodeMs: Double? = null
     private var controlOpen = false
     private var videoTrackReady = false
     private var gatheringComplete = false
@@ -82,6 +94,14 @@ class RtcSession(
     @Volatile
     private var bootstrapComplete = false
     private var streamRequested = false
+    @Volatile
+    internal var videoRequestedAtMs: Long? = null
+        private set
+    @Volatile
+    private var iceDisconnected = false
+    @Volatile
+    private var peerDisconnected = false
+    internal val videoTransportInterrupted: Boolean get() = iceDisconnected || peerDisconnected
     private var streamHeader: StreamHeader? = null
     private var localCandidateCount = 0
     private var remoteCandidateCount = 0
@@ -91,12 +111,14 @@ class RtcSession(
     private var remoteSdpObserver: SdpObserver? = null
     private var inputSequence = 0u
     private var textSequence = 0u
+    private var clipboardSequence = 0u
     private val inputChoreographer = Choreographer.getInstance()
     private val inputFrameCallback = Choreographer.FrameCallback { flushPendingMove() }
     private var pendingMove: RemoteInputEvent? = null
     private var inputFrameScheduled = false
     @Volatile
     private var stopped = false
+    val isClosed: Boolean get() = stopped
     @Volatile
     private var performanceStatsEnabled = false
 
@@ -136,6 +158,14 @@ class RtcSession(
     }
 
     @Synchronized
+    internal fun sendClipboardText(text: String): Boolean {
+        if (stopped || !clipboard.isAvailable() || clipboardUtf8Size(text) == null) return false
+        val sent = sendControl(ClipboardCodec.encode(ClipboardText(text, clipboardSequence)))
+        if (sent) clipboardSequence++
+        return sent
+    }
+
+    @Synchronized
     fun setPerformanceStatsEnabled(enabled: Boolean) {
         if (stopped || performanceStatsEnabled == enabled) return
         performanceStatsEnabled = enabled
@@ -152,6 +182,8 @@ class RtcSession(
     fun close(reason: String = "已断开") {
         if (stopped) return
         stopped = true
+        clipboard.close()
+        if (clipboardTextEnabled) observer.onClipboardChanged()
         pendingMove = null
         if (inputFrameScheduled) {
             inputChoreographer.removeFrameCallback(inputFrameCallback)
@@ -230,10 +262,12 @@ class RtcSession(
             diagnostics.append("audio", "Requested Opus bitrate kbps=" + audioBitrateKbps)
             currentPeer.setLocalDescription(object : SimpleSdpObserver() {
                 override fun onSetSuccess() {
+                    val signaledSdp = StreamStatusCodec.advertiseInSdp(offer.description)
+                    offeredStreamStatusV12 = StreamStatusCodec.isAdvertised(signaledSdp)
                     sendSignal(
                         SignalFrame(
                             SignalType.DESCRIPTION,
-                            offer.description,
+                            signaledSdp,
                             offer.type.canonicalForm(),
                         ),
                     )
@@ -252,16 +286,26 @@ class RtcSession(
         }
 
         override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
+            iceDisconnected = state == PeerConnection.IceConnectionState.DISCONNECTED
             diagnostics.append("ice", "connection=$state")
             observer.onDiagnostics("ICE: $state")
             if (state == PeerConnection.IceConnectionState.FAILED) {
-                fail("ICE 直连失败；当前没有 TURN 回退")
+                fail("ICE 直连失败；当前没有 TURN 回退", SessionEnd.TRANSPORT_LOST)
             }
         }
 
         override fun onConnectionChange(state: PeerConnection.PeerConnectionState) {
+            peerDisconnected = state == PeerConnection.PeerConnectionState.DISCONNECTED
             diagnostics.append("peer", "connection=$state")
-            if (state == PeerConnection.PeerConnectionState.FAILED) fail("PeerConnection 失败")
+            when (state) {
+                PeerConnection.PeerConnectionState.CONNECTED -> updateClipboardTransport(connected = true)
+                PeerConnection.PeerConnectionState.DISCONNECTED,
+                PeerConnection.PeerConnectionState.CLOSED -> updateClipboardTransport(connected = false)
+                else -> Unit
+            }
+            if (state == PeerConnection.PeerConnectionState.FAILED ||
+                state == PeerConnection.PeerConnectionState.CLOSED
+            ) fail("PeerConnection 已中断", SessionEnd.TRANSPORT_LOST)
         }
 
         override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
@@ -354,7 +398,8 @@ class RtcSession(
                     sendSignal(SignalFrame(SignalType.READY))
                     maybeAcknowledge()
                 }
-                DataChannel.State.CLOSED -> if (!stopped) fail("控制 DataChannel 已关闭")
+                DataChannel.State.CLOSING -> updateClipboardTransport(connected = false)
+                DataChannel.State.CLOSED -> fail("控制 DataChannel 已关闭", SessionEnd.TRANSPORT_LOST)
                 else -> Unit
             }
         }
@@ -380,8 +425,14 @@ class RtcSession(
                 0
             }
             if (magic == Protocol.CLIPBOARD_MAGIC) {
-                val clipboard = ClipboardCodec.decode(bytes)
-                diagnostics.append("clipboard", "Received text bytes=${bytes.size - 16} seq=${clipboard.sequence}")
+                if (clipboardTextEnabled && clipboard.isAvailable() &&
+                    clipboard.receive(ClipboardCodec.decode(bytes).text)
+                ) observer.onClipboardChanged()
+                return
+            }
+            if (magic == Protocol.STREAM_STATUS_MAGIC) {
+                val status = StreamStatusCodec.decodeOrNull(bytes, streamStatusV12Agreed) ?: return
+                hostEncodeMs = status.encodeTimeUs?.toDouble()?.div(1_000)
                 return
             }
             if (streamHeader != null) throw IllegalArgumentException("重复的 StreamHeader")
@@ -393,10 +444,15 @@ class RtcSession(
             )
             observer.onStreamHeader(header)
             if (!sendControl(StreamReadyCodec.encode())) throw IllegalStateException("发送 StreamReady 失败")
+            if (clipboardTextEnabled) clipboard.markStreamReady()
             status("等待第一张 ${header.codec} 画面…")
         } catch (error: Throwable) {
             fail("控制消息无效：${error.message}")
         }
+    }
+
+    private fun updateClipboardTransport(connected: Boolean) {
+        if (clipboardTextEnabled && clipboard.setTransportConnected(connected)) observer.onClipboardChanged()
     }
 
     private inner class SignalListener : SignalWebSocket.Listener {
@@ -424,9 +480,19 @@ class RtcSession(
             }
         }
 
-        override fun onClosed(reason: String) {
-            if (!bootstrapComplete && !stopped) fail("WebRTC 握手完成前 WSS 关闭：$reason")
-            else diagnostics.append("signal", "WSS closed after bootstrap")
+        override fun onClosed(code: Int, reason: String) {
+            val cause = signalSessionEnd(code, reason)
+            val terminalMessage = when (cause) {
+                SessionEnd.REPLACED -> "连接已被另一会话接管"
+                SessionEnd.REVOKED -> "连接授权已撤销"
+                else -> null
+            }
+            when {
+                terminalMessage != null -> fail(terminalMessage, cause)
+                !bootstrapComplete -> fail("WebRTC 握手完成前 WSS 关闭：$reason")
+                // A signaling socket alone cannot prove the peer transport is down.
+                else -> diagnostics.append("signal", "WSS closed after bootstrap: $code")
+            }
         }
     }
 
@@ -465,7 +531,8 @@ class RtcSession(
                 )
                 val callback = object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
-                        onRemoteDescriptionSet()
+                        onRemoteDescriptionSet(description.type == SessionDescription.Type.ANSWER &&
+                            offeredStreamStatusV12 && StreamStatusCodec.isAdvertised(frame.value))
                     }
 
                     override fun onSetFailure(error: String) {
@@ -510,14 +577,16 @@ class RtcSession(
     }
 
     @Synchronized
-    private fun onRemoteDescriptionSet() {
+    private fun onRemoteDescriptionSet(streamStatusV12: Boolean) {
         if (stopped) return
         remoteSdpObserver = null
+        streamStatusV12Agreed = streamStatusV12
         remoteDescriptionSet = true
         val candidates = pendingCandidates.toList()
         pendingCandidates.clear()
         candidates.forEach { addRemoteCandidate(it, "queued trickle") }
         diagnostics.append("signal", "Remote SDP set; pending ICE=${candidates.size}")
+        maybeStartStream()
     }
 
     private fun addRemoteCandidate(candidate: IceCandidate, source: String) {
@@ -547,9 +616,11 @@ class RtcSession(
 
     @Synchronized
     private fun maybeStartStream() {
-        if (stopped || streamRequested || !bootstrapComplete || !videoTrackReady) return
+        if (stopped || streamRequested || !remoteDescriptionSet || !bootstrapComplete || !videoTrackReady) return
         streamRequested = true
-        if (!sendControl(ClientConfigCodec.encode(clientConfig))) {
+        if (sendControl(ClientConfigCodec.encode(clientConfig))) {
+            videoRequestedAtMs = SystemClock.elapsedRealtime()
+        } else {
             fail("发送 ClientConfig 失败")
         }
     }
@@ -632,7 +703,7 @@ class RtcSession(
             bytesReceived = number(members["bytesReceived"]),
             framesDecoded = number(members["framesDecoded"] ?: members["framesReceived"]),
             packetsLost = number(members["packetsLost"]),
-        )?.let(observer::onPerformanceStats)
+        )?.let { observer.onPerformanceStats(it.copy(hostEncodeMs = hostEncodeMs)) }
     }
 
     private fun reportIceStats(report: RTCStatsReport) {
@@ -703,11 +774,11 @@ class RtcSession(
     }
 
     @Synchronized
-    private fun fail(message: String) {
+    private fun fail(message: String, cause: SessionEnd = SessionEnd.UNKNOWN) {
         if (stopped) return
         diagnostics.append("error", message)
         close("连接已停止")
-        observer.onError(message)
+        observer.onError(message, cause)
     }
 
     private open inner class SimpleSdpObserver : SdpObserver {
