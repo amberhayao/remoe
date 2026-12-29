@@ -10,7 +10,6 @@ import top.ozaoza.remoe.protocol.ClientConfig
 import top.ozaoza.remoe.protocol.ClientConfigCodec
 import top.ozaoza.remoe.protocol.InputEventCodec
 import top.ozaoza.remoe.protocol.InputType
-import top.ozaoza.remoe.protocol.TextInputCodec
 import top.ozaoza.remoe.protocol.Protocol
 import top.ozaoza.remoe.protocol.ProtocolException
 import top.ozaoza.remoe.protocol.RemoteInputEvent
