@@ -895,7 +895,7 @@ if(BUILD_TESTING)
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
     target_link_libraries(remoe_dd_capture_failure_contract_test PRIVATE d3d11 dxgi)
     add_test(NAME dd_capture_failure_contract COMMAND remoe_dd_capture_failure_contract_test)
-    set_tests_properties(dd_capture_failure_contract PROPERTIES TIMEOUT 30)
+set_tests_properties(dd_capture_failure_contract PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
 
     if(REMOE_BUILD_X264_HOST)
         add_executable(remoe_x264_encoder_smoke

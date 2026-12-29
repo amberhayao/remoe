@@ -26,7 +26,9 @@
 
 #include <chrono>
 #include <cstdio>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace remoe {
 struct DesktopCaptureFailureTest {
@@ -54,7 +56,27 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("DesktopCapture acquire() failure contract\n");
 
-    remoe::DesktopCapture capture(0);
+    // The setup needs an interactive output and a driver that exposes DXGI
+    // duplication. Do not turn unrelated setup failures or acquire() failures
+    // into skips. Report the actual cause even on a fully buffered CI runner.
+    std::optional<remoe::DesktopCapture> fixture;
+    try {
+        fixture.emplace(0);
+    } catch (const std::exception& error) {
+        const std::string_view reason(error.what());
+        const bool unavailable =
+            reason == "display output index is out of range" ||
+            reason == "Query IDXGIOutput1 failed, HRESULT=0x80004002" ||
+            reason == "Query ID3D11VideoDevice failed, HRESULT=0x80004002" ||
+            reason == "Query ID3D11VideoContext failed, HRESULT=0x80004002" ||
+            reason == "D3D11CreateDevice failed, HRESULT=0x887A0004" ||
+            reason == "IDXGIOutput1::DuplicateOutput failed, HRESULT=0x887A0004" ||
+            reason == "IDXGIOutput1::DuplicateOutput failed, HRESULT=0x887A0028";
+        std::fprintf(stderr, "%s: desktop capture setup: %s\n",
+                     unavailable ? "SKIP" : "FAILED", error.what());
+        return unavailable ? 77 : 1;
+    }
+    auto& capture = *fixture;
     std::printf("  capture constructed (%ux%u)\n", capture.width(), capture.height());
 
     // The destination texture the caller supplies. DesktopCapture::acquire
