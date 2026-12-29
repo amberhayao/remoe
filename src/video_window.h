@@ -2,6 +2,7 @@
 
 #include "protocol.h"
 #include "presentation_gate.h"
+#include "video_codec.h"
 
 #include <Windows.h>
 #include <d3d11.h>
@@ -18,14 +19,16 @@
 
 namespace remoe {
 
-class IntelGraphicsAdapterNotFound final : public std::runtime_error {
+class VideoAdapterNotFound final : public std::runtime_error {
 public:
-    IntelGraphicsAdapterNotFound() : std::runtime_error("no Intel graphics adapter was found") {}
+    VideoAdapterNotFound() : std::runtime_error("No hardware D3D11 video presentation adapter found") {}
 };
 
 class VideoWindow {
 public:
-    VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_network = false);
+    VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_network = false,
+                VideoCodec codec = VideoCodec::AV1, ID3D11Device* device = nullptr);
+    static Microsoft::WRL::ComPtr<ID3D11Device> create_render_device();
     ~VideoWindow();
 
     VideoWindow(const VideoWindow&) = delete;
@@ -41,7 +44,7 @@ public:
     // Owner thread only. Keep the HWND and swap chain across Host worker changes.
     [[nodiscard]] bool reconnect_requested() const noexcept { return reconnect_requested_; }
     bool wait_for_reconnect(DWORD milliseconds);
-    void resume_playback();
+    void resume_playback(VideoCodec codec = VideoCodec::AV1);
     void detach_session() noexcept;
     int message_loop();
     [[nodiscard]] const char* loop_exit_reason() const noexcept { return loop_exit_reason_; }
@@ -81,6 +84,7 @@ private:
     bool waiting_for_frame_ = false;
     const char* loop_exit_reason_ = "not started";
     const bool weak_network_ = false;
+    VideoCodec codec_ = VideoCodec::AV1;
     std::atomic_bool rtp_received_{false};
     std::atomic_uint32_t host_target_bps_{0};
     std::atomic_bool host_target_changed_{false};

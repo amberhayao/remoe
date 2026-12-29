@@ -462,7 +462,7 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_websocket(
     WebRtcTransport::Role role, std::string signaling_invite_url,
     WebRtcTransport::Callbacks callbacks, std::chrono::milliseconds timeout,
     std::function<bool()> stop_requested, std::function<void()> on_signaling_open,
-    WebRtcTransport::VideoCodec video_codec, std::uint32_t audio_bitrate_bps) {
+    VideoCodecs video_codec, std::uint32_t audio_bitrate_bps) {
     auto stream = std::make_shared<WebSocketSignalingStream>();
     auto [signaling_url, session_id] = split_invite(std::move(signaling_invite_url));
     const std::string stun_url = derive_stun_url(signaling_url);
@@ -488,7 +488,7 @@ std::unique_ptr<WebRtcTransport> establish_managed_host_webrtc(
     std::string signaling_url, const ManagedHostIdentity& identity,
     WebRtcTransport::Callbacks callbacks, std::chrono::milliseconds timeout,
     std::function<bool()> stop_requested, std::function<void()> on_signaling_open,
-    WebRtcTransport::VideoCodec video_codec, std::uint32_t audio_bitrate_bps) {
+    VideoCodecs video_codec, std::uint32_t audio_bitrate_bps) {
     if (!valid_managed_host_identity(identity)) {
         throw std::invalid_argument("Managed Host identity is invalid; run with --repair");
     }

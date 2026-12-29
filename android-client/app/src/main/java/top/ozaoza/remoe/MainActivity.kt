@@ -16,12 +16,14 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -55,10 +57,13 @@ import top.ozaoza.remoe.binding.ManagedHostConnector
 import top.ozaoza.remoe.binding.ManagedHostRequest
 import top.ozaoza.remoe.binding.QrScannerActivity
 import top.ozaoza.remoe.clipboard.ClipboardPanel
+import top.ozaoza.remoe.clipboard.FileClipboardPanel
 import top.ozaoza.remoe.input.RemoteCursorView
+import top.ozaoza.remoe.input.RemotePointer
 import top.ozaoza.remoe.input.RemoteKeyPanels
 import top.ozaoza.remoe.input.RemoteStatsView
 import top.ozaoza.remoe.input.RemoteToolbar
+import top.ozaoza.remoe.input.ToolbarIcon
 import top.ozaoza.remoe.input.RemoteTouchController
 import top.ozaoza.remoe.input.RemoteKeyboardController
 import top.ozaoza.remoe.input.RemoteKeyboardView
@@ -73,8 +78,16 @@ import top.ozaoza.remoe.rtc.SessionResumePolicy
 import top.ozaoza.remoe.rtc.TextureViewVideoRenderer
 import top.ozaoza.remoe.signaling.ConnectionInvite
 import top.ozaoza.remoe.signaling.InviteParser
+import top.ozaoza.remoe.protocol.InputType as RemoteInputType
+import top.ozaoza.remoe.protocol.RemoteInputEvent
+import top.ozaoza.remoe.protocol.CursorState
+import top.ozaoza.remoe.protocol.SessionExtension
+import top.ozaoza.remoe.protocol.DisplayCatalog
+import top.ozaoza.remoe.protocol.DisplayTarget
+import top.ozaoza.remoe.protocol.SessionDisplayCodec
 import top.ozaoza.remoe.protocol.StreamHeader
 import top.ozaoza.remoe.protocol.VideoRateControl
+import top.ozaoza.remoe.settings.ConnectionOrientation
 import top.ozaoza.remoe.settings.RemoteControlSettings
 import top.ozaoza.remoe.settings.RemoteOrientation
 import top.ozaoza.remoe.settings.SessionConnectionSettingsView
@@ -90,9 +103,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var remoteRoot: FrameLayout
     private lateinit var remoteViewport: FrameLayout
     private lateinit var remoteTouchLayer: RemoteKeyboardView
-    private val keyboardController = RemoteKeyboardController { session?.sendInput(it) == true }
+    private val keyboardController = RemoteKeyboardController(::sendOutsideTextMirror)
     private lateinit var keyboardButton: Button
     private lateinit var keyboardBar: HorizontalScrollView
+    private lateinit var textMirrorPreview: TextView
     private lateinit var clipboardPanel: ClipboardPanel
     private val modifierButtons = mutableMapOf<Int, Button>()
     private var keyboardVisible = false
@@ -103,9 +117,12 @@ class MainActivity : ComponentActivity() {
     private lateinit var fpsInput: EditText
     private lateinit var bitrateInput: EditText
     private lateinit var audioBitrateInput: EditText
+    private lateinit var receiveAudioCheck: CheckBox
     private lateinit var scaleInput: EditText
     private lateinit var qualityInput: EditText
     private lateinit var rateControlButton: Button
+    private lateinit var weakNetworkCheck: CheckBox
+    private lateinit var dynamicResolutionCheck: CheckBox
     private lateinit var statusView: TextView
     private lateinit var diagnosticsView: TextView
     private lateinit var connectButton: Button
@@ -119,6 +136,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var remoteStopButton: Button
     private lateinit var remoteToolbar: RemoteToolbar
     private lateinit var remoteMenuButton: Button
+    private lateinit var displayButton: Button
+    private var displayPicker: AlertDialog? = null
+    private var autoVirtualRequested = false
+    private var renderedDisplayGeneration = 0
     private lateinit var touchModeButton: Button
     private lateinit var performanceButton: Button
     private lateinit var performanceStatsView: RemoteStatsView
@@ -141,6 +162,7 @@ class MainActivity : ComponentActivity() {
         val target: SessionResumePolicy.Desktop,
         val width: Int,
         val height: Int,
+        val display: DisplayTarget?,
         val snapshot: ViewportTransform.Snapshot,
     )
     private var reconnectViewport: ReconnectViewport? = null
@@ -161,6 +183,9 @@ class MainActivity : ComponentActivity() {
     private var activeBinding: ActiveBinding? = null
     private var bindingForeground = false
     private var session: RtcSession? = null
+    private val fileClipboardPanel = FileClipboardPanel(this) { session?.fileClipboard }
+    private lateinit var nextFileClipboard: CheckBox
+    private var fileClipboardConsentGeneration: Long? = null
     private var remoteTrack: VideoTrack? = null
     private var remoteVideoSink: VideoSink? = null
     private var selectedRateControl = VideoRateControl.CBR
@@ -170,6 +195,14 @@ class MainActivity : ComponentActivity() {
             setRemoteMenuExpanded(false)
             closeKeyPanel()
         }
+    }
+    private val connectionOrientation = ConnectionOrientation()
+    private var remotePointer = RemotePointer()
+    private val cursorRefresh = Runnable { renderRemoteCursor() }
+    private var cursorFramePending = false
+    private val cursorFrame = Runnable {
+        cursorFramePending = false
+        renderRemoteCursor()
     }
     private var remoteModeActive = false
     private var connectionPreparing = false
@@ -194,6 +227,15 @@ class MainActivity : ComponentActivity() {
         sessionSettings = SessionConnectionSettingsView(this)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
 
+        textMirrorPreview = TextView(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), 0, dp(8), 0)
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.rgb(17, 26, 34))
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.START
+            visibility = View.GONE
+        }
         remoteTouchLayer = RemoteKeyboardView(this).apply {
             sendText = { text ->
                 val sent = runCatching {
@@ -201,6 +243,13 @@ class MainActivity : ComponentActivity() {
                 }.getOrDefault(false)
                 if (!sent) Toast.makeText(this@MainActivity, "文字发送失败，请检查连接", Toast.LENGTH_SHORT).show()
                 sent
+            }
+            mirrorEnabled = ::canMirrorText
+            onMirrorChanged = ::renderTextMirror
+            sendTextEdit = { backspaces, text, base ->
+                val sequence = runCatching { session?.sendTextEdit(backspaces, text, base) }.getOrNull()
+                if (sequence == null) Toast.makeText(this@MainActivity, "差分文字发送失败，已清空镜像", Toast.LENGTH_SHORT).show()
+                sequence
             }
             sendKey = ::sendRemoteKey
             tapKey = keyboardController::tap
@@ -226,7 +275,7 @@ class MainActivity : ComponentActivity() {
         keyboardButton = secondaryButton("键盘").apply {
             isFocusable = false
             setOnClickListener {
-                setRemoteMenuExpanded(false)
+                remoteToolbar.collapseAfterAction()
                 if (keyboardVisible) hideRemoteKeyboard() else showRemoteKeyboard()
             }
         }
@@ -234,25 +283,37 @@ class MainActivity : ComponentActivity() {
         touchModeButton = action(touchModeAction()) {
             updateControls(controls.copy(direct = !controls.direct))
         }
+        displayButton = action("屏幕") { showDisplayPicker() }.apply { visibility = View.GONE }
         remoteToolbar = RemoteToolbar(this, remoteMenuButton, listOf(
-            keyboardButton,
-            action("屏幕键盘") { openKeyPanel(shortcuts = false) },
-            action("快捷键") { openKeyPanel(shortcuts = true) },
-            touchModeButton,
+            keyboardButton.withIcon(ToolbarIcon.KEYBOARD),
+            action("屏幕键盘") { openKeyPanel(shortcuts = false) }.withIcon(ToolbarIcon.SCREEN_KEYBOARD),
+            action("快捷键") { openKeyPanel(shortcuts = true) }.withIcon(ToolbarIcon.SHORTCUTS),
+            touchModeButton.withIcon(ToolbarIcon.TOUCH),
             action("旋转画面") {
                 val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
                 val direction = if (landscape) RemoteOrientation.PORTRAIT else RemoteOrientation.LANDSCAPE
                 updateControls(controls.copy(orientation = direction))
-            },
-            action("适应窗口") { touchController?.fitViewport() },
-            action("手势与画面") { editControls() },
-            performanceButton,
-            action("工具栏设置") { remoteToolbar.showSettings() },
-            remoteStopButton,
+            }.withIcon(ToolbarIcon.ROTATE),
+            action("适应窗口") { touchController?.fitViewport() }.withIcon(ToolbarIcon.FIT),
+            action("手势与画面") { editControls() }.withIcon(ToolbarIcon.CONTROLS),
+            performanceButton.withIcon(ToolbarIcon.PERFORMANCE),
+            action("工具栏设置") { remoteToolbar.showSettings() }.withIcon(ToolbarIcon.SETTINGS),
+            remoteStopButton.withIcon(ToolbarIcon.DISCONNECT),
             action("剪贴板") {
                 hideRemoteKeyboard()
-                session?.let { clipboardPanel.show(it.clipboard, it::sendClipboardText) }
-            },
+                session?.let { active ->
+                    clipboardPanel.show(
+                        active.clipboard,
+                        active::sendClipboardText,
+                        active.hostClipboardHistory.takeIf {
+                            active.supportsExtension(top.ozaoza.remoe.protocol.SessionExtension.CLIPBOARD_HISTORY)
+                        },
+                        active::setClipboardHistoryEnabled,
+                        fileClipboardPanel::show.takeIf { active.fileClipboard?.ready == true },
+                    )
+                }
+            }.withIcon(ToolbarIcon.CLIPBOARD),
+            displayButton.withIcon(ToolbarIcon.DISPLAY),
         ), ::setRemoteMenuExpanded).apply { visibility = View.GONE }
         performanceStatsView = RemoteStatsView(this).apply { visibility = View.GONE }
         renderPerformanceStats(RtcPerformanceStats())
@@ -295,6 +356,9 @@ class MainActivity : ComponentActivity() {
                 dp(48),
                 Gravity.BOTTOM,
             ))
+            addView(textMirrorPreview, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(32), Gravity.BOTTOM,
+            ).apply { bottomMargin = dp(48) })
         }
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
             WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
@@ -304,6 +368,8 @@ class MainActivity : ComponentActivity() {
             keyboardVisible = imeVisible
             keyboardButton.text = if (imeVisible) "隐藏键盘" else "键盘"
             keyboardBar.visibility = if (imeVisible) View.VISIBLE else View.GONE
+            if (!imeVisible) textMirrorPreview.visibility = View.GONE
+            else if (canMirrorText() && textMirrorPreview.visibility != View.VISIBLE) renderTextMirror("")
             remoteRoot.setPadding(0, 0, 0, if (imeVisible) {
                 insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             } else 0)
@@ -332,6 +398,12 @@ class MainActivity : ComponentActivity() {
         }
         audioBitrateInput = editText("", InputType.TYPE_CLASS_NUMBER).apply {
             setText(storedVideoSettings.audioBitrateKbps.toString())
+            isEnabled = false
+        }
+        receiveAudioCheck = CheckBox(this).apply {
+            text = "接收电脑声音（仅本次）"
+            isSaveEnabled = false
+            setOnCheckedChangeListener { _, checked -> audioBitrateInput.isEnabled = checked }
         }
         scaleInput = editText("", InputType.TYPE_CLASS_NUMBER).apply {
             setText(storedVideoSettings.scalePercent.toString())
@@ -350,6 +422,7 @@ class MainActivity : ComponentActivity() {
                 renderRateControl()
             }
         }
+        val networkChoices = buildNetworkChoices()
         renderRateControl()
         statusView = textView(15f, Color.WHITE).apply { typeface = Typeface.DEFAULT_BOLD }
         diagnosticsView = textView(11f, Color.rgb(205, 214, 228)).apply {
@@ -403,6 +476,8 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.VERTICAL
             addView(primaryVideoSettings, matchWrap())
             addView(qualityVideoSettings, matchWrap(top = 8))
+            addView(receiveAudioCheck, matchWrap(top = 4))
+            addView(networkChoices, matchWrap(top = 8))
             addView(secondaryButton("").also(sessionSettings::attach), matchWrap(top = 8))
         }
         val actions = LinearLayout(this).apply {
@@ -438,6 +513,12 @@ class MainActivity : ComponentActivity() {
                 typeface = Typeface.DEFAULT_BOLD
             }, matchWrap(top = 30))
             addView(accountActions, matchWrap(top = 8))
+            nextFileClipboard = CheckBox(context).apply {
+                text = "下次手动连接允许文件收发（电脑可能发来文件，另存需确认）"
+                setTextColor(Color.WHITE)
+                isSaveEnabled = false
+            }
+            addView(nextFileClipboard, matchWrap(top = 8))
             addView(hostListView, matchWrap(top = 12))
             val invitePanel = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -476,7 +557,7 @@ class MainActivity : ComponentActivity() {
                 typeface = Typeface.DEFAULT_BOLD
             }, matchWrap(top = 30))
             addView(textView(12f, Color.rgb(145, 154, 170)).apply {
-                text = "与 Web 端一致；固定质量模式下数值越小画质越高"
+                text = "固定质量仅使用 AV1；数值越小画质越高"
             }, matchWrap(top = 4))
             addView(videoSettings, matchWrap(top = 10))
             addView(secondaryButton("开发工具").apply {
@@ -830,9 +911,10 @@ class MainActivity : ComponentActivity() {
         if (!nativeSessionStore.isCurrent(account) || session != null || connectionPreparing) return
         val video = readConnectionSettings() ?: return
         val generation = sessionPolicy.start(hostId, account) ?: return
+        captureFileClipboardConsent(generation)
         reconnectViewport = reconnectViewport?.takeIf { it.target.matches(sessionPolicy.desktop(generation)) }
         bindingHandler.removeCallbacks(tryResume)
-        requestManagedInvite(generation, hostId, account, video, ManagedHostRequest.Connect)
+        requestManagedInvite(generation, hostId, account, video, ManagedHostRequest.Connect, consumeReceiveAudio())
     }
 
     private fun requestManagedInvite(
@@ -841,6 +923,7 @@ class MainActivity : ComponentActivity() {
         account: NativeSessionScope,
         video: VideoConnectionSettings,
         operation: ManagedHostRequest,
+        receiveAudio: Boolean = false,
     ) {
         fun current() = sessionPolicy.isCurrent(generation) && sessionPolicy.foreground
         if (!current() || !nativeSessionStore.isCurrent(account)) return
@@ -856,7 +939,7 @@ class MainActivity : ComponentActivity() {
             onInvite = { response ->
                 val invite = response.invite
                 if (sessionPolicy.acceptManagedInvite(generation, response.connectionId, invite.sessionId)) {
-                    startRtc(generation, invite, video, account)
+                    startRtc(generation, invite, video, account, receiveAudio)
                 } else {
                     val message = if (recovering) ManagedHostConnector.RECOVERY_FAILED else "没有收到有效的新邀请"
                     finishConnectionAttempt(generation, message)
@@ -899,15 +982,26 @@ class MainActivity : ComponentActivity() {
         }
         val video = readConnectionSettings() ?: return
         val generation = sessionPolicy.start() ?: return
+        captureFileClipboardConsent(generation)
         reconnectViewport = null
         bindingHandler.removeCallbacks(tryResume)
-        startRtc(generation, invite, video)
+        startRtc(generation, invite, video, receiveAudio = consumeReceiveAudio())
+    }
+
+    private fun consumeReceiveAudio(): Boolean = receiveAudioCheck.isChecked.also {
+        receiveAudioCheck.isChecked = false
+    }
+
+    private fun captureFileClipboardConsent(generation: Long) {
+        fileClipboardConsentGeneration = generation.takeIf { nextFileClipboard.isChecked }
+        nextFileClipboard.isChecked = false
     }
 
     private fun readConnectionSettings(): VideoConnectionSettings? {
         val fps = fpsInput.text.toString().toIntOrNull()
         val bitrateMbps = bitrateInput.text.toString().toIntOrNull()
-        val audioBitrateKbps = audioBitrateInput.text.toString().toIntOrNull()
+        val audioBitrateKbps = if (receiveAudioCheck.isChecked) audioBitrateInput.text.toString().toIntOrNull()
+            else videoSettingsStore.load().audioBitrateKbps
         val scale = scaleInput.text.toString().toIntOrNull()
         val quality = qualityInput.text.toString().toIntOrNull()
         if (fps !in 1..240 || bitrateMbps !in 1..1000 || scale !in 10..100 ||
@@ -931,9 +1025,13 @@ class MainActivity : ComponentActivity() {
         invite: ConnectionInvite,
         videoSettings: VideoConnectionSettings,
         account: NativeSessionScope? = null,
+        receiveAudio: Boolean = false,
     ) {
         sessionVideoSettings = videoSettings
         val config = videoSettings.toClientConfig()
+        val videoCodecPreference = sessionSettings.load().videoCodecPreference
+        val weakNetwork = videoSettingsStore.weakNetwork
+        val dynamicResolution = videoSettingsStore.dynamicResolution
         videoSettingsStore.save(videoSettings)
         diagnosticsView.text = "log: ${app.diagnosticLog.path()}"
         updateConnectionControls(busy = true)
@@ -951,14 +1049,21 @@ class MainActivity : ComponentActivity() {
                 runtime.onSuccess { readyRuntime ->
                     try {
                         ensureRemoteRenderer(generation, readyRuntime)
+                        val fileConsent = fileClipboardConsentGeneration == generation
+                        fileClipboardConsentGeneration = null
                         val readySession = RtcSession(
                             runtime = readyRuntime,
                             httpClient = if (account == null) app.httpClient else bindingClient.managedSignalTransport,
                             invite = invite,
                             clientConfig = config,
                             audioBitrateKbps = videoSettings.audioBitrateKbps,
+                            receiveAudio = receiveAudio,
+                            videoCodecPreference = videoCodecPreference,
+                            weakNetwork = weakNetwork,
+                            dynamicResolution = dynamicResolution,
                             diagnostics = app.diagnosticLog,
                             observer = sessionObserver(generation),
+                            fileClipboardContext = this.takeIf { fileConsent },
                         )
                         session = readySession
                         connectionPreparing = false
@@ -996,6 +1101,7 @@ class MainActivity : ComponentActivity() {
         cancelBackgroundSuspend()
         managedConnector.cancel()
         connectionPreparing = false
+        fileClipboardPanel.dismiss()
         clipboardPanel.dismiss()
         hideRemoteKeyboard()
         touchController?.cancel()
@@ -1012,6 +1118,8 @@ class MainActivity : ComponentActivity() {
 
     private fun updateConnectionControls(busy: Boolean) {
         connectButton.isEnabled = !busy
+        receiveAudioCheck.isEnabled = !busy
+        audioBitrateInput.isEnabled = !busy && receiveAudioCheck.isChecked
         disconnectButton.isEnabled = busy
         codecProbeButton.isEnabled = !busy
     }
@@ -1049,14 +1157,46 @@ class MainActivity : ComponentActivity() {
             })
             setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
             setMirror(false)
+            onDisplayFramePresented = displayPresented@ { displayGeneration ->
+                if (!sessionPolicy.isCurrent(generation) || renderedDisplayGeneration == displayGeneration) return@displayPresented
+                val active = session ?: return@displayPresented
+                touchController?.cancel()
+                touchController?.resetViewport()
+                // TextureView may deliver its update before the new fit layout has run.
+                remoteViewport.post {
+                    if (session === active && sessionPolicy.isCurrent(generation) && active.displayFramePresented(displayGeneration)) {
+                        renderedDisplayGeneration = displayGeneration
+                        clearPresentedDisplay(displayGeneration)
+                        touchController?.refreshPointerPosition()
+                        showStatus("已切换屏幕")
+                    }
+                }
+            }
         }
         renderer = readyRenderer
         touchController = RemoteTouchController(
             view = remoteTouchLayer,
             contentView = readyRenderer,
-            send = { input -> session?.sendInput(input) == true },
-            onPointerMoved = ::positionRemoteCursor,
-        ).apply { applyControls() }
+            send = ::sendOutsideTextMirror,
+        ).apply {
+            onRemotePointerMoved = { x, y ->
+                remotePointer.local = RemotePointer.Point(x, y)
+                renderRemoteCursor()
+            }
+            onGestureStart = {
+                bindingHandler.removeCallbacks(cursorRefresh)
+                remotePointer.touchStarted(cursorMode(), SystemClock.elapsedRealtime())
+                    .also { renderRemoteCursor() }
+                    ?.let { it.x to it.y }
+            }
+            onGestureEnd = {
+                remotePointer.touchEnded(SystemClock.elapsedRealtime())
+                bindingHandler.removeCallbacks(cursorRefresh)
+                bindingHandler.postDelayed(cursorRefresh, RemotePointer.TOUCH_HOLD_MS)
+            }
+            onTouchDown = remoteToolbar::collapseLabelsNow
+            applyControls()
+        }
         remoteViewport.addView(readyRenderer, 0, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -1067,8 +1207,17 @@ class MainActivity : ComponentActivity() {
     private fun releaseRemoteRenderer() {
         cancelFirstFrameCheck()
         streamHeader = null
+        displayPicker?.dismiss()
+        displayPicker = null
+        displayButton.visibility = View.GONE
+        autoVirtualRequested = false
+        renderedDisplayGeneration = 0
         touchController?.dispose()
         touchController = null
+        remoteCursor.removeCallbacks(cursorFrame)
+        cursorFramePending = false
+        bindingHandler.removeCallbacks(cursorRefresh)
+        remotePointer = RemotePointer()
         renderer?.let { readyRenderer ->
             remoteViewport.removeView(readyRenderer)
             readyRenderer.release()
@@ -1090,7 +1239,7 @@ class MainActivity : ComponentActivity() {
                         app.diagnosticLog.append("renderer",
                             "first sink frame=${frame.buffer.width}x${frame.buffer.height} rotation=${frame.rotation}")
                     }
-                    currentRenderer.onFrame(frame)
+                    currentRenderer.onDisplayFrame(frame, session?.decodedDisplayFrame(frame.rotatedWidth, frame.rotatedHeight))
                 }
             }
             remoteTrack = track
@@ -1117,16 +1266,51 @@ class MainActivity : ComponentActivity() {
                 "${header.bitrateBps / 1_000_000.0} Mbps CBR"
             }
             showStatus("${header.codec} ${header.width}×${header.height} · ${header.fpsNum} FPS · $rate")
-            if (restoringViewport) touchController?.refreshPointerPosition()
+            if (keyboardVisible && canMirrorText()) renderTextMirror("")
+            if (restoringViewport || cursorMode() != RemotePointer.Mode.TOUCH) touchController?.refreshPointerPosition()
             else touchController?.syncPointerPosition()
         }
 
+        override fun onCursorState(state: CursorState) = postSessionUi(generation) {
+            remotePointer.receive(state)
+            // Position reports can arrive more often than the UI draws.
+            if (!cursorFramePending) {
+                cursorFramePending = true
+                remoteCursor.postOnAnimation(cursorFrame)
+            }
+        }
+
         override fun onPerformanceStats(stats: RtcPerformanceStats) = postSessionUi(generation) {
-            renderPerformanceStats(stats)
+            if (showPerformanceStats) renderPerformanceStats(stats)
+        }
+
+        override fun onDisplayCatalog(catalog: DisplayCatalog) = postSessionUi(generation) {
+            displayButton.visibility = View.VISIBLE
+            if (catalog.result != 0) showStatus("无法更改屏幕；请刷新清单后重试")
+            if (catalog.generation != renderedDisplayGeneration) {
+                touchController?.cancel()
+                remotePointer.clearDisplay()
+                renderRemoteCursor()
+                remoteTouchLayer.breakTextMirror()
+                reconnectViewport = null
+            } else {
+                restoreViewportAfterReconnect()
+            }
+            val autoOpen = getPreferences(MODE_PRIVATE).getBoolean("auto_virtual_display", false)
+            if (autoOpen && !autoVirtualRequested && catalog.canOpenVirtual &&
+                catalog.targets.any { !it.virtual } && catalog.targets.none { it.id == catalog.active && it.virtual }
+            ) {
+                autoVirtualRequested = true
+                sendDisplayRequest(SessionDisplayCodec.OPEN_VIRTUAL)
+            }
         }
 
         override fun onClipboardChanged() = postSessionUi(generation) {
             clipboardPanel.onClipboardChanged()
+        }
+
+        override fun onFileClipboardChanged() = postSessionUi(generation) {
+            fileClipboardPanel.refresh()
         }
 
         override fun onDiagnostics(summary: String) = postSessionUi(generation) {
@@ -1162,8 +1346,11 @@ class MainActivity : ComponentActivity() {
         val target = sessionPolicy.desktop()?.takeIf { nativeSessionStore.isCurrent(it.account) } ?: return null
         val header = streamHeader
         if (header != null && renderer?.frameHealth?.hasDrawn() == true) {
+            val catalog = session?.displayCatalog()
+            if (catalog != null && (catalog.currentTarget == null || catalog.generation != renderedDisplayGeneration)) return null
+            if (catalog == null && session?.supportsExtension(SessionExtension.DISPLAYS) == true) return null
             val snapshot = touchController?.snapshotViewport()
-            if (snapshot != null) return ReconnectViewport(target, header.width, header.height, snapshot)
+            if (snapshot != null) return ReconnectViewport(target, header.width, header.height, catalog?.currentTarget, snapshot)
         }
         return reconnectViewport?.takeIf { it.target.matches(target) }
     }
@@ -1171,7 +1358,10 @@ class MainActivity : ComponentActivity() {
     private fun restoreViewportAfterReconnect() {
         val saved = reconnectViewport ?: return
         val header = streamHeader ?: return
-        if (!saved.target.matches(sessionPolicy.desktop()) || !nativeSessionStore.isCurrent(saved.target.account) ||
+        val catalog = session?.displayCatalog()
+        if (catalog == null && session?.supportsExtension(SessionExtension.DISPLAYS) == true) return
+        if (catalog?.currentTarget != saved.display || (catalog != null && catalog.currentTarget == null) ||
+            !saved.target.matches(sessionPolicy.desktop()) || !nativeSessionStore.isCurrent(saved.target.account) ||
             header.width != saved.width || header.height != saved.height
         ) {
             reconnectViewport = null
@@ -1233,6 +1423,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         bindingForeground = false
+        trackConnectionOrientation()
         sessionPolicy.foregroundChanged(false)
         bindingHandler.removeCallbacks(bindingPoll)
         bindingHandler.removeCallbacks(tryResume)
@@ -1257,6 +1448,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        fileClipboardPanel.dismiss()
         clipboardPanel.dismiss()
         hideRemoteKeyboard()
         touchController?.cancel()
@@ -1266,6 +1458,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         bindingForeground = true
+        trackConnectionOrientation()
         cancelBackgroundSuspend()
         val settings = sessionSettings.load()
         // Handler uses uptime; elapsed realtime also counts time spent asleep or frozen.
@@ -1335,12 +1528,18 @@ class MainActivity : ComponentActivity() {
         if (sessionPolicy.isCurrent(generation)) action()
     }
 
+    private fun trackConnectionOrientation() {
+        connectionOrientation.watch(this,
+            bindingForeground && !remoteModeActive && controls.orientation == RemoteOrientation.AT_CONNECT)
+    }
+
     private fun enterRemoteMode() {
         remoteModeActive = true
+        trackConnectionOrientation()
         remoteCursor.visibility = View.INVISIBLE
         touchController?.resetViewport()
         setRemoteMenuExpanded(false)
-        requestedOrientation = controls.orientation.requested
+        requestedOrientation = connectionOrientation.requested(controls.orientation)
         controlPanel.visibility = View.GONE
         remoteTouchLayer.isFocusableInTouchMode = true
         remoteTouchLayer.requestFocus()
@@ -1357,6 +1556,7 @@ class MainActivity : ComponentActivity() {
         clipboardPanel.dismiss()
         hideRemoteKeyboard()
         remoteModeActive = false
+        trackConnectionOrientation()
         remoteTouchLayer.clearFocus()
         remoteTouchLayer.isFocusable = false
         remoteCursor.visibility = View.GONE
@@ -1371,6 +1571,22 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, true)
     }
 
+    private fun canMirrorText(): Boolean = controls.mirroredText && !keyboardController.shortcutHeld() &&
+        session?.supportsExtension(SessionExtension.TEXT_EDITS) == true
+
+    private fun renderTextMirror(text: String?) {
+        textMirrorPreview.text = text?.ifEmpty { "文字镜像（清空后仍可继续退格）" }.orEmpty()
+        textMirrorPreview.visibility = if (text != null && keyboardVisible) View.VISIBLE else View.GONE
+        if (::remoteViewport.isInitialized) reserveKeyboardSpace()
+    }
+
+    private fun sendOutsideTextMirror(event: RemoteInputEvent): Boolean {
+        if (event.type != RemoteInputType.MOUSE_MOVE && event.type != RemoteInputType.MOUSE_MOVE_RELATIVE) {
+            remoteTouchLayer.breakTextMirror()
+        }
+        return session?.sendInput(event) == true
+    }
+
     private fun sendRemoteKey(event: KeyEvent): Boolean {
         if (!remoteModeActive) return false
         val handled = when (event.action) {
@@ -1378,7 +1594,11 @@ class MainActivity : ComponentActivity() {
             KeyEvent.ACTION_UP -> keyboardController.keyUp(event.keyCode)
             else -> false
         }
-        if (handled) renderModifierButtons()
+        if (handled) {
+            if (keyboardController.shortcutHeld()) renderTextMirror(null)
+            else if (canMirrorText() && textMirrorPreview.visibility != View.VISIBLE) renderTextMirror("")
+            renderModifierButtons()
+        }
         return handled
     }
 
@@ -1437,6 +1657,8 @@ class MainActivity : ComponentActivity() {
                     } else {
                         keyboardController.tap(keyCode)
                     }
+                    if (keyboardController.shortcutHeld()) renderTextMirror(null)
+                    else if (canMirrorText() && textMirrorPreview.visibility != View.VISIBLE) renderTextMirror("")
                     renderModifierButtons()
                 }
             }
@@ -1552,26 +1774,110 @@ class MainActivity : ComponentActivity() {
             marginStart = dp(start)
         }
 
+    private fun buildNetworkChoices(): LinearLayout {
+        fun choice(label: String, saved: Boolean, save: (Boolean) -> Unit) = CheckBox(this).apply {
+            text = label
+            isChecked = saved
+            setTextColor(Color.rgb(225, 232, 240))
+            setOnCheckedChangeListener { _, checked -> save(checked) }
+        }
+        weakNetworkCheck = choice("弱网优先", videoSettingsStore.weakNetwork) {
+            videoSettingsStore.weakNetwork = it
+        }
+        dynamicResolutionCheck = choice("动态分辨率（AV1）", videoSettingsStore.dynamicResolution) {
+            videoSettingsStore.dynamicResolution = it
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(weakNetworkCheck, weightedColumn())
+            addView(dynamicResolutionCheck, weightedColumn(start = 8))
+        }
+    }
+
     private fun renderRateControl() {
         val fixedQuality = selectedRateControl == VideoRateControl.FIXED_QUALITY
         rateControlButton.text = if (fixedQuality) "固定质量" else "CBR"
         qualityInput.isEnabled = fixedQuality
         qualityInput.alpha = if (fixedQuality) 1f else 0.45f
+        for (choice in listOf(weakNetworkCheck, dynamicResolutionCheck)) {
+            choice.isEnabled = !fixedQuality
+            choice.alpha = if (fixedQuality) 0.45f else 1f
+        }
     }
 
     private fun setPerformanceStatsVisible(visible: Boolean) {
         showPerformanceStats = visible
-        performanceButton.text = if (visible) "隐藏性能" else "性能"
+        remoteToolbar.setActionLabel(performanceButton, if (visible) "隐藏性能" else "性能", active = visible)
         performanceStatsView.visibility = if (visible) View.VISIBLE else View.GONE
         if (visible) remoteToolbar.bringToFront()
         if (!visible) renderPerformanceStats(RtcPerformanceStats())
         session?.setPerformanceStatsEnabled(visible)
     }
 
+    private fun sendDisplayRequest(op: Int, a: Int = 0, b: Int = 0) {
+        touchController?.cancel()
+        if (session?.requestDisplay(op, a, b) != true) {
+            showStatus("屏幕操作不可用或正在切换")
+        } else {
+            showStatus("正在处理屏幕请求…")
+        }
+    }
+
+    private fun showDisplayPicker() {
+        val active = session ?: return
+        val catalog = active.displayCatalog() ?: return
+        hideRemoteKeyboard()
+        val labels = mutableListOf<String>()
+        val handlers = mutableListOf<() -> Unit>()
+        fun item(label: String, action: () -> Unit) {
+            labels.add(label)
+            handlers.add(action)
+        }
+        if (!catalog.locked) {
+            catalog.targets.forEachIndexed { index, target ->
+                val name = if (target.virtual) "虚拟屏" else "实体屏 ${index + 1}"
+                val current = if (catalog.active == target.id) "（当前）" else ""
+                item("$name · ${target.mode.width}×${target.mode.height}$current") {
+                    if (catalog.active != target.id) sendDisplayRequest(SessionDisplayCodec.SELECT, target.id)
+                }
+            }
+            if (catalog.canOpenVirtual && catalog.targets.none { it.virtual }) {
+                item("请求虚拟屏") { sendDisplayRequest(SessionDisplayCodec.OPEN_VIRTUAL) }
+            }
+            if (catalog.modes.isNotEmpty()) {
+                item("虚拟屏分辨率") {
+                    displayPicker = AlertDialog.Builder(this).setTitle("虚拟屏分辨率")
+                        .setItems(catalog.modes.map { "${it.width}×${it.height}" }.toTypedArray()) { _, index ->
+                            if (session === active) {
+                                val mode = catalog.modes[index]
+                                sendDisplayRequest(SessionDisplayCodec.RESIZE_VIRTUAL, mode.width, mode.height)
+                            }
+                        }.setNegativeButton("关闭", null).show()
+                }
+            }
+            val prefs = getPreferences(MODE_PRIVATE)
+            val autoOpen = prefs.getBoolean("auto_virtual_display", false)
+            if (catalog.canOpenVirtual || autoOpen) {
+                item(if (autoOpen) "关闭自动请求虚拟屏" else "连接后自动请求虚拟屏") {
+                    prefs.edit().putBoolean("auto_virtual_display", !autoOpen).apply()
+                }
+            }
+            item("刷新清单") {
+                if (!active.requestDisplay(SessionDisplayCodec.LIST)) showStatus("无法刷新屏幕清单")
+            }
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("远程屏幕").setNegativeButton("关闭", null)
+        if (catalog.locked) dialog.setMessage("主机已固定目标，不能在会话内切换屏幕。")
+        else dialog.setItems(labels.toTypedArray()) { _, index -> if (session === active) handlers[index]() }
+        displayPicker = dialog.show()
+    }
+
+    private fun Button.withIcon(icon: ToolbarIcon) = RemoteToolbar.Action(this, icon)
+
     private fun action(label: String, run: () -> Unit): Button = secondaryButton(label).apply {
         isFocusable = false
         setOnClickListener {
-            setRemoteMenuExpanded(false)
+            remoteToolbar.collapseAfterAction()
             run()
         }
     }
@@ -1581,12 +1887,22 @@ class MainActivity : ComponentActivity() {
     private fun editControls() = showControlSettings(this, controls, ::updateControls)
 
     private fun updateControls(value: RemoteControlSettings) {
+        val textModeChanged = controls.mirroredText != value.mirroredText
         controls = value
         controls.save(this)
-        touchModeButton.text = touchModeAction()
+        trackConnectionOrientation()
+        if (textModeChanged) {
+            remoteTouchLayer.discardComposition()
+            if (keyboardVisible) {
+                getSystemService(InputMethodManager::class.java).restartInput(remoteTouchLayer)
+                if (canMirrorText()) renderTextMirror("")
+            }
+        }
+        remoteToolbar.setActionLabel(touchModeButton, touchModeAction(), active = controls.direct)
         touchController?.applyControls()
         updateCursorSize()
-        if (remoteModeActive) requestedOrientation = controls.orientation.requested
+        renderRemoteCursor()
+        if (remoteModeActive) requestedOrientation = connectionOrientation.requested(controls.orientation)
     }
 
     private fun RemoteTouchController.applyControls() {
@@ -1619,13 +1935,13 @@ class MainActivity : ComponentActivity() {
     private fun closeKeyPanel() {
         if (!::keyPanels.isInitialized || !keyPanels.active) return
         keyPanels.hidePanels()
-        closeOverlay.isEnabled = false
+        closeOverlay.isEnabled = remoteToolbar.isExpanded
         reserveKeyboardSpace()
     }
 
     private fun reserveKeyboardSpace() {
         val height = when {
-            keyboardVisible -> dp(48)
+            keyboardVisible -> dp(if (textMirrorPreview.visibility == View.VISIBLE) 80 else 48)
             keyPanels.active -> keyPanels.height
             else -> 0
         }
@@ -1641,13 +1957,44 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun renderPerformanceStats(stats: RtcPerformanceStats) {
-        performanceStatsView.render(stats)
+        if (!showPerformanceStats) {
+            performanceStatsView.render(stats)
+            return
+        }
+        val orientation = when (resources.configuration.orientation) {
+            Configuration.ORIENTATION_PORTRAIT -> "竖屏"
+            Configuration.ORIENTATION_LANDSCAPE -> "横屏"
+            else -> null
+        }
+        val desktop = session?.displayCatalog()?.let { catalog ->
+            catalog.targets.firstOrNull { it.id == catalog.active }?.mode
+        }
+        performanceStatsView.render(stats, RemoteStatsView.Details(
+            desktopSize = desktop?.let { it.width to it.height },
+            videoSize = streamHeader?.let { it.width to it.height },
+            viewport = touchController?.snapshotViewport(),
+            orientation = orientation,
+            pointer = touchController?.snapshotPointer(),
+        ))
     }
 
-    private fun positionRemoteCursor(x: Float, y: Float) {
-        remoteCursor.translationX = x - dp(3)
-        remoteCursor.translationY = y - dp(2)
-        if (remoteModeActive) remoteCursor.visibility = View.VISIBLE
+    private fun cursorMode() = when {
+        !controls.showVirtualCursor -> RemotePointer.Mode.HOST_ONLY
+        controls.virtualCursorFollowsSystem -> RemotePointer.Mode.FOLLOW_HOST
+        else -> RemotePointer.Mode.TOUCH
+    }
+
+    private fun renderRemoteCursor() {
+        if (!remoteModeActive) return
+        val point = remotePointer.drawnPoint(cursorMode(), SystemClock.elapsedRealtime())
+        var visible = false
+        if (point != null) touchController?.projectPointer(point.x, point.y) { x, y ->
+            remoteCursor.translationX = x - dp(3)
+            remoteCursor.translationY = y - dp(2)
+            visible = true
+        }
+        val visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        if (remoteCursor.visibility != visibility) remoteCursor.visibility = visibility
     }
 
     private fun matchWrap(top: Int = 0): LinearLayout.LayoutParams = LinearLayout.LayoutParams(

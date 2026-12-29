@@ -1,5 +1,6 @@
 package top.ozaoza.remoe.input
 
+import android.content.Context
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
@@ -22,6 +23,37 @@ class RemoteStatsViewTest {
         assertTrue(overlay.text.endsWith("2.13 ms"))
         overlay.render(RtcPerformanceStats())
         assertTrue(overlay.text.endsWith("—"))
+    }
+
+    @Test
+    fun extraReadoutsAreOptInAndNeverReuseMissingValues() {
+        val app = RuntimeEnvironment.getApplication()
+        val overlay = RemoteStatsView(app)
+        val stats = RtcPerformanceStats(codec = "video/AV1", decodeMs = 0.625)
+        val details = RemoteStatsView.Details(
+            desktopSize = 2560 to 1440,
+            videoSize = 1920 to 1080,
+            viewport = ViewportTransform.Snapshot(ViewportTransform.Geometry(900, 506, 900, 640), 2f, 0f, 0f),
+            orientation = "横屏",
+            pointer = RemoteTouchController.PointerSnapshot(123, 456, 43, 56),
+        )
+        overlay.render(stats, details)
+        assertEquals(5, overlay.text.lines().size)
+
+        app.getSharedPreferences("remote_stats", Context.MODE_PRIVATE).edit().apply {
+            (5..9).forEach { putBoolean("field_$it", true) }
+        }.apply()
+        overlay.render(stats, details)
+        assertEquals(listOf(
+            "编码格式   video/AV1", "解码耗时   0.63 ms", "桌面 2560×1440   视频 1920×1080   窗口 900×640",
+            "缩放 2.00×   横屏", "指针 123, 456 → 窗口 43, 56",
+        ), overlay.text.lines().takeLast(5))
+
+        overlay.render(RtcPerformanceStats(), RemoteStatsView.Details(videoSize = 1280 to 720))
+        assertEquals(listOf(
+            "编码格式   —", "解码耗时   —", "桌面 —   视频 1280×720   窗口 —",
+            "缩放 —   —", "指针 — → 窗口 —",
+        ), overlay.text.lines().takeLast(5))
     }
 
     @Test

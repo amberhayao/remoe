@@ -8,12 +8,12 @@ import org.junit.Test
 
 class StreamStatusCodecTest {
     @Test
-    fun acceptsLegacyAndNegotiatedWireFormats() {
-        val legacy = bytes("524d53540b001400040302010807060504030201")
+    fun acceptsBaseAndNegotiatedV12Formats() {
+        val legacy = bytes("524d53540c001400040302010807060504030201")
         val expected = StreamStatus(0x01020304u, 0x0102030405060708uL, null)
         assertEquals(expected, StreamStatusCodec.decodeOrNull(legacy, false))
         val historical = bytes("524d53540b001800040302010807060504030201d2040000")
-        assertEquals(expected.copy(encodeTimeUs = 1234u), StreamStatusCodec.decodeOrNull(historical, false))
+        assertNull(StreamStatusCodec.decodeOrNull(historical, true))
         val upgraded = historical.copyOf().apply { this[4] = 12 }
         assertNull(StreamStatusCodec.decodeOrNull(upgraded, false))
         assertEquals(expected.copy(encodeTimeUs = 1234u), StreamStatusCodec.decodeOrNull(upgraded, true))
@@ -27,7 +27,7 @@ class StreamStatusCodecTest {
         assertNull(StreamStatusCodec.decodeOrNull(valid.copyOf(25), true))
         assertNull(StreamStatusCodec.decodeOrNull(valid.copyOf().apply { this[6] = 20 }, true))
         assertNull(StreamStatusCodec.decodeOrNull(valid.copyOf().apply { this[0] = 0 }, true))
-        assertNull(StreamStatusCodec.decodeOrNull(valid.copyOf(20).apply { this[6] = 20 }, true))
+        assertNull(StreamStatusCodec.decodeOrNull(valid.copyOf(20).apply { this[6] = 20; this[4] = 11 }, true))
     }
 
     @Test

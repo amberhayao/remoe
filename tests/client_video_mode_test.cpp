@@ -1,4 +1,5 @@
 #include "client_options.h"
+#include "h264_profile.h"
 #include "client_input_sender.h"
 #include "direct_connection.h"
 #include "opus_audio.h"
@@ -41,6 +42,7 @@ void test_modes() {
     const auto defaults = parse({});
     const auto default_request = remoe::make_client_config(defaults);
     require(defaults.video_mode == ClientVideoMode::LowLatency && defaults.audio_bitrate_kbps == 96 &&
+            defaults.receive_audio && defaults.clipboard_files &&
             default_request.flags == (clipboard | protocol::kClientLowLatencyVideo) &&
             default_request.rate_control == protocol::VideoRateControl::Cbr &&
             default_request.quality == 0 && default_request.bitrate_bps == 20'000'000 &&
@@ -64,6 +66,19 @@ void test_modes() {
             weak.bitrate_bps == 12'000'000 && weak.bitrate_bps == cli_request.bitrate_bps &&
             saved.fixed_quality && saved.quality == 19 && launch_session.quality == 19,
             "Weak network must use CBR and preserve saved preferences");
+    launch_session.clipboard_files = false;
+    launch_session.receive_audio = false;
+    const auto private_weak = remoe::make_client_config(launch_session);
+    require(private_weak.flags == (protocol::kClientClipboardText | protocol::kClientStreamStatus) &&
+            private_weak.rate_control == protocol::VideoRateControl::Cbr,
+            "Disabling file clipboard changed text clipboard or the video mode");
+    launch_session.video_mode = ClientVideoMode::LowLatency;
+    static_cast<remoe::VideoPreferences&>(launch_session) =
+        remoe::session_video_preferences(saved, launch_session.video_mode);
+    const auto back_to_fixed = remoe::make_client_config(launch_session);
+    require(back_to_fixed.flags == (protocol::kClientClipboardText | protocol::kClientLowLatencyVideo) &&
+            back_to_fixed.rate_control == protocol::VideoRateControl::FixedQuality && back_to_fixed.quality == 19,
+            "Returning from weak network lost the saved fixed quality");
     auto rejects = [](std::initializer_list<const char*> args, std::string_view reason) {
         try { (void)parse(args); }
         catch (const std::runtime_error& e) { return std::string_view(e.what()).find(reason) != std::string_view::npos; }
@@ -73,6 +88,21 @@ void test_modes() {
             rejects({"--quality", "23", "--video-mode", "weak-network"}, "CBR only") &&
             rejects({"--video-mode", "rtp"}, "must be low-latency or weak-network"),
             "Invalid mode or conflict accepted");
+    using Codec = remoe::VideoCodec;
+    using Preference = remoe::ClientCodecPreference;
+    const std::array decodable{Codec::H264, Codec::AV1, Codec::H265};
+    require(remoe::client_video_codecs(Preference::Automatic, decodable).candidates ==
+                std::vector{Codec::AV1, Codec::H265, Codec::H264}, "Unexpected auto codec order");
+    require(parse({"--video-mode", "weak-network", "--video-codec", "h265"}).codec_preference == Preference::H265 &&
+            remoe::client_video_codecs(Preference::H265, decodable).candidates ==
+                std::vector{Codec::H265, Codec::AV1, Codec::H264}, "Requested codec not first with fallback");
+    require(!remoe::client_video_codecs(Preference::Legacy, {}).candidates &&
+            remoe::client_video_codecs(Preference::Legacy, {}).legacy == Codec::AV1, "Legacy codec changed");
+    require(rejects({"--video-codec", "h264"}, "requires --video-mode weak-network"), "Codec accepted in DataChannel mode");
+    bool unavailable = false;
+    try { (void)remoe::client_video_codecs(Preference::H265, std::array{Codec::AV1}); }
+    catch (const std::runtime_error&) { unavailable = true; }
+    require(unavailable, "Undecodable preferred codec accepted");
 }
 
 void test_host_rate() {
@@ -336,6 +366,16 @@ int main(int argc, char** argv) {
         const unsigned frame_count = argc == 2 && std::string_view(argv[1]) == "--stress" ? 2000 : 100;
         test_modes();
         test_host_rate();
+        constexpr std::array<std::uint8_t, 12> sps{0, 0, 1, 0x68, 0x12, 0, 0, 0, 1, 0x67, 0x42, 0xe0};
+        require(remoe::h264_profile_level_id(sps) == 0, "Truncated SPS was accepted");
+        constexpr std::array<std::uint8_t, 8> valid_sps{0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f};
+        const auto profile = remoe::h264_profile_level_id(valid_sps);
+        require(profile == 0x42e01f && remoe::h264_constrained_baseline(profile) &&
+                !remoe::h264_constrained_baseline(0x64001f), "Unexpected H.264 SDP profile detection");
+        if (argc == 2 && std::string_view(argv[1]) == "--options-only") {
+            std::cout << "Client codec, mode, clipboard, profile and Host rate options passed\n";
+            return 0;
+        }
         // WebSocket bootstrap derives STUN from the signal host on UDP 3478.
         juice_server_config_t stun_config{};
         stun_config.bind_address = "127.0.0.1";

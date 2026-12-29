@@ -7,7 +7,7 @@ class TextInputCodecTest {
     @Test
     fun matchesHostGoldenBytes() {
         val value = TextInput("中🚀", UInt.MAX_VALUE)
-        val golden = "544558540b00100007000000ffffffffe4b8adf09f9a80"
+        val golden = "544558540c00100007000000ffffffffe4b8adf09f9a80"
             .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         assertArrayEquals(golden, TextInputCodec.encode(value))
         assertEquals(value, TextInputCodec.decode(golden))

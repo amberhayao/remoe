@@ -9,17 +9,22 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace remoe {
 
 class DesktopCapture {
 public:
-    explicit DesktopCapture(std::uint32_t output_index, std::wstring physical_monitor_path = {});
+    enum class DesktopPolicy { FollowInputDesktop, DefaultOnly };
+    explicit DesktopCapture(std::uint32_t output_index, std::wstring monitor_path = {},
+                            std::wstring virtual_instance = {},
+                            DesktopPolicy desktop_policy = DesktopPolicy::FollowInputDesktop);
 
     DesktopCapture(const DesktopCapture&) = delete;
     DesktopCapture& operator=(const DesktopCapture&) = delete;
 
+    [[nodiscard]] std::wstring source_name() const;
     [[nodiscard]] ID3D11Device* device() const noexcept { return device_.Get(); }
     [[nodiscard]] ID3D11DeviceContext* context() const noexcept { return context_.Get(); }
     [[nodiscard]] std::uint32_t width() const noexcept { return width_; }
@@ -34,6 +39,8 @@ public:
     void reset_device();
     // Let the next probe reopen the same bound output without replacing the device.
     void release_duplication();
+    // Stage a new device for the same configured monitor and desktop geometry.
+    [[nodiscard]] std::unique_ptr<DesktopCapture> reopen_same_output();
 
     // Copy a cached desktop image into an encoder surface (BGRA or NV12).
     void copy_frame(ID3D11Texture2D* source, ID3D11Texture2D* destination);
@@ -70,6 +77,9 @@ private:
 
     std::uint32_t output_index_ = 0;
     std::wstring physical_monitor_path_;
+    std::wstring virtual_instance_;
+    std::wstring bound_source_name_;
+    DesktopPolicy desktop_policy_;
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
     std::int32_t left_ = 0;

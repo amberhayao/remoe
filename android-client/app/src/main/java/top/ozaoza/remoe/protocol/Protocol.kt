@@ -1,19 +1,21 @@
 package top.ozaoza.remoe.protocol
 
 object Protocol {
-    const val VERSION = 11
+    const val VERSION = 12
 
     const val CLIENT_CONFIG_MAGIC = 0x46434d52
     const val STREAM_MAGIC = 0x454f4d52
     const val STREAM_STATUS_MAGIC = 0x54534d52
     const val STREAM_READY_MAGIC = 0x59445253
     const val CLOCK_SYNC_MAGIC = 0x4b4c4343
+    const val CURSOR_STATE_MAGIC = 0x53525543
     const val INPUT_MAGIC = 0x54504e49
     const val CLIPBOARD_MAGIC = 0x50494c43
     const val TEXT_INPUT_MAGIC = 0x54584554
     const val SIGNAL_MAGIC = 0x534d5257
     const val CODEC_AV1 = 0x31305641
     const val CODEC_H264 = 0x34363248
+    const val CODEC_H265 = 0x35363248
 
     const val CLIENT_CONFIG_SIZE = 36
     const val STREAM_HEADER_SIZE = 44
@@ -26,7 +28,9 @@ object Protocol {
     const val SIGNAL_HEADER_SIZE = 20
 
     const val CLIENT_FLAG_CLIPBOARD_TEXT = 1
+    const val CLIENT_FLAG_CURSOR_STATE = 1 shl 3
     const val CLIENT_FLAG_TEXT_INPUT = 16
+    const val CLIENT_FLAG_CLIPBOARD_FILE = 1 shl 5
     const val INPUT_FLAG_RELEASE = 1
     const val INPUT_FLAG_EXTENDED_KEY = 2
     const val MAX_CLIPBOARD_TEXT_SIZE = 1024 * 1024
@@ -42,6 +46,7 @@ class ProtocolException(message: String, cause: Throwable? = null) :
 enum class VideoCodec(val wireValue: Int) {
     AV1(Protocol.CODEC_AV1),
     H264(Protocol.CODEC_H264),
+    H265(Protocol.CODEC_H265),
     ;
 
     companion object {
@@ -73,6 +78,7 @@ enum class InputType(val wireValue: Int) {
     MOUSE_HORIZONTAL_WHEEL(8),
     KEYBOARD(9),
     MOUSE_MOVE_RELATIVE(11),
+    REQUEST_CURSOR_STATE(12),
     ;
 
     companion object {
@@ -105,6 +111,11 @@ data class ClientConfig(
     val rateControl: VideoRateControl = VideoRateControl.CBR,
     val quality: Int = 0,
 )
+
+internal fun ClientConfig.withFileClipboard(allowed: Boolean, negotiated: Boolean): ClientConfig {
+    val fileFlag = Protocol.CLIENT_FLAG_CLIPBOARD_FILE
+    return copy(flags = if (allowed && negotiated) flags or fileFlag else flags and fileFlag.inv())
+}
 
 data class StreamHeader(
     val codec: VideoCodec,

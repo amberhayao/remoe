@@ -1,28 +1,40 @@
 package top.ozaoza.remoe.input
 
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import androidx.core.view.OneShotPreDrawListener
 import top.ozaoza.remoe.protocol.RemoteInputEvent
+import kotlin.math.roundToInt
 
 class RemoteTouchController(
     private val view: View,
     private val contentView: View,
     send: (RemoteInputEvent) -> Boolean,
-    private val onPointerMoved: (Float, Float) -> Unit = { _, _ -> },
+    onPointerMoved: (Float, Float) -> Unit = { _, _ -> },
 ) : View.OnTouchListener {
+    internal var onTouchDown: () -> Unit = {}
+    internal var onGestureStart: () -> Pair<Int, Int>? = { null }
+    internal var onGestureEnd: () -> Unit = {}
+    internal var onRemotePointerMoved: ((Int, Int) -> Unit)? = null
+
     private val viewport = RemoteViewportController(view, contentView)
     private val engine = TouchGestureEngine(
         touchSlopPx = ViewConfiguration.get(view.context).scaledTouchSlop.toFloat(),
         emit = send,
         relativeCoordinates = viewport::moveRemotePointer,
         absoluteCoordinates = viewport::remoteCoordinates,
-        onPointerMoved = ::positionPointer,
+        onPointerMoved = { x, y ->
+            // A host-aware overlay needs the original position so it can reproject on viewport changes.
+            onRemotePointerMoved?.invoke(x, y) ?: viewport.viewCoordinates(x, y, onPointerMoved)
+        },
         panViewport = ::panViewport,
         zoomViewport = ::zoomViewport,
         tapDistancePx = 18f * view.resources.displayMetrics.density,
         doubleTapDistancePx = 28f * view.resources.displayMetrics.density,
+        onDirectTap = { view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) },
+        onHoldOrScroll = { view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) },
     ).apply { configureGestures(scrollStep = 3, classicTrackpad = false) }
     private var gestureAccepted = false
     private var panBeforeTouch: ViewportTransform.Point? = null
@@ -68,10 +80,14 @@ class RemoteTouchController(
                 val acceptsDown = if (engine.usesCustomTrackpad) viewport.hasLayout()
                     else viewport.remoteCoordinates(point) != null
                 if (!acceptsDown) {
-                    gestureAccepted = false
+                    finishGesture()
                     return false
                 }
                 gestureAccepted = true
+                onTouchDown()
+                onGestureStart()?.let { (x, y) ->
+                    if (!engine.inDirectMode) engine.movePointerLocally(x, y)
+                }
                 panBeforeTouch = if (engine.inDirectMode) viewport.panOffset() else null
                 engine.down(pointerId, point)
             }
@@ -96,7 +112,7 @@ class RemoteTouchController(
                 )
                 panBeforeTouch = null
                 touchedView.performClick()
-                gestureAccepted = false
+                finishGesture()
             }
             MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE -> cancel()
             else -> Unit
@@ -107,7 +123,7 @@ class RemoteTouchController(
     fun setDirectInput(enabled: Boolean, freePan: Boolean = false) {
         val modeChanged = engine.inDirectMode != enabled
         if (modeChanged) {
-            gestureAccepted = false
+            finishGesture()
             panBeforeTouch = null
             engine.setDirectInput(enabled)
         }
@@ -121,12 +137,18 @@ class RemoteTouchController(
     fun cancel() {
         engine.cancel()
         panBeforeTouch = null
+        finishGesture()
+    }
+
+    private fun finishGesture() {
+        if (!gestureAccepted) return
         gestureAccepted = false
+        onGestureEnd()
     }
 
     fun configureGestures(scrollStep: Int, classicTrackpad: Boolean) {
         if (engine.configureGestures(scrollStep, classicTrackpad)) {
-            gestureAccepted = false
+            finishGesture()
             panBeforeTouch = null
         }
     }
@@ -150,6 +172,17 @@ class RemoteTouchController(
 
     internal fun snapshotViewport() = viewport.snapshot()
 
+    internal data class PointerSnapshot(val x: Int, val y: Int, val windowX: Int, val windowY: Int)
+
+    internal fun snapshotPointer(): PointerSnapshot? {
+        val (x, y) = engine.pointerPosition()
+        var snapshot: PointerSnapshot? = null
+        viewport.viewCoordinates(x, y) { windowX, windowY ->
+            snapshot = PointerSnapshot(x, y, windowX.roundToInt(), windowY.roundToInt())
+        }
+        return snapshot
+    }
+
     internal fun restoreViewportAfterLayout(snapshot: ViewportTransform.Snapshot) {
         pendingViewport = snapshot
         scheduleLayoutRefresh()
@@ -165,9 +198,8 @@ class RemoteTouchController(
         contentView.removeOnLayoutChangeListener(layoutChangeListener)
     }
 
-    private fun positionPointer(remoteX: Int, remoteY: Int) {
-        viewport.viewCoordinates(remoteX, remoteY, onPointerMoved)
-    }
+    internal fun projectPointer(x: Int, y: Int, draw: (Float, Float) -> Unit) =
+        viewport.viewCoordinates(x, y, draw)
 
     private fun panViewport(deltaX: Float, deltaY: Float): Boolean =
         viewport.panBy(deltaX, deltaY).also { consumed ->

@@ -1,6 +1,9 @@
 #pragma once
 
+#include "video_codec.h"
+
 #include "opus_bitrate.h"
+#include "session_extension.h"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -30,10 +33,7 @@ public:
         Answerer,
     };
 
-    enum class VideoCodec {
-        H264,
-        AV1,
-    };
+    using VideoCodec = remoe::VideoCodec;
 
     enum class VideoDirection {
         Disabled,
@@ -75,6 +75,7 @@ public:
         std::string video_data_channel_label = "remoe-video";
         VideoDirection video_direction = VideoDirection::Disabled;
         VideoCodec video_codec = VideoCodec::H264;
+        std::optional<std::vector<VideoCodec>> video_codecs;
         // Optional host-to-client Opus RTP track, independent of video.
         VideoDirection audio_direction = VideoDirection::Disabled;
         std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate;
@@ -137,6 +138,8 @@ public:
         std::function<void(GatheringState)> on_gathering_state_changed;
         std::function<void()> on_open;
         std::function<void()> on_video_open;
+        // Startup policy for answerers; no effect on an offerer.
+        bool allow_system_audio_send = true;
         std::function<void()> on_audio_open;
         // Complete 20 ms Opus packets; timestamp is the raw 48 kHz RTP clock.
         std::function<void(std::vector<std::uint8_t>, std::uint32_t)> on_audio_frame;
@@ -165,6 +168,8 @@ public:
         std::function<void(std::string)> on_diagnostic;
 #endif
         std::function<void(std::string)> on_error;
+        // Only a host with installed on_binary handlers may answer these offers.
+        std::vector<SessionExtension> control_extensions;
     };
 
     WebRtcTransport(Configuration configuration, Callbacks callbacks);
@@ -180,6 +185,7 @@ public:
     void start();
 
     void set_remote_description(std::string_view sdp, std::string_view type);
+    [[nodiscard]] VideoCodec negotiated_video_codec() const noexcept;
     void add_remote_candidate(std::string_view candidate, std::string_view mid);
 
     // Returns true when the message was accepted. libdatachannel may queue it
@@ -195,6 +201,7 @@ public:
     [[nodiscard]] bool is_audio_open() const noexcept;
     [[nodiscard]] bool has_video_repair() const noexcept;
     [[nodiscard]] bool has_stream_status_v12() const noexcept;
+    [[nodiscard]] bool supports_extension(SessionExtension extension) const noexcept;
     // Selected maxaveragebitrate from SDP (0 if no accepted Opus track).
     [[nodiscard]] std::uint32_t audio_bitrate_bps() const noexcept;
     // Sends one complete encoded access unit through the configured RTP

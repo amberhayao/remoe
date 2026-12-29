@@ -1,5 +1,5 @@
-export const PROTOCOL_VERSION = 11;
-const STREAM_STATUS_V12 = 12;
+export const PROTOCOL_VERSION = 12;
+const STREAM_STATUS_V12 = PROTOCOL_VERSION;
 const STREAM_STATUS_ATTRIBUTE = `a=x-remoe-stream-status:${STREAM_STATUS_V12}`;
 
 export const MAGIC = Object.freeze({
@@ -82,7 +82,7 @@ export class SignalFrameBuffer {
       if (view.getUint32(0, true) !== MAGIC.signal ||
           view.getUint16(4, true) !== PROTOCOL_VERSION ||
           view.getUint16(6, true) !== 20 || view.getUint16(10, true) !== 0) {
-        throw new Error('信令服务器转发了无效的 protocol v11 bootstrap 帧');
+        throw new Error('信令服务器转发了无效的 protocol v12 bootstrap 帧');
       }
       const type = view.getUint16(8, true);
       const valueSize = view.getUint32(12, true);
@@ -123,7 +123,7 @@ export function encodeClientConfig({
     throw new RangeError('无效的视频请求参数');
   }
   const bitrate = Math.round(bitrateMbps * 1_000_000);
-  if (bitrate > 1_000_000_000) throw new RangeError('码率超过 protocol v11 上限');
+  if (bitrate > 1_000_000_000) throw new RangeError('码率超过 protocol v12 上限');
   const bytes = new Uint8Array(36);
   const view = new DataView(bytes.buffer);
   view.setUint32(0, MAGIC.clientConfig, true);
@@ -203,11 +203,11 @@ export function decodeStreamStatus(value, v12Agreed = false) {
     headerSize: view.getUint16(6, true),
     mediaBitrateBps: view.getUint32(8, true),
     pacingBitrateBps: Number(pacingBitrate),
-    // The historical custom v11/24 form appended the same field. Zero means no sample.
+    // Zero means no sample.
     encodeTimeUs: extended ? view.getUint32(20, true) || null : null,
   };
   if (result.magic !== MAGIC.streamStatus || result.headerSize !== bytes.byteLength ||
-      (result.version !== PROTOCOL_VERSION && !(extended && v12Agreed && result.version === STREAM_STATUS_V12)) ||
+      result.version !== PROTOCOL_VERSION || (extended && !v12Agreed) ||
       result.mediaBitrateBps > 1_000_000_000 ||
       pacingBitrate > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new Error('Host 返回了无效或不受支持的 StreamStatus');

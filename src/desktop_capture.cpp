@@ -28,8 +28,10 @@ void check_hr(HRESULT hr, const char* operation) {
 
 } // namespace
 
-DesktopCapture::DesktopCapture(std::uint32_t output_index, std::wstring physical_monitor_path)
-    : output_index_(output_index), physical_monitor_path_(std::move(physical_monitor_path)) {
+DesktopCapture::DesktopCapture(std::uint32_t output_index, std::wstring monitor_path,
+                               std::wstring virtual_instance, DesktopPolicy desktop_policy)
+    : output_index_(output_index), physical_monitor_path_(std::move(monitor_path)),
+      virtual_instance_(std::move(virtual_instance)), desktop_policy_(desktop_policy) {
     initialize_device();
     create_duplication();
 }
@@ -47,8 +49,7 @@ void DesktopCapture::initialize_device() {
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     check_hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
 
-    const std::wstring physical_source = physical_monitor_path_.empty() ? std::wstring{} :
-        resolve_physical_display_source(physical_monitor_path_);
+    const auto physical_source = display_detail::resolve_capture_source(physical_monitor_path_, virtual_instance_);
     std::uint32_t remaining = output_index_;
     for (UINT adapter_index = 0;; ++adapter_index) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
@@ -94,10 +95,17 @@ void DesktopCapture::initialize_device() {
         output_desc.DesktopCoordinates.bottom <= output_desc.DesktopCoordinates.top) {
         throw std::runtime_error("selected display temporarily has no desktop area");
     }
+    bound_source_name_ = output_desc.DeviceName;
     left_ = output_desc.DesktopCoordinates.left;
     top_ = output_desc.DesktopCoordinates.top;
     width_ = static_cast<std::uint32_t>(output_desc.DesktopCoordinates.right - output_desc.DesktopCoordinates.left);
     height_ = static_cast<std::uint32_t>(output_desc.DesktopCoordinates.bottom - output_desc.DesktopCoordinates.top);
+}
+
+std::wstring DesktopCapture::source_name() const {
+    DXGI_OUTPUT_DESC description{};
+    if (!output_ || FAILED(output_->GetDesc(&description))) return {};
+    return description.DeviceName;
 }
 
 void DesktopCapture::reset_device() {
@@ -110,6 +118,16 @@ void DesktopCapture::reset_device() {
 
 void DesktopCapture::release_duplication() {
     desktop_thread_.run([&](InputDesktopThread::State) { duplication_.Reset(); });
+}
+
+std::unique_ptr<DesktopCapture> DesktopCapture::reopen_same_output() {
+    release_duplication();
+    auto staged = std::make_unique<DesktopCapture>(output_index_, physical_monitor_path_, virtual_instance_, desktop_policy_);
+    if (!display_detail::same_display_name(staged->bound_source_name_.c_str(), bound_source_name_.c_str()) ||
+        staged->width_ != width_ || staged->height_ != height_ || staged->left_ != left_ || staged->top_ != top_) {
+        throw std::runtime_error("desktop output changed during encoder recovery");
+    }
+    return staged;
 }
 
 void DesktopCapture::use_device(ID3D11Device* device) {
@@ -152,7 +170,10 @@ void DesktopCapture::use_device(ID3D11Device* device) {
 void DesktopCapture::create_duplication() {
     desktop_thread_.run([&](InputDesktopThread::State state) {
         desktop_generation_ = state.generation;
-        if (!state.available) { duplication_.Reset(); return; }
+        if (!state.available || (desktop_policy_ == DesktopPolicy::DefaultOnly && !state.default_desktop)) {
+            duplication_.Reset();
+            return;
+        }
         const HRESULT hr = try_create_duplication();
         if (!capture_detail::is_retryable_duplication_error(hr)) {
             check_hr(hr, "IDXGIOutput1::DuplicateOutput");
@@ -177,14 +198,14 @@ HRESULT DesktopCapture::try_create_duplication() {
     if (!physical_monitor_path_.empty()) {
         std::wstring current_source;
         try {
-            current_source = resolve_physical_display_source(physical_monitor_path_);
+            current_source = display_detail::resolve_capture_source(physical_monitor_path_, virtual_instance_);
         } catch (const std::runtime_error&) {
             // A missing target or unsettled topology is not permission to fall
             // back to an output index (which may now point at another panel).
             return DXGI_ERROR_ACCESS_LOST;
         }
         DXGI_OUTPUT_DESC description{};
-        check_hr(output_->GetDesc(&description), "IDXGIOutput::GetDesc while reopening physical display");
+        check_hr(output_->GetDesc(&description), "IDXGIOutput::GetDesc while reopening selected display");
         const RECT& rect = description.DesktopCoordinates;
         if (!description.AttachedToDesktop ||
             !display_detail::same_display_name(description.DeviceName, current_source.c_str()) ||
@@ -192,8 +213,8 @@ HRESULT DesktopCapture::try_create_duplication() {
             rect.right - rect.left != static_cast<LONG>(width_) ||
             rect.bottom - rect.top != static_cast<LONG>(height_)) {
             // Refresh the bound output and input geometry on the existing
-            // media rebuild path, which resolves the same physical path.
-            throw std::runtime_error("selected physical display changed DXGI output or geometry");
+            // media rebuild path, which resolves the same monitor path.
+            throw std::runtime_error("selected display changed DXGI output or geometry");
         }
     }
     const HRESULT hr = output_->DuplicateOutput(device_.Get(), &duplication_);
@@ -213,13 +234,17 @@ CaptureResult DesktopCapture::acquire_frame_impl(ID3D11Texture2D* destination, s
     CaptureResult result = CaptureResult::Unavailable;
     desktop_thread_.run([&](InputDesktopThread::State state) {
         check_hr(device_->GetDeviceRemovedReason(), "D3D11 device removed during desktop transition");
-        if (desktop_generation_ != state.generation || !state.available) {
+        const bool changed = desktop_generation_ != state.generation;
+        const bool local_only = desktop_policy_ == DesktopPolicy::DefaultOnly;
+        if (changed || !state.available || (local_only && !state.default_desktop)) {
             duplication_.Reset();
             video_processor_.Reset();
             video_enumerator_.Reset();
             desktop_generation_ = state.generation;
         }
-        if (state.available) result = acquire_on_desktop(destination, content_width, content_height, timeout, mode);
+        if (state.available && (!local_only || (state.default_desktop && !changed))) {
+            result = acquire_on_desktop(destination, content_width, content_height, timeout, mode);
+        }
     });
     return result;
 }

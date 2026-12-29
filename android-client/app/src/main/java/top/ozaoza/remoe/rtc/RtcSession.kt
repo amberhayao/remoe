@@ -1,5 +1,6 @@
 package top.ozaoza.remoe.rtc
 
+import android.content.Context
 import android.os.SystemClock
 import android.view.Choreographer
 import okhttp3.OkHttpClient
@@ -17,15 +18,25 @@ import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.VideoTrack
+import top.ozaoza.remoe.clipboard.FileClipboardCodec
+import top.ozaoza.remoe.clipboard.FilePacketResult
+import top.ozaoza.remoe.clipboard.HostClipboardHistory
 import top.ozaoza.remoe.clipboard.SessionClipboard
+import top.ozaoza.remoe.clipboard.SessionFileClipboard
 import top.ozaoza.remoe.clipboard.clipboardUtf8Size
 import top.ozaoza.remoe.diagnostics.DiagnosticLog
 import top.ozaoza.remoe.protocol.ClientConfig
 import top.ozaoza.remoe.protocol.ClientConfigCodec
+import top.ozaoza.remoe.protocol.withFileClipboard
 import top.ozaoza.remoe.protocol.ClipboardCodec
 import top.ozaoza.remoe.protocol.ClipboardText
+import top.ozaoza.remoe.protocol.CursorState
+import top.ozaoza.remoe.protocol.CursorStateCodec
 import top.ozaoza.remoe.protocol.InputEventCodec
+import top.ozaoza.remoe.protocol.DisplayCatalog
+import top.ozaoza.remoe.protocol.DisplayMode
 import top.ozaoza.remoe.protocol.InputType
+import top.ozaoza.remoe.protocol.SessionDisplayCodec
 import top.ozaoza.remoe.protocol.Protocol
 import top.ozaoza.remoe.protocol.RemoteInputEvent
 import top.ozaoza.remoe.protocol.SignalFrame
@@ -34,9 +45,13 @@ import top.ozaoza.remoe.protocol.SignalFrameCodec
 import top.ozaoza.remoe.protocol.SignalType
 import top.ozaoza.remoe.protocol.StreamHeader
 import top.ozaoza.remoe.protocol.StreamHeaderCodec
+import top.ozaoza.remoe.protocol.SessionExtension
 import top.ozaoza.remoe.protocol.StreamReadyCodec
 import top.ozaoza.remoe.protocol.StreamStatusCodec
 import top.ozaoza.remoe.protocol.TextInputCodec
+import top.ozaoza.remoe.protocol.TextEditCodec
+import top.ozaoza.remoe.protocol.VideoCodec
+import top.ozaoza.remoe.protocol.VideoRateControl
 import top.ozaoza.remoe.signaling.ConnectionInvite
 import top.ozaoza.remoe.signaling.SignalWebSocket
 import java.nio.ByteBuffer
@@ -53,6 +68,11 @@ class RtcSession(
     private val diagnostics: DiagnosticLog,
     private val observer: Observer,
     private val audioBitrateKbps: Int = 96,
+    private val receiveAudio: Boolean = false,
+    private val videoCodecPreference: VideoCodecPreference = VideoCodecPreference.AUTOMATIC,
+    private val weakNetwork: Boolean = false,
+    private val dynamicResolution: Boolean = false,
+    fileClipboardContext: Context? = null,
 ) {
     interface Observer {
         fun onStatus(message: String)
@@ -62,9 +82,20 @@ class RtcSession(
         fun onDiagnostics(summary: String)
         fun onError(message: String, cause: SessionEnd)
         fun onClipboardChanged() = Unit
+        fun onFileClipboardChanged() = Unit
+        fun onDisplayCatalog(catalog: DisplayCatalog) = Unit
+        fun onCursorState(state: CursorState) = Unit
     }
 
+    internal val fileClipboard = fileClipboardContext?.let {
+        SessionFileClipboard(it, ::sendFilePacket, observer::onFileClipboardChanged)
+    }
     internal val clipboard = SessionClipboard()
+    internal val hostClipboardHistory = HostClipboardHistory()
+    private var pendingClipboardHistoryUnsubscribe: Int? = null
+    private val sessionDisplays = SessionDisplayState()
+    private var displayToken = 0
+    private var displayResumeToken = 0
     private val clipboardTextEnabled = clientConfig.flags and Protocol.CLIENT_FLAG_CLIPBOARD_TEXT != 0
     private val signalBuffer = SignalFrameBuffer()
     private val pendingCandidates = mutableListOf<IceCandidate>()
@@ -79,10 +110,21 @@ class RtcSession(
     private var peer: PeerConnection? = null
     private var control: DataChannel? = null
     private var remoteTrack: VideoTrack? = null
+    @Volatile
+    private var offeredAudioMid: String? = null
+    @Volatile
+    private var negotiatedAudioBitrate: Int? = null
     private var remoteDescriptionSet = false
     @Volatile
     private var offeredStreamStatusV12 = false
+    @Volatile
+    private var offeredVideo: VideoCodecSdp.Offer? = null
+    private var negotiatedVideoCodec: VideoCodec? = null
     private var streamStatusV12Agreed = false
+    @Volatile
+    private var offeredExtensions = emptySet<SessionExtension>()
+    @Volatile
+    private var agreedExtensions = emptySet<SessionExtension>()
     @Volatile
     private var hostEncodeMs: Double? = null
     private var controlOpen = false
@@ -103,6 +145,7 @@ class RtcSession(
     private var peerDisconnected = false
     internal val videoTransportInterrupted: Boolean get() = iceDisconnected || peerDisconnected
     private var streamHeader: StreamHeader? = null
+    private var receivedCursorState = false
     private var localCandidateCount = 0
     private var remoteCandidateCount = 0
     private var lastIceStatsSummary: String? = null
@@ -111,6 +154,7 @@ class RtcSession(
     private var remoteSdpObserver: SdpObserver? = null
     private var inputSequence = 0u
     private var textSequence = 0u
+    private var editSequence = 0u
     private var clipboardSequence = 0u
     private val inputChoreographer = Choreographer.getInstance()
     private val inputFrameCallback = Choreographer.FrameCallback { flushPendingMove() }
@@ -132,6 +176,7 @@ class RtcSession(
     @Synchronized
     fun sendInput(event: RemoteInputEvent): Boolean {
         if (stopped || !bootstrapComplete || streamHeader == null) return false
+        if (sessionDisplays.pointerPaused && event.type != InputType.KEYBOARD) return false
         if (event.type == InputType.MOUSE_MOVE) {
             // Pointer moves are absolute, so only the newest unsent position matters.
             pendingMove = event
@@ -141,6 +186,36 @@ class RtcSession(
         // Preserve ordering for button and wheel input, especially drag release.
         if (!flushPendingMove(force = true)) return false
         return sendInputNow(event)
+    }
+
+    @Synchronized
+    internal fun displayCatalog() = sessionDisplays.catalog
+
+    @Synchronized
+    internal fun requestDisplay(op: Int, a: Int = 0, b: Int = 0): Boolean {
+        if (stopped || streamHeader == null || !supportsExtension(SessionExtension.DISPLAYS) || sessionDisplays.pending != 0) return false
+        val catalog = sessionDisplays.catalog
+        if (op != SessionDisplayCodec.LIST && (catalog == null || catalog.locked || sessionDisplays.awaitingFrame != null)) return false
+        if (op == SessionDisplayCodec.SELECT && catalog?.targets?.none { it.id == a } != false) return false
+        if (op == SessionDisplayCodec.OPEN_VIRTUAL && catalog?.canOpenVirtual != true) return false
+        if (op == SessionDisplayCodec.RESIZE_VIRTUAL && catalog?.modes?.contains(DisplayMode(a, b)) != true) return false
+        if (op != SessionDisplayCodec.LIST) pendingMove = null
+        val token = ++displayToken
+        if (!sendControl(SessionDisplayCodec.request(op, token, a, b))) return false
+        sessionDisplays.requested(token, op)
+        return true
+    }
+
+    @Synchronized
+    internal fun decodedDisplayFrame(width: Int, height: Int): Int? = sessionDisplays.decoded(DisplayMode(width, height))
+
+    @Synchronized
+    internal fun displayFramePresented(generation: Int): Boolean {
+        if (stopped || sessionDisplays.awaitingFrame?.generation != generation) return false
+        val token = ++displayToken
+        if (!sendControl(SessionDisplayCodec.request(SessionDisplayCodec.RESUME, token, generation))) return false
+        displayResumeToken = token
+        return true
     }
 
     @Synchronized
@@ -158,11 +233,47 @@ class RtcSession(
     }
 
     @Synchronized
+    internal fun sendTextEdit(backspaces: Int, text: String, base: UInt): UInt? {
+        if (stopped || !bootstrapComplete || streamHeader == null ||
+            !supportsExtension(SessionExtension.TEXT_EDITS)
+        ) return null
+        // Zero means no dependency. Advance even on a failed send: the packet
+        // must never be attempted again with a reused sequence.
+        if (++editSequence == 0u) ++editSequence
+        val sequence = editSequence
+        val message = TextEditCodec.encode(backspaces, text, sequence, base) ?: return null
+        return if (flushPendingMove(force = true) && sendControl(message)) sequence else null
+    }
+
+    @Synchronized
     internal fun sendClipboardText(text: String): Boolean {
         if (stopped || !clipboard.isAvailable() || clipboardUtf8Size(text) == null) return false
         val sent = sendControl(ClipboardCodec.encode(ClipboardText(text, clipboardSequence)))
         if (sent) clipboardSequence++
         return sent
+    }
+
+    @Synchronized
+    internal fun setClipboardHistoryEnabled(enabled: Boolean): Boolean {
+        if (!enabled) {
+            revokeClipboardHistory()
+            return true
+        }
+        if (stopped || !clipboard.isAvailable() || !supportsExtension(SessionExtension.CLIPBOARD_HISTORY)) return false
+        return hostClipboardHistory.subscribe(::sendControl)
+    }
+
+    private fun revokeClipboardHistory() {
+        hostClipboardHistory.clear()?.let { pendingClipboardHistoryUnsubscribe = it }
+        pushClipboardHistoryUnsubscribe()
+    }
+
+    @Synchronized
+    private fun pushClipboardHistoryUnsubscribe() {
+        val id = pendingClipboardHistoryUnsubscribe ?: return
+        if (stopped || !supportsExtension(SessionExtension.CLIPBOARD_HISTORY)) return
+        pendingClipboardHistoryUnsubscribe = null
+        if (!sendControl(HostClipboardHistory.request(id, false))) pendingClipboardHistoryUnsubscribe = id
     }
 
     @Synchronized
@@ -182,7 +293,10 @@ class RtcSession(
     fun close(reason: String = "已断开") {
         if (stopped) return
         stopped = true
+        fileClipboard?.close()
         clipboard.close()
+        hostClipboardHistory.clear()
+        pendingClipboardHistoryUnsubscribe = null
         if (clipboardTextEnabled) observer.onClipboardChanged()
         pendingMove = null
         if (inputFrameScheduled) {
@@ -218,30 +332,46 @@ class RtcSession(
             ?: return fail("无法创建 PeerConnection")
         peer = created
 
-        val audio = created.addTransceiver(
-            MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
-            RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
-        )
-        val opus = runtime.peerConnectionFactory
-            .getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO)
-            .codecs.filter { it.mimeType.equals("audio/opus", true) }
-        if (opus.isNotEmpty()) audio.setCodecPreferences(opus)
+        val audio = if (receiveAudio) prepareAudioReceiver(created) else null
 
         val transceiver = created.addTransceiver(
             MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
             RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
         )
-        val preferredCodecs = runtime.peerConnectionFactory
-            .getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
-            .codecs
-            .filter { it.mimeType.equals("video/AV1", true) || it.mimeType.equals("video/H264", true) }
+        val receiverCodecs = runtime.peerConnectionFactory
+            .getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).codecs
+        val videoPolicy = videoCodecPreference.offerPolicy(clientConfig.rateControl)
+        val order = videoPolicy.order
+        val preferredCodecs = if (order == null) {
+            receiverCodecs.filter { it.mimeType.equals("video/AV1", true) || it.mimeType.equals("video/H264", true) }
+        } else {
+            val decoders = runtime.decoderFactory.supportedCodecs.mapNotNull { VideoCodecSdp.rtpCodec(it.name) }.toSet()
+            order.filter { it in decoders }.flatMap { codec ->
+                receiverCodecs.filter {
+                    it.mimeType.equals("video/${codec.name}", true) && it.clockRate == 90000 &&
+                        VideoCodecSdp.supportsParameters(codec, it.parameters)
+                }
+            }
+        }
+        if (order != null && preferredCodecs.isEmpty()) {
+            return fail(if (clientConfig.rateControl == VideoRateControl.FIXED_QUALITY) {
+                "固定质量需要本机支持 AV1；可切回 CBR"
+            } else {
+                "本机 WebRTC 没有可用的视频解码器"
+            })
+        }
         if (preferredCodecs.isNotEmpty()) {
             val result = transceiver.setCodecPreferences(preferredCodecs)
             diagnostics.append(
                 "codec",
-                "Set AV1/H264 preferences count=${preferredCodecs.size} success=${result.isSuccess}",
+                "Preference=$videoCodecPreference receiver codecs=${preferredCodecs.joinToString { it.mimeType }} " +
+                    "success=${result.isSuccess}",
             )
+            if (order != null && !result.isSuccess) return fail("无法设置 WebRTC 视频编码偏好")
         }
+        val offerPolicy = videoPolicy.copy(order = order?.filter { codec ->
+            preferredCodecs.any { it.mimeType.equals("video/${codec.name}", true) }
+        })
 
         val channel = created.createDataChannel("remoe-control", DataChannel.Init().apply {
             ordered = true
@@ -252,17 +382,69 @@ class RtcSession(
         channel.registerObserver(ControlObserver())
 
         status("正在交换 SDP/ICE…")
-        created.createOffer(CreateOfferObserver(), MediaConstraints())
+        created.createOffer(CreateOfferObserver(offerPolicy, audio), MediaConstraints())
     }
 
-    private inner class CreateOfferObserver : SimpleSdpObserver() {
+    private fun prepareAudioReceiver(connection: PeerConnection): RtpTransceiver? {
+        var audio: RtpTransceiver? = null
+        return runCatching {
+            val opus = runtime.peerConnectionFactory
+                .getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO)
+                .codecs.filter { it.mimeType.equals("audio/opus", true) }
+            if (opus.isEmpty()) return@runCatching null
+            connection.setAudioRecording(false)
+            connection.setAudioPlayout(false)
+            val transceiver = connection.addTransceiver(
+                MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
+                RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
+            )
+            audio = transceiver
+            // Older libwebrtc builds can still negotiate Opus without codec preferences.
+            runCatching { transceiver.setCodecPreferences(opus) }
+            transceiver
+        }.getOrElse {
+            runCatching { audio?.stopStandard() }
+            diagnostics.append("audio", "Opus receiver unavailable; continuing without playback")
+            null
+        }
+    }
+
+    private inner class CreateOfferObserver(
+        private val videoPolicy: VideoCodecOfferPolicy,
+        private val audio: RtpTransceiver?,
+    ) : SimpleSdpObserver() {
+        private fun retryWithoutAudio(connection: PeerConnection) {
+            diagnostics.append("audio", "Opus offer unavailable; continuing without playback")
+            runCatching { audio?.stopStandard() }
+            connection.createOffer(CreateOfferObserver(videoPolicy, null), MediaConstraints())
+        }
         override fun onCreateSuccess(description: SessionDescription) {
             val currentPeer = peer ?: return
-            val offer = SessionDescription(description.type, OpusSdp.withBitrate(description.description, audioBitrateKbps))
-            diagnostics.append("audio", "Requested Opus bitrate kbps=" + audioBitrateKbps)
+            val offer = if (audio != null) {
+                val sdp = runCatching { OpusSdp.withBitrate(description.description, audioBitrateKbps) }
+                    .getOrElse { return retryWithoutAudio(currentPeer) }
+                SessionDescription(description.type, sdp)
+            } else description
             currentPeer.setLocalDescription(object : SimpleSdpObserver() {
                 override fun onSetSuccess() {
-                    val signaledSdp = StreamStatusCodec.advertiseInSdp(offer.description)
+                    offeredAudioMid = if (audio != null) OpusSdp.offerMid(offer.description) else null
+                    if (offeredAudioMid != null) diagnostics.append("audio", "Requested Opus bitrate kbps=$audioBitrateKbps")
+                    val video = runCatching {
+                        VideoCodecSdp.prepareOffer(offer.description, videoPolicy)
+                    }.getOrElse { return fail("视频 SDP 无效：${it.message}") }
+                    offeredVideo = video
+                    val enabled = buildSet {
+                        add(SessionExtension.TEXT_EDITS)
+                        if (clipboardTextEnabled) add(SessionExtension.CLIPBOARD_HISTORY)
+                        add(SessionExtension.DISPLAYS)
+                        addAll(videoAdaptationExtensions(
+                            clientConfig.rateControl, weakNetwork, dynamicResolution,
+                            video.payloads.any { it.codec == VideoCodec.AV1 },
+                        ))
+                        if (fileClipboard != null) add(SessionExtension.FILE_CLIPBOARD)
+                    }
+                    val signaledSdp = SessionExtension.offer(StreamStatusCodec.advertiseInSdp(video.signaledSdp), enabled)
+                    offeredExtensions = enabled.intersect(SessionExtension.advertised(signaledSdp))
                     offeredStreamStatusV12 = StreamStatusCodec.isAdvertised(signaledSdp)
                     sendSignal(
                         SignalFrame(
@@ -273,11 +455,16 @@ class RtcSession(
                     )
                 }
 
-                override fun onSetFailure(error: String) = fail("设置 local SDP 失败：$error")
+                override fun onSetFailure(error: String) {
+                    if (audio != null) retryWithoutAudio(currentPeer) else fail("设置 local SDP 失败：$error")
+                }
             }, offer)
         }
 
-        override fun onCreateFailure(error: String) = fail("创建 SDP offer 失败：$error")
+        override fun onCreateFailure(error: String) {
+            val currentPeer = peer ?: return
+            if (audio != null) retryWithoutAudio(currentPeer) else fail("创建 SDP offer 失败：$error")
+        }
     }
 
     private inner class PeerObserver : PeerConnection.Observer {
@@ -371,7 +558,7 @@ class RtcSession(
     private fun handleRemoteTrack(track: MediaStreamTrack?) {
         if (stopped) return
         if (track is org.webrtc.AudioTrack) {
-            track.setEnabled(true) // libwebrtc owns Opus decoding, jitter buffering and playout.
+            runCatching { track.setEnabled(negotiatedAudioBitrate != null) }
             return
         }
         if (track !is VideoTrack) return
@@ -406,13 +593,22 @@ class RtcSession(
 
         override fun onMessage(buffer: DataChannel.Buffer) {
             if (!buffer.binary) return fail("DataChannel 收到了非二进制消息")
-            val source = buffer.data.duplicate()
+            val source = buffer.data.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+            if (source.remaining() >= Int.SIZE_BYTES && source.getInt(source.position()) == FileClipboardCodec.MAGIC) {
+                val files = fileClipboard?.takeIf { it.ready } ?: return
+                if (source.remaining() > FileClipboardCodec.MAX_PACKET) {
+                    files.receive(byteArrayOf()) // Invalidate the partial file without copying the invalid packet.
+                } else {
+                    files.receive(ByteArray(source.remaining()).also { source.get(it) })
+                }
+                return
+            }
             val bytes = ByteArray(source.remaining())
             source.get(bytes)
             handleControlMessage(bytes)
         }
 
-        override fun onBufferedAmountChange(previousAmount: Long) = Unit
+        override fun onBufferedAmountChange(previousAmount: Long) = pushClipboardHistoryUnsubscribe()
     }
 
     @Synchronized
@@ -423,6 +619,33 @@ class RtcSession(
                 ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).int
             } else {
                 0
+            }
+            if (magic == HostClipboardHistory.CHUNK_MAGIC) {
+                if (supportsExtension(SessionExtension.CLIPBOARD_HISTORY) && clipboard.isAvailable() &&
+                    hostClipboardHistory.receive(bytes)
+                ) observer.onClipboardChanged()
+                return
+            }
+            if (magic == SessionDisplayCodec.MAGIC) {
+                if (streamHeader != null && supportsExtension(SessionExtension.DISPLAYS)) {
+                    SessionDisplayCodec.resumed(bytes)?.let { (token, generation) ->
+                        if (token == displayResumeToken && sessionDisplays.awaitingFrame?.generation == generation) {
+                            sessionDisplays.presented(generation)
+                            if (receivedCursorState) sendInputNow(RemoteInputEvent(InputType.REQUEST_CURSOR_STATE))
+                        }
+                        return
+                    }
+                    val catalog = SessionDisplayCodec.catalog(bytes) ?: return
+                    val previousGeneration = sessionDisplays.catalog?.generation ?: 0
+                    if (sessionDisplays.receive(catalog)) {
+                        if (sessionDisplays.pointerPaused) pendingMove = null
+                        if (catalog.generation > previousGeneration) {
+                            sendControl(SessionDisplayCodec.request(SessionDisplayCodec.ARM, ++displayToken, catalog.generation))
+                        }
+                        observer.onDisplayCatalog(catalog)
+                    }
+                }
+                return
             }
             if (magic == Protocol.CLIPBOARD_MAGIC) {
                 if (clipboardTextEnabled && clipboard.isAvailable() &&
@@ -435,8 +658,18 @@ class RtcSession(
                 hostEncodeMs = status.encodeTimeUs?.toDouble()?.div(1_000)
                 return
             }
+            if (magic == Protocol.CURSOR_STATE_MAGIC) {
+                if (streamHeader != null) {
+                    CursorStateCodec.decodeOrNull(bytes)?.let { state ->
+                        receivedCursorState = true
+                        if (sessionDisplays.awaitingFrame == null) observer.onCursorState(state)
+                    }
+                }
+                return
+            }
             if (streamHeader != null) throw IllegalArgumentException("重复的 StreamHeader")
             val header = StreamHeaderCodec.decode(bytes)
+            VideoCodecSdp.requireStreamCodec(negotiatedVideoCodec, header.codec)
             streamHeader = header
             diagnostics.append(
                 "stream",
@@ -445,13 +678,19 @@ class RtcSession(
             observer.onStreamHeader(header)
             if (!sendControl(StreamReadyCodec.encode())) throw IllegalStateException("发送 StreamReady 失败")
             if (clipboardTextEnabled) clipboard.markStreamReady()
+            if (supportsExtension(SessionExtension.FILE_CLIPBOARD)) fileClipboard?.markReady()
             status("等待第一张 ${header.codec} 画面…")
         } catch (error: Throwable) {
             fail("控制消息无效：${error.message}")
         }
     }
 
+    @Synchronized
     private fun updateClipboardTransport(connected: Boolean) {
+        if (!connected) {
+            fileClipboard?.close()
+            revokeClipboardHistory()
+        } else pushClipboardHistoryUnsubscribe()
         if (clipboardTextEnabled && clipboard.setTransportConnected(connected)) observer.onClipboardChanged()
     }
 
@@ -521,18 +760,31 @@ class RtcSession(
                     remoteMidToMLineIndex.putAll(parseMidToMLineIndex(frame.value))
                 }
                 diagnostics.append("signal", "Remote SDP m-lines=${remoteMidToMLineIndex.size}")
-                val audioBitrate = OpusSdp.bitrateFromAnswer(frame.value)
-                if (audioBitrate != null && audioBitrate > audioBitrateKbps * 1000)
-                    return fail("Host 回答的 Opus 码率超过客户端请求值")
-                diagnostics.append("audio", "Negotiated Opus bitrate bps=" + audioBitrate)
+                negotiatedAudioBitrate = if (frame.metadata == "answer")
+                    OpusSdp.playbackBitrate(frame.value, offeredAudioMid, audioBitrateKbps) else null
                 val description = SessionDescription(
                     SessionDescription.Type.fromCanonicalForm(frame.metadata),
                     frame.value,
                 )
+                if (description.type != SessionDescription.Type.ANSWER) return fail("Host 未返回 SDP answer")
+                val video = offeredVideo ?: return fail("尚未发送本地视频 SDP")
+                val selectedCodec = VideoCodecSdp.answerCodec(frame.value, video)
                 val callback = object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
-                        onRemoteDescriptionSet(description.type == SessionDescription.Type.ANSWER &&
-                            offeredStreamStatusV12 && StreamStatusCodec.isAdvertised(frame.value))
+                        val answer = description.type == SessionDescription.Type.ANSWER
+                        onRemoteDescriptionSet(
+                            answer && offeredStreamStatusV12 && StreamStatusCodec.isAdvertised(frame.value),
+                            if (answer) offeredExtensions.intersect(SessionExtension.advertised(frame.value)) else emptySet(),
+                            selectedCodec,
+                        )
+                        val bitrate = negotiatedAudioBitrate
+                        if (bitrate != null && !stopped) {
+                            runCatching { peer?.setAudioPlayout(true) }
+                                .onSuccess { diagnostics.append("audio", "Negotiated Opus bitrate bps=$bitrate") }
+                                .onFailure { diagnostics.append("audio", "Cannot enable playback; video unaffected") }
+                        } else if (offeredAudioMid != null) {
+                            diagnostics.append("audio", "No compatible Opus answer; continuing without playback")
+                        }
                     }
 
                     override fun onSetFailure(error: String) {
@@ -577,10 +829,13 @@ class RtcSession(
     }
 
     @Synchronized
-    private fun onRemoteDescriptionSet(streamStatusV12: Boolean) {
+    private fun onRemoteDescriptionSet(streamStatusV12: Boolean, extensions: Set<SessionExtension>, videoCodec: VideoCodec) {
         if (stopped) return
         remoteSdpObserver = null
         streamStatusV12Agreed = streamStatusV12
+        agreedExtensions = if (videoCodec == VideoCodec.AV1) extensions
+            else extensions - SessionExtension.ADAPTIVE_RESOLUTION
+        negotiatedVideoCodec = videoCodec
         remoteDescriptionSet = true
         val candidates = pendingCandidates.toList()
         pendingCandidates.clear()
@@ -618,7 +873,11 @@ class RtcSession(
     private fun maybeStartStream() {
         if (stopped || streamRequested || !remoteDescriptionSet || !bootstrapComplete || !videoTrackReady) return
         streamRequested = true
-        if (sendControl(ClientConfigCodec.encode(clientConfig))) {
+        val config = clientConfig.copy(flags = clientConfig.flags or Protocol.CLIENT_FLAG_CURSOR_STATE).withFileClipboard(
+            allowed = fileClipboard != null,
+            negotiated = supportsExtension(SessionExtension.FILE_CLIPBOARD),
+        )
+        if (sendControl(ClientConfigCodec.encode(config))) {
             videoRequestedAtMs = SystemClock.elapsedRealtime()
         } else {
             fail("发送 ClientConfig 失败")
@@ -632,6 +891,20 @@ class RtcSession(
         if (!sent) {
             fail("WSS 信令连接未打开")
         }
+    }
+
+    internal fun supportsExtension(extension: SessionExtension): Boolean =
+        !stopped && extension in agreedExtensions
+
+    @Synchronized
+    private fun sendFilePacket(bytes: ByteArray, active: () -> Boolean): FilePacketResult {
+        val channel = control ?: return FilePacketResult.CLOSED
+        if (stopped || fileClipboard?.ready != true || !active() || channel.state() != DataChannel.State.OPEN) {
+            return FilePacketResult.CLOSED
+        }
+        if (channel.bufferedAmount() > FileClipboardCodec.QUEUE_LIMIT - bytes.size) return FilePacketResult.FULL
+        if (!active()) return FilePacketResult.CLOSED
+        return if (sendControl(bytes)) FilePacketResult.SENT else FilePacketResult.CLOSED
     }
 
     private fun sendControl(bytes: ByteArray): Boolean {
@@ -684,9 +957,10 @@ class RtcSession(
         } ?: return
         val members = inbound.members
         val codecId = members["codecId"] as? String
-        val codec = codecId?.let { report.statsMap[it]?.members?.get("mimeType") as? String } ?: "unknown"
+        val codec = codecId?.let { report.statsMap[it]?.members?.get("mimeType") as? String }
+        val decodedFrames = members["framesDecoded"] as? Number
         val summary = buildString {
-            append("codec=$codec")
+            append("codec=${codec ?: "unknown"}")
             append(" decoder=${members["decoderImplementation"] ?: "unknown"}")
             append(" ${number(members["frameWidth"])}x${number(members["frameHeight"])}")
             append(" fps=${decimal(members["framesPerSecond"])}")
@@ -701,9 +975,12 @@ class RtcSession(
         performanceStatsCalculator.update(
             timestampNanos = SystemClock.elapsedRealtimeNanos(),
             bytesReceived = number(members["bytesReceived"]),
-            framesDecoded = number(members["framesDecoded"] ?: members["framesReceived"]),
+            framesDecoded = number(decodedFrames ?: members["framesReceived"]),
             packetsLost = number(members["packetsLost"]),
-        )?.let { observer.onPerformanceStats(it.copy(hostEncodeMs = hostEncodeMs)) }
+            // framesReceived is a fallback for the rate, not a measure of decode work.
+            totalDecodeTime = decodedFrames?.let { (members["totalDecodeTime"] as? Number)?.toDouble() },
+            inboundId = inbound.id,
+        )?.let { observer.onPerformanceStats(it.copy(hostEncodeMs = hostEncodeMs, codec = codec)) }
     }
 
     private fun reportIceStats(report: RTCStatsReport) {

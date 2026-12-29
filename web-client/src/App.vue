@@ -81,6 +81,7 @@ interface PerformanceStats {
 interface RemoteWindowPayload {
   invite: string;
   audioBitrate: number;
+  receiveAudio: boolean;
   fps: number;
   bitrate: number;
   rateControl: 'cbr' | 'fixed-quality';
@@ -108,6 +109,7 @@ const invite = ref('');
 const fps = ref(60);
 const bitrate = ref(20);
 const audioBitrate = ref(96);
+const receiveAudio = ref(false);
 const rateControl = ref<'cbr' | 'fixed-quality'>('cbr');
 const quality = ref(28);
 const scale = ref(100);
@@ -233,25 +235,26 @@ function createRemoteWindow(): Window | null {
   return popup;
 }
 
-function remoteWindowPayload(inviteUrl: string): RemoteWindowPayload {
+function remoteWindowPayload(inviteUrl: string, withAudio: boolean): RemoteWindowPayload {
   return {
     invite: inviteUrl,
     fps: fps.value,
     bitrate: bitrate.value,
-    audioBitrate: audioBitrate.value,
+    audioBitrate: withAudio ? audioBitrate.value : 96,
+    receiveAudio: withAudio,
     rateControl: rateControl.value,
     quality: quality.value,
     scale: scale.value,
   };
 }
 
-function launchRemoteWindow(popup: Window, inviteUrl: string) {
+function launchRemoteWindow(popup: Window, inviteUrl: string, withAudio = false) {
   const target = new URL(location.href);
   target.search = '';
   target.searchParams.set('remote', '1');
   target.searchParams.set('_t', new Date().getTime().toString());
   target.hash = '';
-  popup.name = `${remoteWindowPayloadPrefix}${JSON.stringify(remoteWindowPayload(inviteUrl))}`;
+  popup.name = `${remoteWindowPayloadPrefix}${JSON.stringify(remoteWindowPayload(inviteUrl, withAudio))}`;
   popup.location.replace(target.href);
   popup.focus();
 }
@@ -271,7 +274,7 @@ function readRemoteWindowPayload(): RemoteWindowPayload {
       typeof payload.quality !== 'number' || typeof payload.scale !== 'number') {
     throw new Error('远程窗口的连接信息无效，请从设备列表重新连接');
   }
-  return payload as RemoteWindowPayload;
+  return { ...payload as RemoteWindowPayload, receiveAudio: payload.receiveAudio === true };
 }
 
 function openInviteRemoteWindow() {
@@ -280,7 +283,9 @@ function openInviteRemoteWindow() {
     parseInvite(inviteUrl);
     const popup = createRemoteWindow();
     if (!popup) throw new Error('浏览器阻止了远程窗口，请允许本站弹出窗口后重试');
-    launchRemoteWindow(popup, inviteUrl);
+    const withAudio = receiveAudio.value;
+    receiveAudio.value = false;
+    launchRemoteWindow(popup, inviteUrl, withAudio);
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error), true);
   }
@@ -584,7 +589,7 @@ function stopRemoteWindowSession() {
   if (remoteWindowMode) window.close();
 }
 
-async function connect(inviteOverride?: string) {
+async function connect(inviteOverride?: string, withAudio = false) {
   try {
     stopSession();
     details.value = '';
@@ -594,13 +599,14 @@ async function connect(inviteOverride?: string) {
       fps: fps.value,
       bitrateMbps: bitrate.value,
       audioBitrateKbps: audioBitrate.value,
+      receiveAudio: withAudio,
       rateControl: rateControl.value,
       quality: quality.value,
       scalePercent: scale.value,
     }, {
       onStatus: (message: string) => setStatus(message),
       onAudioBitrate: (bps: number | null) => {
-        if (bps) details.value = `Opus 协商码率 ${bps / 1000} kbps`;
+        if (withAudio) details.value = bps ? `Opus 协商码率 ${bps / 1000} kbps` : '主机声音不可用，继续静音连接';
       },
       onIceState: (state: string) => { details.value = `ICE: ${state}`; },
       onStream: (stream: StreamDescription) => {
@@ -795,10 +801,12 @@ async function connectManagedHost(id: string) {
     accountError.value = '浏览器阻止了远程窗口，请允许本站弹出窗口后重试';
     return;
   }
+  const withAudio = receiveAudio.value;
+  receiveAudio.value = false;
   return accountAction(async () => {
     try {
       const managedInvite = await requestHostConnection(id);
-      launchRemoteWindow(popup, managedInvite);
+      launchRemoteWindow(popup, managedInvite, withAudio);
     } catch (error) {
       popup.close();
       const connectionId = getTakeoverConnectionId(error);
@@ -899,7 +907,7 @@ onMounted(() => {
       quality.value = payload.quality;
       scale.value = payload.scale;
       setStatus('正在建立远程连接…');
-      void nextTick(() => connect(payload.invite));
+      void nextTick(() => connect(payload.invite, payload.receiveAudio));
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error), true);
     }
@@ -942,6 +950,7 @@ onBeforeUnmount(() => {
           v-model:fps="fps"
           v-model:bitrate="bitrate"
         v-model:audio-bitrate="audioBitrate"
+        v-model:receive-audio="receiveAudio"
           v-model:rate-control="rateControl"
           v-model:quality="quality"
           v-model:scale="scale"
@@ -979,6 +988,7 @@ onBeforeUnmount(() => {
         v-model:fps="fps"
         v-model:bitrate="bitrate"
         v-model:audio-bitrate="audioBitrate"
+        v-model:receive-audio="receiveAudio"
         v-model:rate-control="rateControl"
         v-model:quality="quality"
         v-model:scale="scale"

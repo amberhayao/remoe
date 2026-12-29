@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -56,10 +57,13 @@ void retry_wait(std::stop_token stop) {
 }
 }
 void capture_system_audio(std::stop_token stop,
-    std::function<bool(std::vector<std::uint8_t>, std::uint64_t)> send, AudioLog log, std::uint32_t bitrate_bps) {
+    std::function<bool(std::vector<std::uint8_t>, std::uint64_t)> send, AudioLog log,
+    std::uint32_t bitrate_bps, std::function<bool()> active) {
+    const auto running = [&] { return !stop.stop_requested() && (!active || active()); };
     try {
+        if (!running()) return;
         ComApartment com;
-        while (!stop.stop_requested()) {
+        while (running()) {
             try {
                 AudioDevice device(true);
                 ComPtr<IAudioCaptureClient> capture;
@@ -68,10 +72,10 @@ void capture_system_audio(std::stop_token stop,
                 std::vector<float> pending;
                 std::uint64_t timestamp = 0;
                 check(device.client->Start());
-                while (!stop.stop_requested()) {
+                while (running()) {
                     UINT32 count = 0;
                     check(capture->GetNextPacketSize(&count));
-                    while (count && !stop.stop_requested()) {
+                    while (count && running()) {
                         BYTE* data = nullptr; DWORD flags = 0;
                         check(capture->GetBuffer(&data, &count, &flags, nullptr, nullptr));
                         // Always release the WASAPI buffer before encoding/callbacks.
@@ -93,6 +97,7 @@ void capture_system_audio(std::stop_token stop,
                         std::size_t offset = 0;
                         while (pending.size() - offset >= frame) {
                             auto packet = encoder.encode(std::span<const float>(pending.data() + offset, frame));
+                            if (!running()) return;
                             (void)send(std::move(packet), timestamp);
                             timestamp += 20000;
                             offset += frame;
@@ -111,6 +116,7 @@ void capture_system_audio(std::stop_token stop,
 }
 struct AudioPlayback::Impl {
     std::mutex mutex;
+    std::condition_variable_any packet_ready;
     AudioJitterBuffer jitter;
     AudioLog log;
     // Last member: worker joins before everything it accesses is destroyed.
@@ -118,6 +124,11 @@ struct AudioPlayback::Impl {
     explicit Impl(AudioLog value) : log(std::move(value)), worker([this](std::stop_token stop) { run(stop); }) {}
     void run(std::stop_token stop) {
         try {
+            {
+                std::unique_lock lock(mutex);
+                if (!packet_ready.wait(lock, stop, [&] { return jitter.size() != 0; })) return;
+            }
+            if (stop.stop_requested()) return;
             ComApartment com;
             while (!stop.stop_requested()) {
                 try {
@@ -125,7 +136,6 @@ struct AudioPlayback::Impl {
                     ComPtr<IAudioRenderClient> render;
                     check(device.client->GetService(IID_PPV_ARGS(&render)));
                     OpusAudioDecoder decoder;
-                    { std::lock_guard lock(mutex); jitter.clear(); }
                     std::vector<float> pending;
                     auto next = Clock::now();
                     check(device.client->Start());
@@ -169,6 +179,6 @@ AudioPlayback::AudioPlayback(AudioLog log) : impl_(std::make_unique<Impl>(std::m
 AudioPlayback::~AudioPlayback() = default;
 void AudioPlayback::enqueue(std::vector<std::uint8_t> packet, std::uint32_t timestamp) {
     std::lock_guard lock(impl_->mutex);
-    (void)impl_->jitter.push({timestamp, std::move(packet)});
+    if (impl_->jitter.push({timestamp, std::move(packet)})) impl_->packet_ready.notify_one();
 }
 } // namespace remoe

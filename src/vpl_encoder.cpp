@@ -1,4 +1,5 @@
 #include "video_encoder.h"
+#include "h264_profile.h"
 
 #include <vpl/mfxdispatcher.h>
 #include <vpl/mfxvideo.h>
@@ -7,6 +8,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -29,6 +31,10 @@ std::runtime_error vpl_error(const char* operation, mfxStatus status) {
 
 void check_vpl(mfxStatus status, const char* operation) {
     if (status < MFX_ERR_NONE) throw vpl_error(operation, status);
+}
+
+void check_encoder_session(mfxStatus status, const char* operation) {
+    if (status < MFX_ERR_NONE) throw EncoderSessionFailure(vpl_error(operation, status).what());
 }
 
 void set_filter(mfxLoader loader, const char* property, mfxU32 value) {
@@ -111,12 +117,30 @@ private:
     mfxFrameSurface1* surface_;
 };
 
-class VplAv1Encoder final : public Av1Encoder {
+mfxU32 vpl_codec_id(VideoCodec codec) {
+    switch (codec) {
+    case VideoCodec::AV1: return MFX_CODEC_AV1;
+    case VideoCodec::H265: return MFX_CODEC_HEVC;
+    case VideoCodec::H264: return MFX_CODEC_AVC;
+    }
+    throw std::invalid_argument("Unsupported oneVPL encoder codec");
+}
+
+mfxU16 vpl_codec_profile(VideoCodec codec) {
+    switch (codec) {
+    case VideoCodec::AV1: return MFX_PROFILE_AV1_MAIN;
+    case VideoCodec::H265: return MFX_PROFILE_HEVC_MAIN;
+    case VideoCodec::H264: return MFX_PROFILE_AVC_CONSTRAINED_BASELINE;
+    }
+    throw std::invalid_argument("Unsupported oneVPL encoder profile");
+}
+
+class VplEncoder final : public VideoEncoder {
 public:
-    VplAv1Encoder(ID3D11Device* device, std::uint32_t width, std::uint32_t height,
+    VplEncoder(VideoCodec codec, ID3D11Device* device, std::uint32_t width, std::uint32_t height,
                   std::uint32_t fps, std::uint32_t bitrate_bps,
                   protocol::VideoRateControl rate_control, std::uint32_t quality)
-        : width_(width), height_(height), fps_(fps), bitrate_bps_(bitrate_bps),
+        : codec_(codec), width_(width), height_(height), fps_(fps), bitrate_bps_(bitrate_bps),
           rate_control_(rate_control) {
         loader_ = MFXLoad();
         if (!loader_) {
@@ -131,16 +155,16 @@ public:
                        MFX_ACCEL_MODE_VIA_D3D11);
             set_filter(loader_,
                        "mfxImplDescription.mfxEncoderDescription.encoder.CodecID",
-                       MFX_CODEC_AV1);
+                       vpl_codec_id(codec_));
             set_filter(loader_, "mfxImplDescription.ApiVersion.Version", (2u << 16) | 10u);
             set_d3d11_import_filter(loader_);
             check_vpl(MFXCreateSession(loader_, 0, &session_),
-                      "MFXCreateSession (Intel AV1 hardware encoder)");
+                      "MFXCreateSession (Intel hardware encoder)");
 
             parameters_.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
             parameters_.AsyncDepth = 1;
-            parameters_.mfx.CodecId = MFX_CODEC_AV1;
-            parameters_.mfx.CodecProfile = MFX_PROFILE_AV1_MAIN;
+            parameters_.mfx.CodecId = vpl_codec_id(codec_);
+            parameters_.mfx.CodecProfile = vpl_codec_profile(codec_);
             parameters_.mfx.LowPower = MFX_CODINGOPTION_ON;
             parameters_.mfx.TargetUsage = MFX_TARGETUSAGE_BEST_SPEED;
             parameters_.mfx.RateControlMethod = static_cast<mfxU16>(
@@ -166,11 +190,28 @@ public:
 
             mfxStatus status = MFXVideoENCODE_Query(session_, &parameters_, &parameters_);
             if (status != MFX_WRN_INCOMPATIBLE_VIDEO_PARAM) {
-                check_vpl(status, "MFXVideoENCODE_Query(AV1)");
+                check_vpl(status, "MFXVideoENCODE_Query");
             }
             check_vpl(MFXVideoENCODE_Init(session_, &parameters_),
-                      "MFXVideoENCODE_Init(AV1 hardware)");
+                      "MFXVideoENCODE_Init (Intel hardware encoder)");
             initialized_ = true;
+            if (codec_ == VideoCodec::H264) {
+                std::array<mfxU8, 1024> sps{};
+                mfxExtCodingOptionSPSPPS sets{};
+                sets.Header.BufferId = MFX_EXTBUFF_CODING_OPTION_SPSPPS;
+                sets.Header.BufferSz = sizeof(sets);
+                sets.SPSBuffer = sps.data();
+                sets.SPSBufSize = static_cast<mfxU16>(sps.size());
+                mfxExtBuffer* buffers[] = {&sets.Header};
+                mfxVideoParam current{};
+                current.ExtParam = buffers;
+                current.NumExtParam = 1;
+                check_vpl(MFXVideoENCODE_GetVideoParam(session_, &current), "MFXVideoENCODE_GetVideoParam (SPS)");
+                if (sets.SPSBufSize <= sps.size())
+                    profile_level_id_ = h264_profile_level_id(std::span(sps).first(sets.SPSBufSize));
+                if (!h264_constrained_baseline(profile_level_id_))
+                    throw std::runtime_error("oneVPL H.264 did not produce a constrained-baseline SPS");
+            }
 
             mfxHDL internal_device = nullptr;
             check_vpl(MFXVideoCORE_GetHandle(session_, MFX_HANDLE_D3D11_DEVICE,
@@ -224,7 +265,7 @@ public:
             mfxVersion version{};
             check_vpl(MFXQueryVersion(session_, &version), "MFXQueryVersion");
             name_ = "Intel oneVPL " + std::to_string(version.Major) + "." +
-                    std::to_string(version.Minor) + " D3D11 hardware AV1";
+                    std::to_string(version.Minor) + " D3D11 hardware " + std::string(video_codec_name(codec_));
 
             const std::uint64_t bytes_per_frame =
                 (static_cast<std::uint64_t>(bitrate_bps) / 8u + fps - 1u) / fps;
@@ -239,14 +280,14 @@ public:
             storage_.resize(static_cast<std::size_t>(buffer_size));
             bitstream_.Data = storage_.data();
             bitstream_.MaxLength = static_cast<mfxU32>(storage_.size());
-            bitstream_.CodecId = MFX_CODEC_AV1;
+            bitstream_.CodecId = vpl_codec_id(codec_);
         } catch (...) {
             close();
             throw;
         }
     }
 
-    ~VplAv1Encoder() override { close(); }
+    ~VplEncoder() override { close(); }
 
     ID3D11Texture2D* input_texture() override {
         if (input_surface_) {
@@ -306,14 +347,16 @@ public:
         if (status != MFX_WRN_INCOMPATIBLE_VIDEO_PARAM) {
             check_vpl(status, "MFXVideoENCODE_Query(adaptive bitrate)");
         }
-        check_vpl(MFXVideoENCODE_Reset(session_, &updated),
-                  "MFXVideoENCODE_Reset(adaptive bitrate)");
+        check_encoder_session(MFXVideoENCODE_Reset(session_, &updated),
+                              "MFXVideoENCODE_Reset(adaptive bitrate)");
         parameters_ = updated;
         bitrate_bps_ = bitrate_bps;
         return true;
     }
 
+    HardwareEncoderBackend backend() const noexcept override { return HardwareEncoderBackend::OneVpl; }
     std::string_view name() const noexcept override { return name_; }
+    std::uint32_t profile_level_id() const noexcept override { return profile_level_id_; }
 
 private:
     static void apply_cbr_parameters(mfxVideoParam& parameters,
@@ -347,10 +390,14 @@ private:
         external_surface.SurfaceInterface.Header.StructSize =
             sizeof(mfxSurfaceD3D11Tex2D);
         external_surface.texture2D = input_texture_.Get();
-        check_vpl(memory_interface_->ImportFrameSurface(
-                      memory_interface_, MFX_SURFACE_COMPONENT_ENCODE,
-                      &external_surface.SurfaceInterface.Header, &input_surface_),
-                  "mfxMemoryInterface::ImportFrameSurface(D3D11)");
+        const auto status = memory_interface_->ImportFrameSurface(
+            memory_interface_, MFX_SURFACE_COMPONENT_ENCODE,
+            &external_surface.SurfaceInterface.Header, &input_surface_);
+        constexpr auto operation = "mfxMemoryInterface::ImportFrameSurface(D3D11)";
+        if (status == MFX_ERR_DEVICE_LOST || status == MFX_ERR_DEVICE_FAILED) {
+            check_encoder_session(status, operation);
+        }
+        check_vpl(status, operation);
     }
 
     static void ensure_same_adapter(ID3D11Device* capture_device,
@@ -397,9 +444,7 @@ private:
             if (status == MFX_ERR_NOT_ENOUGH_BUFFER) {
                 throw vpl_error("MFXVideoENCODE_EncodeFrameAsync(output buffer)", status);
             }
-            if (status < MFX_ERR_NONE) {
-                throw vpl_error("MFXVideoENCODE_EncodeFrameAsync", status);
-            }
+            check_encoder_session(status, "MFXVideoENCODE_EncodeFrameAsync");
             if (!sync) {
                 if (draining) return {};
                 continue;
@@ -409,14 +454,14 @@ private:
             do {
                 sync_status = MFXVideoCORE_SyncOperation(session_, sync, 1000);
             } while (sync_status == MFX_WRN_IN_EXECUTION);
-            check_vpl(sync_status, "MFXVideoCORE_SyncOperation(AV1 encode)");
+            check_encoder_session(sync_status, "MFXVideoCORE_SyncOperation (encode)");
 
             EncodedVideoFrame frame;
             frame.data.assign(bitstream_.Data + bitstream_.DataOffset,
                               bitstream_.Data + bitstream_.DataOffset + bitstream_.DataLength);
             frame.key_frame = (bitstream_.FrameType &
                                (MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR)) != 0;
-            if (frame.key_frame) {
+            if (codec_ == VideoCodec::AV1 && frame.key_frame) {
                 if (const auto sequence = find_av1_sequence_header(frame.data)) {
                     sequence_header_.assign(sequence->begin(), sequence->end());
                 } else if (!sequence_header_.empty()) {
@@ -449,6 +494,8 @@ private:
         }
     }
 
+    const VideoCodec codec_;
+    std::uint32_t profile_level_id_ = 0;
     std::uint32_t width_;
     std::uint32_t height_;
     std::uint32_t fps_;
@@ -472,12 +519,12 @@ private:
 
 } // namespace
 
-std::unique_ptr<Av1Encoder> create_vpl_av1_encoder(
-    ID3D11Device* device, std::uint32_t width, std::uint32_t height,
+std::unique_ptr<VideoEncoder> create_vpl_encoder(
+    VideoCodec codec, ID3D11Device* device, std::uint32_t width, std::uint32_t height,
     std::uint32_t fps, std::uint32_t bitrate_bps,
     protocol::VideoRateControl rate_control, std::uint32_t quality) {
-    return std::make_unique<VplAv1Encoder>(
-        device, width, height, fps, bitrate_bps, rate_control, quality);
+    return std::make_unique<VplEncoder>(
+        codec, device, width, height, fps, bitrate_bps, rate_control, quality);
 }
 
 } // namespace remoe

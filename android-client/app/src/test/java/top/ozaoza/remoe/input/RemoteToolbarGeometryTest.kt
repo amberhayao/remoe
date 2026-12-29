@@ -48,6 +48,23 @@ class RemoteToolbarGeometryTest {
     }
 
     @Test
+    fun horizontalPlacementKeepsActionsToTheRightAndInsideNarrowBounds() {
+        for ((width, height, handleWidth) in listOf(Triple(140, 52, 38), Triple(33, 150, 16))) {
+            val area = ToolbarArea(width, height, handleWidth, 38, rtl = true, horizontalGap = 6)
+            for (position in listOf(null, area.positionAt(1_000f, 1_000f, null))) {
+                val opening = area.placeHorizontal(position, 300, 6)
+                val closed = area.placeHorizontal(position, 0, 6)
+                assertEquals(closed.handleX, opening.handleX)
+                assertEquals(closed.handleY, opening.panelY)
+                assertTrue(opening.panelX >= opening.handleX + handleWidth)
+                assertTrue(opening.panelWidth > 0)
+                assertTrue(opening.left + opening.width <= width)
+                assertTrue(opening.top + opening.height <= height)
+            }
+        }
+    }
+
+    @Test
     fun orderDropsInvalidAndDuplicateIndicesAndAppendsNewActions() {
         assertEquals(listOf(2, 0, 1, 3), toolbarActionOrder("2,0,7,broken,2,-1", 4))
         assertEquals(listOf(0, 1), toolbarActionOrder(null, 2))

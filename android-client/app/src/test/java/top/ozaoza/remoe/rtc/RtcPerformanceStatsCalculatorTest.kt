@@ -18,6 +18,21 @@ class RtcPerformanceStatsCalculatorTest {
     }
 
     @Test
+    fun averageDecodeTimeUsesTheCounterDeltaForThisVideoStream() {
+        val calculator = RtcPerformanceStatsCalculator()
+        calculator.update(1_000_000_000, 100, 10, 0, totalDecodeTime = 0.1, inboundId = "video")
+        val measured = calculator.update(
+            2_000_000_000, 200, 15, 0, totalDecodeTime = 0.15, inboundId = "video",
+        )!!
+        assertEquals(10.0, measured.decodeMs!!, 0.001)
+        assertNull(calculator.update(3_000_000_000, 300, 15, 0, 0.15, "video")!!.decodeMs)
+        assertNull(calculator.update(4_000_000_000, 400, 18, 0, 0.01, "video")!!.decodeMs)
+        assertNull(calculator.update(5_000_000_000, 500, 40, 0, 0.5, "other")!!.decodeMs)
+        assertNull(calculator.update(6_000_000_000, 600, 50, 0, null, "other")!!.decodeMs)
+        assertNull(calculator.update(7_000_000_000, 700, 60, 0, 0.7, "other")!!.decodeMs)
+    }
+
+    @Test
     fun resetRequiresAnotherBaselineSample() {
         val calculator = RtcPerformanceStatsCalculator()
         calculator.update(1, 1, 1, 1)

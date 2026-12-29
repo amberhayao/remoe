@@ -75,12 +75,12 @@ test('latest-frame renderer cancels and releases a pending frame on dispose', ()
   assert.equal(frame.closed, 1);
 });
 
-test('encodes protocol v11 CBR client settings as little-endian packed bytes', () => {
+test('encodes protocol v12 CBR client settings as little-endian packed bytes', () => {
   const bytes = encodeClientConfig({ fps: 90, bitrateMbps: 25, scalePercent: 75 });
   const view = new DataView(bytes.buffer);
   assert.equal(bytes.length, 36);
   assert.equal(view.getUint32(0, true), MAGIC.clientConfig);
-  assert.equal(view.getUint16(4, true), 11);
+  assert.equal(view.getUint16(4, true), 12);
   assert.equal(view.getUint32(8, true), 90);
   assert.equal(view.getUint32(16, true), 25_000_000);
   assert.equal(view.getUint32(20, true), 75);
@@ -115,7 +115,7 @@ test('decodes a valid stream header', () => {
   const bytes = new Uint8Array(44);
   const view = new DataView(bytes.buffer);
   view.setUint32(0, MAGIC.stream, true);
-  view.setUint16(4, 11, true);
+  view.setUint16(4, 12, true);
   view.setUint16(6, 44, true);
   view.setUint32(8, MAGIC.av1, true);
   view.setUint32(12, 1920, true);
@@ -130,13 +130,13 @@ test('decodes Host working and pacing bitrates', () => {
   const bytes = new Uint8Array(20);
   const view = new DataView(bytes.buffer);
   view.setUint32(0, MAGIC.streamStatus, true);
-  view.setUint16(4, 11, true);
+  view.setUint16(4, 12, true);
   view.setUint16(6, 20, true);
   view.setUint32(8, 17_000_000, true);
   view.setBigUint64(12, 34_000_000n, true);
   assert.deepEqual(decodeStreamStatus(bytes), {
     magic: MAGIC.streamStatus,
-    version: 11,
+    version: 12,
     headerSize: 20,
     mediaBitrateBps: 17_000_000,
     pacingBitrateBps: 34_000_000,
@@ -144,12 +144,12 @@ test('decodes Host working and pacing bitrates', () => {
   });
 });
 
-test('decodes historical and negotiated StreamStatus but rejects mismatched frames', () => {
+test('decodes negotiated V12 StreamStatus but rejects mismatched frames', () => {
   const status = Uint8Array.of(
     0x52, 0x4d, 0x53, 0x54, 11, 0, 24, 0, 4, 3, 2, 1,
     8, 7, 6, 5, 4, 3, 2, 0, 0xd2, 0x04, 0, 0,
   );
-  assert.equal(decodeStreamStatus(status).encodeTimeUs, 1234);
+  assert.throws(() => decodeStreamStatus(status, true));
   status[4] = 12;
   assert.throws(() => decodeStreamStatus(status));
   assert.equal(decodeStreamStatus(status, true).encodeTimeUs, 1234);
@@ -157,8 +157,7 @@ test('decodes historical and negotiated StreamStatus but rejects mismatched fram
   assert.equal(decodeStreamStatus(status, true).encodeTimeUs, null);
   status[6] = 20;
   assert.throws(() => decodeStreamStatus(status, true));
-  assert.throws(() => decodeStreamStatus(status.slice(0, 20), true));
-  status[4] = 11;
+  assert.equal(decodeStreamStatus(status.slice(0, 20), true).encodeTimeUs, null);
   assert.throws(() => decodeStreamStatus(status.slice(0, 19), true));
 });
 
@@ -180,7 +179,7 @@ test('decodes Host system cursor feedback', () => {
   const bytes = new Uint8Array(24);
   const view = new DataView(bytes.buffer);
   view.setUint32(0, MAGIC.cursorState, true);
-  view.setUint16(4, 11, true);
+  view.setUint16(4, 12, true);
   view.setUint16(6, 24, true);
   view.setUint32(8, 7, true);
   view.setUint32(12, 49151, true);
@@ -188,7 +187,7 @@ test('decodes Host system cursor feedback', () => {
   view.setUint32(20, 9, true);
   assert.deepEqual(decodeCursorState(bytes), {
     magic: MAGIC.cursorState,
-    version: 11,
+    version: 12,
     headerSize: 24,
     visible: true,
     embeddedInVideo: true,
@@ -216,7 +215,7 @@ test('decodes fixed-quality AV1 stream parameters', () => {
   const bytes = new Uint8Array(44);
   const view = new DataView(bytes.buffer);
   view.setUint32(0, MAGIC.stream, true);
-  view.setUint16(4, 11, true);
+  view.setUint16(4, 12, true);
   view.setUint16(6, 44, true);
   view.setUint32(8, MAGIC.av1, true);
   view.setUint32(12, 2560, true);
@@ -236,7 +235,7 @@ test('decodes a valid H.264 stream header and profile', () => {
   const bytes = new Uint8Array(44);
   const view = new DataView(bytes.buffer);
   view.setUint32(0, MAGIC.stream, true);
-  view.setUint16(4, 11, true);
+  view.setUint16(4, 12, true);
   view.setUint16(6, 44, true);
   view.setUint32(8, MAGIC.h264, true);
   view.setUint32(12, 1280, true);
@@ -258,7 +257,7 @@ test('reassembles a low-latency frame arriving out of chunk order', () => {
     const bytes = new Uint8Array(36 + length);
     const view = new DataView(bytes.buffer);
     view.setUint32(0, MAGIC.videoChunk, true);
-    view.setUint16(4, 11, true);
+    view.setUint16(4, 12, true);
     view.setUint16(6, 36, true);
     view.setUint32(8, 1, true);
     view.setBigUint64(12, 42n, true);

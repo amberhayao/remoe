@@ -15,6 +15,10 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ScrollView
+import android.widget.HorizontalScrollView
+import android.widget.RadioButton
+import android.widget.CheckBox
+import android.widget.SeekBar
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -136,6 +140,142 @@ class RemoteToolbarTest {
         assertEquals(listOf(false), f.requests)
     }
 
+    @Test
+    fun compactDefaultsUseIndependentTimersAndKeepAccessibleIcons() = withToolbar(null) { f ->
+        f.toolbar.setExpanded(true)
+        f.layout(300, 480)
+        assertEquals(38, f.menu.height)
+        val action = f.actions.first()
+        assertEquals(94, action.width)
+        assertEquals("第一项", action.text.toString())
+        assertTrue(action.compoundDrawables[0] is RemoteToolbarIcon)
+        shadowOf(Looper.getMainLooper()).idleFor(4, TimeUnit.SECONDS)
+        f.layout(300, 480)
+        assertEquals(38, action.width)
+        assertEquals("", action.text.toString())
+        assertEquals("第一项", action.contentDescription.toString())
+        assertTrue(action.compoundDrawables[0] is RemoteToolbarIcon)
+        assertTrue(f.requests.isEmpty())
+        shadowOf(Looper.getMainLooper()).idleFor(26, TimeUnit.SECONDS)
+        assertEquals(listOf(false), f.requests)
+    }
+
+    @Test
+    fun remoteTouchRetractsFiniteLabelsWithoutUnfoldingOrDelayingTheBar() = withToolbar(null) { f ->
+        f.toolbar.setExpanded(true)
+        f.layout(300, 480)
+        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+        f.tap(10f, 10f)
+        assertEquals(1, f.remoteDowns)
+        assertTrue(f.actions.all { it.text.isEmpty() && it.isShown })
+        assertTrue(f.requests.isEmpty())
+        shadowOf(Looper.getMainLooper()).idleFor(28, TimeUnit.SECONDS)
+        assertEquals(listOf(false), f.requests)
+    }
+
+    @Test
+    fun alwaysChoicesAreIndependentAndBothStillAllowManualCollapse() = withToolbar(null) { f ->
+        f.toolbar.setExpanded(true)
+        f.toolbar.showSettings()
+        val dialog = ShadowAlertDialog.getLatestAlertDialog()
+        val content = dialog.window!!.decorView
+        val buttonsAlways = descendants(content).filterIsInstance<CheckBox>()
+            .single { it.text.toString() == "按钮显示时间：一直显示" }
+        buttonsAlways.performClick()
+        assertTrue(buttonsAlways.isChecked)
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idleFor(40, TimeUnit.SECONDS)
+        assertTrue(f.actions.all { it.text.isEmpty() && it.isShown })
+        assertTrue(f.requests.isEmpty())
+
+        f.toolbar.showSettings()
+        val second = ShadowAlertDialog.getLatestAlertDialog()
+        val labelsAlways = descendants(second.window!!.decorView).filterIsInstance<CheckBox>()
+            .single { it.text.toString() == "文字显示时间：一直显示" }
+        labelsAlways.performClick()
+        assertTrue(labelsAlways.isChecked)
+        second.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        f.layout(300, 480)
+        f.tap(10f, 10f)
+        shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.SECONDS)
+        assertTrue(f.actions.all { it.text.isNotEmpty() && it.isShown })
+        assertTrue(f.requests.isEmpty())
+        f.menu.performClick()
+        assertEquals(listOf(false), f.requests)
+    }
+
+    @Test
+    fun alwaysVisibleLabelsDoNotDisableTheButtonTimer() = withToolbar(null) { f ->
+        f.toolbar.showSettings()
+        val dialog = ShadowAlertDialog.getLatestAlertDialog()
+        descendants(dialog.window!!.decorView).filterIsInstance<CheckBox>()
+            .single { it.text.toString() == "文字显示时间：一直显示" }.performClick()
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        f.recreateToolbar()
+        f.toolbar.setExpanded(true)
+        f.layout(300, 480)
+        f.tap(10f, 10f)
+        shadowOf(Looper.getMainLooper()).idleFor(29, TimeUnit.SECONDS)
+        assertTrue(f.actions.all { it.text.isNotEmpty() && it.isShown })
+        assertTrue(f.requests.isEmpty())
+        shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+        assertEquals(listOf(false), f.requests)
+    }
+
+    @Test
+    fun horizontalModeScrollsToLastActionAndPassesGapsThroughAfterRotation() = withToolbar("HORIZONTAL") { f ->
+        f.toolbar.setExpanded(true)
+        for ((w, h) in listOf(210 to 500, 260 to 120)) {
+            f.layout(w, h)
+            val scroll = f.toolbar.getChildAt(0) as HorizontalScrollView
+            assertTrue(f.menu.right < scroll.left)
+            assertEquals(f.menu.top, scroll.top)
+            assertTrue(f.toolbar.x + scroll.right <= w - 12)
+            assertTrue(scroll.canScrollHorizontally(1))
+            val first = f.actions.first()
+            f.tap(f.toolbar.x + scroll.left + first.right + 2f, f.toolbar.y + scroll.top + 5f)
+            // The remote down hides text and narrows each button; reopening restores it.
+            f.toolbar.setExpanded(true)
+            f.layout(w, h)
+            val last = f.actions.last()
+            scroll.scrollTo(last.right - scroll.width, 0)
+            assertFalse(scroll.canScrollHorizontally(1))
+            f.tap(f.toolbar.x + scroll.right - 10f, f.toolbar.y + scroll.top + 10f)
+            scroll.scrollTo(0, 0)
+        }
+        assertEquals(2, f.remoteDowns)
+        assertEquals(listOf("断开", "断开"), f.clicked)
+    }
+
+    @Test
+    fun settingsPreserveAuthorChoicesAndRestoreCompactDefaults() = withToolbar("TEXT") { f ->
+        f.toolbar.showSettings()
+        val dialog = ShadowAlertDialog.getLatestAlertDialog()
+        val content = dialog.window!!.decorView
+        fun chooseMode(label: String) = descendants(content).filterIsInstance<RadioButton>()
+            .single { it.text.toString() == label }.performClick()
+        findButton(content, "增大 按钮大小：48 dp").performClick()
+        assertTrue(chooseMode("横向图标（菜单在左）"))
+        val sliders = descendants(content).filterIsInstance<SeekBar>().associate { it.contentDescription to it.max }
+        assertEquals(mapOf("文字显示时间" to 10, "按钮显示时间" to 170, "按钮大小" to 100,
+            "文字区宽度" to 86, "按钮栏长度" to 70), sliders)
+        val compactOrder = findButton(content, "上移 断开")
+        assertTrue(compactOrder.performClick())
+        assertTrue(chooseMode("原工具栏（文字）"))
+        assertTrue(findButton(content, "减小 按钮大小：56 dp").isEnabled)
+        assertTrue(f.actions.all { it.compoundDrawables[0] == null && it.text.isNotEmpty() })
+        assertTrue(chooseMode("横向图标（菜单在左）"))
+        assertTrue(descendants(content).filterIsInstance<Button>().single { it.text == "恢复默认" }.performClick())
+        assertTrue(descendants(content).filterIsInstance<RadioButton>().single { it.text == "竖向图标" }.isChecked)
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        f.recreateToolbar()
+        f.toolbar.setExpanded(true)
+        f.layout(300, 480)
+        assertTrue(f.toolbar.getChildAt(0) is ScrollView)
+        assertEquals(38, f.menu.height)
+        assertTrue(f.actions[1].top < f.actions[2].top)
+    }
+
     private fun findButton(root: View, description: String): Button =
         descendants(root).filterIsInstance<Button>().single { it.contentDescription == description }
 
@@ -144,18 +284,21 @@ class RemoteToolbarTest {
         if (view is ViewGroup) for (i in 0 until view.childCount) yieldAll(descendants(view.getChildAt(i)))
     }
 
-    private fun withToolbar(test: (Fixture) -> Unit) {
-        Robolectric.buildActivity(Activity::class.java).setup().use { controller -> test(Fixture(controller.get())) }
+    private fun withToolbar(style: String? = "TEXT", test: (Fixture) -> Unit) {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller -> test(Fixture(controller.get(), style)) }
     }
 
-    private class Fixture(val activity: Activity) {
+    private class Fixture(val activity: Activity, style: String?) {
         val requests = mutableListOf<Boolean>()
         val clicked = mutableListOf<String>()
         var remoteDowns = 0
         val root = FrameLayout(activity).apply {
             addView(View(activity).apply {
                 setOnTouchListener { _, event ->
-                    if (event.actionMasked == MotionEvent.ACTION_DOWN) remoteDowns++
+                    if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                        remoteDowns++
+                        toolbar.collapseLabelsNow()
+                    }
                     true
                 }
             }, FrameLayout.LayoutParams(-1, -1))
@@ -165,7 +308,9 @@ class RemoteToolbarTest {
         lateinit var toolbar: RemoteToolbar
 
         init {
-            activity.getSharedPreferences("remote_toolbar", Context.MODE_PRIVATE).edit().clear().commit()
+            activity.getSharedPreferences("remote_toolbar", Context.MODE_PRIVATE).edit().clear().apply {
+                if (style != null) putString("style", style)
+            }.commit()
             activity.setContentView(root)
             recreateToolbar()
         }
@@ -179,7 +324,8 @@ class RemoteToolbarTest {
                     setOnClickListener { clicked += label }
                 }
             }
-            toolbar = RemoteToolbar(activity, menu, actions) { requests += it }
+            val roles = listOf(ToolbarIcon.PERFORMANCE, ToolbarIcon.SCREEN_KEYBOARD, ToolbarIcon.DISCONNECT)
+            toolbar = RemoteToolbar(activity, menu, actions.zip(roles) { button, role -> RemoteToolbar.Action(button, role) }) { requests += it }
             root.addView(toolbar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
                 setMargins(12, 12, 12, 12)
             })

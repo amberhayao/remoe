@@ -11,6 +11,7 @@ class DirectTouchGestureTest {
     private val events = mutableListOf<RemoteInputEvent>()
     private val pans = mutableListOf<TouchGestureEngine.Point>()
     private val zooms = mutableListOf<Zoom>()
+    private val feedback = mutableListOf<String>()
     private var nowMs = 0L
     private var acceptsCoordinates = true
     private var acceptsMove = true
@@ -40,6 +41,8 @@ class DirectTouchGestureTest {
         zoomViewport = { scale, x, y, dx, dy -> zooms += Zoom(scale, point(x, y), point(dx, dy)) },
         scrollScale = 3f,
         clockMs = { nowMs },
+        onDirectTap = { feedback += "tap" },
+        onHoldOrScroll = { feedback += "hold or scroll" },
         absoluteCoordinates = {
             if (acceptsCoordinates && it.y <= 240f) (it.x * 10).toInt() to (it.y * 10).toInt() else null
         },
@@ -58,6 +61,7 @@ class DirectTouchGestureTest {
         engine.down(1, jittered)
         engine.up(1, jittered)
         assertClickAt(1000, 1000, InputType.MOUSE_LEFT)
+        assertEquals(listOf("tap", "tap"), feedback)
     }
 
     @Test
@@ -67,6 +71,7 @@ class DirectTouchGestureTest {
         engine.up(1, start)
 
         assertTrue(events.isEmpty())
+        assertTrue(feedback.isEmpty())
     }
 
     @Test
@@ -87,6 +92,7 @@ class DirectTouchGestureTest {
 
         engine.up(1, start)
         assertClickAt(1000, 1000, InputType.MOUSE_RIGHT)
+        assertEquals(listOf("hold or scroll"), feedback)
     }
 
     @Test
@@ -101,6 +107,7 @@ class DirectTouchGestureTest {
         assertLeftReleased()
         val releaseIndex = events.indexOf(release(InputType.MOUSE_LEFT))
         assertEquals(moveTo(1500, 1280), events.take(releaseIndex).last { it.type == InputType.MOUSE_MOVE })
+        assertEquals(listOf("hold or scroll"), feedback)
     }
 
     @Test
@@ -153,6 +160,7 @@ class DirectTouchGestureTest {
         assertTrue(zooms.all { it.focus == point(130f, 100f) && it.delta == point(0f, 0f) })
         assertTrue(pans.isEmpty())
         assertTrue(events.isEmpty())
+        assertTrue(feedback.isEmpty())
     }
 
     @Test
@@ -165,6 +173,7 @@ class DirectTouchGestureTest {
         assertTrue(wheelEvents().isEmpty())
 
         movePair(180f)
+        assertEquals(listOf("hold or scroll"), feedback)
         val notch = wheelEvents().single()
         assertEquals(120, kotlin.math.abs(notch.value1))
         val wheelIndex = events.indexOf(notch)

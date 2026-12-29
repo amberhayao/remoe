@@ -18,8 +18,8 @@ remoe 是一套以 WebRTC 为传输基础的远程桌面系统，面向重视低
 自主管理服务端的使用场景。系统通过 WSS 完成身份认证与连接协商；会话建立后，视频、键鼠控制和
 纯文本剪贴板直接通过 WebRTC 传输，信令服务不转发桌面画面或业务数据。
 
-Windows Host 使用 Desktop Duplication API 捕获指定显示器，优先通过 Intel oneVPL 编码低延迟 AV1，
-不可用时回退至 NVIDIA NVENC AV1。独立的兼容版本 `remoe_host_x264.exe` 使用 GDI BitBlt、libyuv
+Windows Host 使用 Desktop Duplication API 捕获指定显示器，按协商编码探测 Intel oneVPL 和 NVIDIA NVENC。
+无多编码协商时沿用 AV1。独立的兼容版本 `remoe_host_x264.exe` 使用 GDI BitBlt、libyuv
 和 x264 生成 H.264，适用于 Microsoft Basic Render Driver、Matrox G200e 等不具备可靠硬件采集或
 AV1 编码能力的环境。
 
@@ -32,7 +32,7 @@ Web、Android 和 Windows 原生客户端共享同一连接协议。账号以 pa
 
 > [!IMPORTANT]
 > 当前版本为 `0.1.3`，仍处于积极开发阶段。协议、部署方式和兼容性边界可能在正式稳定版之前调整。
-> 已支持 Host 系统声音的 Opus 单向传输（Windows/网页/Android 接收，不采集麦克风）；需要同步升级 Host 与客户端。文件互传测试版支持 Windows/网页单文件 ≤ 64 MiB（Android 暂不支持）。只支持 STUN 直连，不提供 TURN 中继。
+> Windows、网页和 Android 可按次接收 Host 系统声音（Opus，不采集麦克风）。[文件互传](docs/file-clipboard.md)为可选的单文件传输，最大 64 MiB。只支持 STUN 直连，不提供 TURN 中继。
 
 Windows 原生客户端另有[从服务端下载文件](docs/file-clipboard.md)功能。两端更新后，点击远程窗口顶部的“从服务端下载文件…”，在远端选择单个文件，再选择本机保存位置。独立下载不受剪贴板的 64 MiB 上限限制。
 
@@ -47,11 +47,9 @@ Windows 原生客户端另有[从服务端下载文件](docs/file-clipboard.md)�
 ## 核心能力
 
 - **视频传输**：Web 使用无序零重传 DataChannel + WebCodecs，Android 使用 WebRTC VideoTrack，
-  两者支持 AV1 与 H.264。Windows 原生端仅解码 AV1，默认使用低延迟 DataChannel，
-  可选[弱网模式](docs/windows-client-weak-network.md)使用 RTP、自适应码率和动态采集帧率。
-  新版 Windows AV1 两端还可协商 XOR 前向纠错、延迟趋势反馈和动态分辨率。
-- **硬件加速与功耗控制**：Windows AV1 路径使用 D3D11、oneVPL 或 NVENC；原生 Windows Client
-  使用 oneVPL 和 D3D11 视频内存解码、缩放及呈现，避免逐帧回读 CPU。
+  网页沿用 AV1/H.264；Android 和 Windows [弱网模式](docs/windows-client-weak-network.md)可协商 AV1、H.265 或 H.264。
+  Windows 默认仍使用低延迟 AV1 DataChannel。AV1 纠错与动态分辨率按端点能力另行协商。
+- **Windows 解码**：按可用性尝试 NVDEC、Media Foundation、oneVPL，实际能力取决于驱动和系统组件。
 - **Opus 系统声音**：WASAPI 默认输出设备回环采集，48 kHz 双声道、20 ms 帧、客户端协商 6–510 kbps（默认 96）约束 VBR，使用独立的加密 WebRTC 音轨。详见 [音频说明](docs/opus-audio.md)。
 - **跨平台客户端**：提供 Chromium 浏览器客户端、原生 Android 客户端和 Windows 原生客户端。
 - **远程输入与剪贴板**：支持键鼠控制、移动端触控板指针、点击/拖拽、双指滚动、缩放和平移，
@@ -65,11 +63,13 @@ Windows 原生客户端另有[从服务端下载文件](docs/file-clipboard.md)�
 
 | 组件 | 位置或产物 | 职责 |
 |---|---|---|
-| Windows Host | `remoe_host.exe` | DXGI 桌面捕获，Intel/NVIDIA AV1 硬件编码，远程输入执行 |
+| Windows Host | `remoe_host.exe` | DXGI 桌面捕获、硬件编码与远程输入 |
+| GDI 硬编 Host | `remoe_host_gdi.exe` | 可选 GDI 采集与 NVENC，不链接 x264 |
+| 本机录像 | `remoe_recorder.exe` | [MP4 与选屏 IVF](docs/windows-recorder.md) |
 | 兼容 Host | `remoe_host_x264.exe` | GDI 桌面捕获与 x264 H.264 软件编码 |
 | Web Client | `web-client/` | 浏览器登录、设备管理、WebRTC 播放和远程控制 |
-| Android Client | `android-client/` | 原生设备绑定、硬件解码、触控板式远程操作 |
-| Windows Client（实验性） | `remoe_client.exe` | 可选 oneVPL AV1 硬件解码与 D3D11 呈现；默认不构建 |
+| Android Client | `android-client/` | 原生设备绑定、硬件解码、直触或触控板 |
+| Windows Client（实验性） | `remoe_client.exe` | 可选多编码解码与 D3D11 呈现；默认不构建 |
 | 信令服务 | `signaling-server/` | passkey、设备状态、一次性邀请和 SDP/ICE 协商 |
 | 部署配置 | `deploy/` | Caddy、systemd 与 coturn STUN-only 生产配置 |
 
@@ -95,7 +95,7 @@ Windows 原生客户端另有[从服务端下载文件](docs/file-clipboard.md)�
 - Opus 1.5.2 源码（已随仓库提供），默认路径：`third_party/opus-1.5.2`
 - 构建 Intel host 编码器或 client 时需要 Intel oneVPL 2.10+ 源码，默认路径：
   `third_party/libvpl`
-- 运行 client 时需要支持 AV1 硬件解码的 Intel GPU 和当前 Intel 图形驱动
+- Windows Client 需有可用解码器。可选 NVDEC 需要匹配的 CUDA 与 Video Codec SDK 构建依赖，缺少时跳过；也可显式设置 `-DREMOE_BUILD_NVDEC=OFF`。
 
 仅构建 `remoe_host_x264.exe` 时还需要：
 
@@ -119,17 +119,17 @@ Windows 原生客户端另有[从服务端下载文件](docs/file-clipboard.md)�
 .\build.cmd Debug
 ```
 
-默认只生成 `build-local/Release/remoe_host.exe`；显式启用实验性 oneVPL 客户端时还会生成
+默认生成 `build-local/Release/remoe_host.exe` 和本机录像器；显式启用实验性客户端时还会生成
 `remoe_client.exe`。libdatachannel 及其加密、SCTP/SRTP 依赖均静态链接，不需要随程序分发
 `datachannel.dll`。脚本要求 Visual Studio 安装了
 “Desktop development with C++”，并且 PATH 中存在 Ninja；Visual Studio 的 C++ CMake tools
 组件或单独安装的 Ninja 均可。
 
-当 `third_party/libvpl` 存在时，host 会编入 Intel AV1 编码支持。原生 client 已退出默认构建；仅在
+当 `third_party/libvpl` 存在时，host 会编入 Intel 硬件 编码支持。原生 client 已退出默认构建；仅在
 兼容或诊断需要时手动配置 `-DREMOE_BUILD_CLIENT=ON` 才会生成
 `build-local/Release/remoe_client.exe`。如果 oneVPL 源码不在默认位置，可同时传入
 `-DVPL_ROOT="D:/path/to/libvpl"`。依赖缺失时 host 仍可构建，但只使用 NVENC。NVENC DLL
-在发生回退时才动态加载，因此没有安装 NVIDIA 驱动不会影响 Intel 路径启动。
+在需要时才动态加载；没有安装 NVIDIA 驱动不会影响 Intel 路径启动。
 Windows 原生客户端可在连接前选择[弱网模式](docs/windows-client-weak-network.md)，默认仍使用低延迟 DataChannel。
 
 libdatachannel 使用随项目编译的 Mbed TLS 静态加密后端，因此不要求开发机额外安装 OpenSSL SDK。
@@ -157,6 +157,19 @@ cmake --build build --config Release
 
 生成文件为 `build/Release/remoe_host.exe`。
 
+### 单独构建 GDI + NVENC Host
+
+```powershell
+cmake -S . -B build-local -DREMOE_BUILD_GDI_HOST=ON
+cmake --build build-local --config Release --target remoe_host_gdi
+```
+
+`remoe_host_gdi.exe` 用 GDI 将桌面捕获到 CPU 内存，再上传到 NVIDIA GPU 硬件编码。
+适合 GDI 能捕获、但 Desktop Duplication 无法在编码显卡上捕获的显示器。只提供 NVENC；
+Intel oneVPL 仍由默认的 `remoe_host.exe` 提供，无硬件编码时可另选 `remoe_host_x264.exe`。
+该目标默认关闭且不需要 libyuv 或 x264。它沿用 `--display` / `--output` 启动选屏，
+没有 DD 的会话换屏或虚拟显示器管理；输出使用采集尺寸（向下取偶）。
+
 ### 单独构建 GDI + x264 Host
 
 x264 需先在已加载 x64 MSVC 环境的 shell 中配置为静态库。下面的 `bash` 和 `make` 可来自
@@ -179,7 +192,7 @@ cmake --build build-local --config Release --target remoe_host_x264
 
 `remoe_host_x264.exe` 静态链接 GPL x264，分发该二进制时应把它作为 GPL 版本处理，提供对应完整源码
 和 GPL 许可证，并确保项目中与其组合的代码许可证兼容。此目标没有 NVIDIA 功能或 NVIDIA SDK 依赖；
-`remoe_host.exe` 仍是原有 Intel/NVIDIA AV1 版本。这里是构建结构说明，不替代针对具体发行方式的法律意见。
+`remoe_host.exe` 仍是独立的 Intel/NVIDIA 硬编版本。这里是构建结构说明，不替代针对具体发行方式的法律意见。
 
 ### GitHub 自动构建与发布
 
@@ -221,6 +234,9 @@ LocalSystem 服务模式，而不是仅添加 `--admin`。
 |---|---:|---|
 | `--signal-url` | 必填 | WSS 信令服务基础 URL；host 会注册到账号设备列表 |
 | `--output` | `0` | 显示器索引（跨所有 DXGI adapter 顺序编号） |
+| `--list-displays` | 关闭 | 单独使用，列出当前活动实体屏后退出 |
+| `--display <index>` | 不固定 | 固定到 `--list-displays` 中的实体屏，不能与 `--output` 一起使用 |
+| `--display-panel` | 关闭 | DD 主机以前台方式启动前，显示启动设置 |
 | `--max-fps` | 不限制 | 可选的 client 最大帧率 |
 | `--max-bitrate` | 不限制 | 可选的 client 最大 CBR 码率，单位 Mbps |
 | `--admin` | 关闭 | 通过 UAC `runas` 重新启动为管理员进程 |
@@ -229,6 +245,25 @@ LocalSystem 服务模式，而不是仅添加 `--admin`。
 | `--legacy-invite` | 关闭 | 兼容模式：自动生成并打印匿名邀请 URL |
 | `--install-service` | 关闭 | 注册并启动自动启动的 LocalSystem Host 服务；其余参数保存到服务配置 |
 | `--uninstall-service` | 关闭 | 停止并删除 LocalSystem Host 服务 |
+
+给平常的前台启动命令加 `--display-panel`（仍使用原有连接参数），可选**自动、不固定屏幕**、
+**固定当前活动实体屏**或**管理已安装的虚拟显示适配器**。固定目标支持刷新，已拔掉的目标不会
+自动换成另一块屏；虚拟屏管理须填设备管理器中该已装适配器的「设备实例路径」，仍需满足既有
+设备和权限校验。切回自动不会管理虚拟适配器。面板不能与 `--output` 或服务管理参数一起使用；
+取消不启动主机，不修改已运行的主机。
+
+自动模式下，支持的 Android 会话可通过“屏幕”刷新和切换目标；固定选屏和两种 GDI 主机不开放会话切屏。
+虚拟屏可在面板启用管理，或用 `--manage-vdd --vdd-device <完整实例路径>` 指定已安装适配器；不安装驱动。
+管理已启用且最后一块实体屏断开时，自动接管的虚拟屏优先使用原屏尺寸（需要驱动支持该模式）。
+原屏重新可用时按设备身份切回；期间手动选屏或调整虚拟屏尺寸成功后，以手动选择为准。
+面板里的声音和[文件模式](docs/file-clipboard.md)仅控制本次启动。未使用面板时保留原有路径。
+
+“记录电脑剪贴板历史”或前台 `--clipboard-history` 会在无连接时也记录本用户的普通文本，使用 Windows DPAPI 保护，
+最多 50 条、合计 10 MiB。默认关闭，关闭不会删除已有记录。Android 还须在“剪贴板”中主动选择“读取电脑历史”。
+
+启动设置也能选择是否记录这台电脑的剪贴板历史：仅当前 Windows 用户的前台主机，普通文本在本机
+加密保存，无连接时也会记录，只有支持此功能的客户端主动请求才会接收。不影响普通会话内的手动
+剪贴板同步；不勾选则下次启动不再记录或分享历史，不会删除已保存的记录。
 
 ### LocalSystem 服务与锁屏/安全桌面
 
@@ -268,8 +303,8 @@ LocalSystem 使用 `%SystemRoot%\System32\config\systemprofile` 下独立的 DPA
 
 对 `remoe_host_x264.exe`，`--output` 是 GDI `EnumDisplayMonitors` 的顺序；`--check-encoder` 测试
 GDI 抓屏和 x264 H.264 软件编码。它接受同一套连接参数，但码率上限为 50 Mbps。GDI 路径会把鼠标
-指针合成到画面中。浏览器使用 WebCodecs 低延迟通道解码 H.264 或 AV1；Windows 原生 oneVPL
-Client 只解 AV1，无法连接 x264 Host。
+指针合成到画面中。浏览器使用 WebCodecs 解码 H.264 或 AV1；Windows 客户端连接 x264 主机时需用
+弱网模式，并具备可用的 H.264 解码器。默认低延迟 AV1 不适用。
 
 兼容原有启动脚本，`--fps` 和 `--bitrate` 分别作为以上两个上限的别名继续接受。实际编码参数由
 每次连接的 client 请求决定；host 不带这些参数启动时不额外设置上限，显式设置后超出上限的请求会被拒绝。
@@ -304,10 +339,14 @@ WebRTC 会为 ICE 使用本机随机 UDP 端口；Windows Defender Firewall 首�
 立即丢弃受影响的帧并通过控制通道请求新关键帧。
 
 若出现频繁停顿或画面恢复慢，可在连接前勾选 **弱网模式**，或在命令行加
-`--video-mode weak-network`。账号连接和 IP 直连都支持。该模式使用 AV1 RTP 和 CBR，
-`--bitrate` 设置编码目标上限，不能同时指定 `--quality`。两端都更新后可自动协商纠错与动态分辨率，
+`--video-mode weak-network`。账号连接和 IP 直连都支持。该模式使用 RTP 和 CBR，
+`--video-codec auto|av1|h265|h264|legacy` 选择编码偏好或恢复原版 AV1。
+`--bitrate` 设置编码目标上限，不能同时指定 `--quality`。AV1 两端可另外协商纠错与动态分辨率，
 无需升级信令服务。网络不稳时画面可能变模糊，恢复清晰度也需要时间。
 详见[弱网模式的实测结果与已知限制](docs/windows-client-weak-network.md)。
+
+启动器的 **接收声音** 和 **允许单文件收发** 分别控制本次连接，默认不勾选；不影响文本剪贴板。
+声音须主机支持 Opus，文件收发须对端支持单文件协议。直接通过命令行提供连接地址时保留原行为。
 
 原生 Client 获得的长期 refresh token 使用当前 Windows 用户的 DPAPI 加密，保存在
 `%LOCALAPPDATA%\remoe\client-identity.bin`。短期 access token 只保存在内存；点击“退出登录”会撤销
@@ -328,9 +367,8 @@ bootstrap 参数传递，不再要求用户查看、复制或输入 URL。
   --fps 60 --bitrate 20 --scale 75
 ```
 
-兼容模式需要显式传入 `--signal-url`；正常的窗体登录不需要该参数。client 强制要求 Intel AV1 D3D11
-硬件解码。如果没有匹配的 Intel GPU、驱动或 oneVPL runtime，
-会直接报错而不会回退到软件解码。客户端窗口获得焦点后，窗口内的鼠标和键盘操作会发送给 host；
+兼容模式需要显式传入 `--signal-url`；正常的窗体登录不需要该参数。客户端没有可用的解码器时会报错。
+客户端窗口获得焦点后，窗口内的鼠标和键盘操作会发送给 host；
 窗口失焦、关闭或连接断开时会释放仍按下的远端按键和鼠标按钮。关闭播放窗口即可断开连接。
 
 账号管理 Host 默认不再打印邀请 URL。网页中的
@@ -343,7 +381,7 @@ STUN 只生成服务器反射地址，不启用 TURN relay；生成 `srflx` cand
 窗口标题每秒更新一次实际 AV1 payload 码率和应用层 WebRTC 接收速度。前者以 Mbps 显示，后者以
 MB/s 显示，不包含 UDP/IP 和链路层包头。
 
-网络接收和 oneVPL 解码在独立线程运行，中间使用约两秒、8–64 MB 的有界队列吸收短暂的 GPU
+网络接收和 视频解码在独立线程运行，中间使用约两秒、8–64 MB 的有界队列吸收短暂的 GPU
 解码或 VSync 停顿。若客户端持续跟不上，接收线程会清除旧 GOP，并请求 host 立即生成关键帧，
 随后重建解码器恢复到最新画面。正常播放使用无限 GOP，
 不会因固定间隔关键帧在低码率下产生周期性的画质波动。
@@ -355,10 +393,23 @@ MB/s 显示，不包含 UDP/IP 和链路层包头。
 为 2560×1440 时，`--scale 75` 会请求 1920×1080。最终宽高会向下对齐到偶数，并由
 `StreamHeader` 回传。缩放在 host 的 D3D11 GPU 视频处理器中完成，不回读 CPU。
 
-## WebRTC 传输协议 v11
+## Android 指针与浮动工具栏
+
+首页或会话菜单都能打开以下设置，改动保存在本机。
+
+- **手势与画面**：开启“显示虚拟鼠标光标”时默认跟手。启用“虚拟光标空闲时跟随主机光标”后，
+  操作中仍优先跟手，结束约 200 ms 后恢复跟随。关闭虚拟光标时只显示主机上报的位置或画面自带的光标，
+  不显示本地触摸预览。位置上报不包含 Windows 指针主题或形状。
+- **工具栏设置**：选择竖向图标、横向图标（菜单在左）或原工具栏（文字）。图标模式可分别调节
+  文字和按钮的显示时间，也可以一直显示。触摸远程画面会提前收回计时文字，不会收起整排按钮。
+  可调按钮大小、文字区宽度和栏长；长按拖动或在设置中使用上下按钮调整顺序。
+
+## WebRTC 传输协议 v12
+
+本版统一使用 v12。Windows 主机、Windows 客户端、Android 和 Web 需配套升级；不将任一种 v11 会话解释为 v12。
 
 仓库中的 `web-client/` 是 Chromium 优先的浏览器客户端。它使用 passkey 账号设备列表、STUN-only ICE、
-WebCodecs、标准 H.264/AV1 VideoTrack 和 protocol v11；可靠有序的 `remoe-control` DataChannel
+WebCodecs、标准 H.264/AV1 VideoTrack 和 protocol v12；可靠有序的 `remoe-control` DataChannel
 发送键鼠 `InputEvent` 与 UTF-8 文本剪贴板，无序零重传的 `remoe-video` DataChannel 直接把编码帧
 交给 `VideoDecoder`。这条 Web 专用路径绕过 Chromium 标准 VideoTrack 的播放抖动缓冲。性能面板
 通过 `ClockSyncRequest/Response` 和 Host 捕获时间戳计算端到端延迟。解码完成的画面采用
@@ -384,7 +435,13 @@ PeerConnection 建立后不再依赖信令服务器传输业务数据。可靠�
 依次承载 `ClientConfig`、`StreamHeader`、`StreamReady`、`InputEvent`、`CursorState` 和
 `ClipboardHeader + text`。
 Android 和 Windows 弱网模式使用 RTP/SRTP VideoTrack。Web 和 Windows 默认模式声明 flags bit 2，
-使用 `remoe-video` DataChannel 分片。Web 用 WebCodecs 解码，Windows 用 oneVPL 解码。
+使用 `remoe-video` DataChannel 分片。Web 用 WebCodecs 解码，Windows 使用本机可用的视频解码器。
+
+以下会话级 SDP 属性分别协商，只有双方认可同一版本才使用。缺少或冲突的属性不启用对应扩展，不修改 v12 结构：
+- `x-remoe-text-edits:1`（输入镜像）、`x-remoe-clipboard-history:1`（电脑历史）、`x-remoe-displays:1`（会话屏幕）。
+- `x-remoe-file-clipboard:1` 供 Android 在用户允许后识别 FCLP，再设置原有 bit 5；不改变原有 Windows/网页标志用法。
+- `x-remoe-weak-network:1` 和 `x-remoe-adaptive-resolution:1` 是独立可选的 CBR 策略，后者仅用于 AV1。
+这些扩展不以 `x-remoe-stream-status:12` 为前提。
 
 标准 VideoTrack 在 RTP 发送链末端使用有界漏桶 pacer。CBR 从 client 请求值开始，并把它作为上限；发送节奏
 默认是工作码率的 2 倍、每 2 ms 一批，首批 RTP 立即发送，批量大小随码率和间隔计算。host 根据 RTCP
@@ -401,7 +458,7 @@ NVENC、oneVPL 和 x264 均有运行时更新 CBR 的路径。驱动拒绝热调
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `RMCF` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `36` |
 | 8 | u32 | fps_num | client 请求的帧率分子 |
 | 12 | u32 | fps_den | 帧率分母，当前必须为 1 |
@@ -416,15 +473,15 @@ NVENC、oneVPL 和 x264 均有运行时更新 CBR 的路径。驱动拒绝热调
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `RMOE` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `44` |
-| 8 | u32 | codec | `AV01` 或 `H264` |
+| 8 | u32 | codec | `AV01`、`H264` 或经协商的 `H265` |
 | 12 | u32 | width | 初始编码宽度 |
 | 16 | u32 | height | 初始编码高度 |
 | 20 | u32 | fps_num | 帧率分子 |
 | 24 | u32 | fps_den | 帧率分母，当前为 1 |
 | 28 | u32 | bitrate_bps | 回显 client 请求的网络媒体上限 |
-| 32 | u32 | codec_profile | AV1 为 0；H.264 为 `profile_idc << 16 | constraints << 8 | level_idc` |
+| 32 | u32 | codec_profile | AV1 与 H.265 为 0；H.264 为 `profile_idc << 16 | constraints << 8 | level_idc` |
 | 36 | u32 | rate_control | 0=CBR；1=固定质量 |
 | 40 | u32 | quality | 固定质量值；CBR 为 0 |
 
@@ -433,12 +490,12 @@ NVENC、oneVPL 和 x264 均有运行时更新 CBR 的路径。驱动拒绝热调
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `SRDY` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `8` |
 
 client 完成解码队列和窗口初始化后发送此消息；host 收到后才开始发送视频。
 
-### StreamStatus（20 bytes，可选）
+### StreamStatus（20 或 24 bytes，可选）
 
 Web 和 Windows 弱网客户端通过 `ClientConfig.flags` bit 1 声明支持。Host 在 `StreamHeader` 后
 发送初始状态，并在实际编码目标改变时更新。驱动拒绝热调时，目标值可能保持不变，
@@ -447,14 +504,15 @@ Web 和 Windows 弱网客户端通过 `ClientConfig.flags` bit 1 声明支持。
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `RMST` |
-| 4 | u16 | version | `11` |
-| 6 | u16 | header_size | `20` |
+| 4 | u16 | version | `12` |
+| 6 | u16 | header_size | `20`；协商 `x-remoe-stream-status:12` 时为 `24` |
 | 8 | u32 | media_bitrate_bps | Host 当前编码目标；固定质量为 0 |
 | 12 | u64 | pacing_bitrate_bps | Host 当前 RTP pacing 速率 |
+| 20 | u32 | encode_time_us | 仅 24 字节格式；0 表示没有样本 |
 
 ### CursorState（24 bytes，可选）
 
-Web client 通过 `ClientConfig.flags` bit 3 声明支持后，Host 在系统光标位置或可见状态变化时发送。
+Android 和 Web 通过 `ClientConfig.flags` bit 3 声明支持后，Host 在系统光标位置或可见状态变化时发送。
 坐标以当前捕获输出归一化到 0–65535；网页在接管键鼠时据此绘制硬件光标，不再累计浏览器相对位移。
 GDI Host 对支持该消息的 client 停止把光标合成进视频，避免 Pointer Lock 的透明光标与网页叠加层冲突；
 未声明支持的原生 client 仍由 GDI 直接合成光标。
@@ -462,7 +520,7 @@ GDI Host 对支持该消息的 client 停止把光标合成进视频，避免 Po
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `CURS` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `24` |
 | 8 | u32 | flags | bit 0 = Windows 当前显示光标；bit 1 = 捕获器会把可见光标合成进视频；bit 2 = 光标位于捕获输出内 |
 | 12 | u32 | x | 横向归一化坐标，0–65535 |
@@ -492,7 +550,7 @@ Windows 弱网客户端和 AV1 Host 通过 SDP 属性 `x-remoe-repair:1` 协商�
 双方确认后，客户端建立无序、零重传的 `remoe-repair-v1` DataChannel。
 Host 按需发送 XOR 校验包，客户端反向发送交付速率和延迟过载信号。
 分辨率切换由新关键帧中的 AV1 序列头指示。未协商时保留标准 RTP 恢复路径和初始分辨率。
-这些扩展沿用协议 v11。
+这些扩展沿用协议 v12。
 
 Web 和 Windows 默认模式额外创建无序、零重传的 `remoe-video` DataChannel，并以 flags bit 2
 请求低延迟模式。Host 将编码帧通过下列分片交给客户端重组和解码。
@@ -502,7 +560,7 @@ Web 和 Windows 默认模式额外创建无序、零重传的 `remoe-video` Data
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `VCHK` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `36` |
 | 8 | u32 | flags | bit 0 = key frame |
 | 12 | u64 | frame_number | 递增帧号 |
@@ -515,7 +573,7 @@ Web 和 Windows 默认模式额外创建无序、零重传的 `remoe-video` Data
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `INPT` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `24` |
 | 8 | u16 | type | 1=绝对移动；2–6=左/右/中/X1/X2；7/8=垂直/水平滚轮；9=键盘；10=请求关键帧；11=相对移动；12=请求刷新 Host 光标状态 |
 | 10 | u16 | flags | bit 0=释放；bit 1=扩展扫描码 |
@@ -533,7 +591,7 @@ Enter / Tab，CRLF 只产生一次 Enter。外接键盘和功能键继续使用 
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `TEXT` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `16` |
 | 8 | u32 | payload_size | 随后的 UTF-8 文本字节数，最大 4096 |
 | 12 | u32 | sequence | client 递增文本消息编号 |
@@ -547,7 +605,7 @@ Enter / Tab，CRLF 只产生一次 Enter。外接键盘和功能键继续使用 
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `CLIP` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `16` |
 | 8 | u32 | payload_size | 随后的 UTF-8 文本字节数，最大 1 MiB |
 | 12 | u32 | sequence | 发送方递增消息编号 |
@@ -562,7 +620,7 @@ Windows 原生 client 会自动同步双方剪贴板。网页收到远程文本�
 | 偏移 | 类型 | 字段 | 值/说明 |
 |---:|---|---|---|
 | 0 | u32 | magic | `WRMS` |
-| 4 | u16 | version | `11` |
+| 4 | u16 | version | `12` |
 | 6 | u16 | header_size | `20` |
 | 8 | u16 | type | 1=SDP；2=ICE candidate；3=DataChannel ready；4=完成确认 |
 | 10 | u16 | reserved | 0 |
@@ -594,7 +652,7 @@ client 连接后的第一张图像强制为 IDR/key frame，并携带所需 code
   锁屏、显示模式切换和部分受保护内容仍可能返回黑屏或静止画面。
 - `SendInput` 受 Windows UIPI 限制。控制高完整性应用时 host 通常也需要 `--admin`；即使提升权限，
   UAC 安全桌面也只有 LocalSystem 服务模式可以访问；`Ctrl+Alt+Del` 仍不能通过普通 `SendInput` 合成。
-- 剪贴板同步当前仅支持最多 1 MiB 的纯文本，不传输图片、文件列表或富文本。网页读写剪贴板还受
+- 普通剪贴板同步为最多 1 MiB 的纯文本，不传输图片或富文本；[单文件](docs/file-clipboard.md)另行启用。网页读写剪贴板还受
   HTTPS、安全上下文、页面焦点和浏览器用户手势策略约束。
 - client 可按百分比请求编码缩放，但当前不支持独立指定宽高；显示模式变化后仍需要重启 host。
 - 自适应控制目前调整码率、发送间隔和关键帧，但尚不动态调整分辨率或帧率，也不等同于完整的
@@ -610,8 +668,8 @@ client 连接后的第一张图像强制为 IDR/key frame，并携带所需 code
 - `src/adaptive_stream_controller.*`：根据 RTCP、RTT 和发送队列调节 CBR 目标与采集帧率
 - `src/adaptive_resolution.h`：分辨率升降档与客户端 AV1 序列头跟踪
 - `src/weak_video.*`：视频包 XOR 纠错、延迟趋势估计和交付速率反馈
-- `src/video_encoder.*`：AV1 编码器抽象与 Intel oneVPL → NVIDIA NVENC 选择策略
-- `src/vpl_encoder.cpp`：Intel oneVPL D3D11/NV12 AV1 硬件编码
+- `src/video_encoder.*`：硬件编码器抽象与 Intel oneVPL / NVIDIA NVENC 选择策略
+- `src/vpl_encoder.cpp`：Intel oneVPL D3D11/NV12 硬件编码
 - `src/nvenc_encoder.cpp`、`src/nvenc_api_loader.cpp`：NVENC AV1 回退与驱动 DLL 延迟加载
 - `src/x264_encoder.*`：libyuv BGRA 缩放/转 I420 与 x264 Annex-B H.264 软件编码
 - `src/host_identity.*`：Host 长期设备凭证的 Windows DPAPI 持久化

@@ -145,8 +145,9 @@ add_remoe_webrtc_transport(remoe_webrtc_transport 0)
 # NVENC fallback.
 set(VPL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libvpl"
     CACHE PATH "Path to Intel oneVPL source")
-option(REMOE_BUILD_CLIENT "Build the experimental Intel oneVPL AV1 client" OFF)
+option(REMOE_BUILD_CLIENT "Build the experimental Windows video client" OFF)
 option(REMOE_BUILD_X264_HOST "Build the GPL GDI/libyuv/x264 host" OFF)
+option(REMOE_BUILD_GDI_HOST "Build the GDI/NVENC hardware encoding host" OFF)
 
 # Native-client and end-to-end transport tests still exercise the legacy C++
 # receive path without adding it back to remoe_host.exe.
@@ -203,33 +204,79 @@ add_library(remoe_physical_display STATIC src/physical_display.cpp)
 target_include_directories(remoe_physical_display PUBLIC src)
 target_compile_definitions(remoe_physical_display PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 target_compile_options(remoe_physical_display PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
-target_link_libraries(remoe_physical_display PRIVATE user32)
+target_link_libraries(remoe_physical_display PRIVATE user32 cfgmgr32 setupapi)
 
-add_executable(remoe_host
-    src/text_input.cpp
-    src/text_input.h
-    src/remoe.rc
-    src/remoe_host.manifest
-    src/file_clipboard.cpp
-    src/file_download.cpp
-    src/clipboard.cpp
-    src/clipboard.h
-    src/host_identity.cpp
-    src/host_identity.h
-    src/main.cpp
-    src/adaptive_stream_controller.cpp
-    src/adaptive_stream_controller.h
+function(add_remoe_hardware_host target)
+    add_executable(${target}
+        src/text_input.cpp
+        src/text_input.h
+        src/remoe.rc
+        src/remoe_host.manifest
+        src/file_clipboard.cpp
+        src/file_download.cpp
+        src/clipboard.cpp
+        src/clipboard.h
+        src/clipboard_history.cpp
+        src/host_clipboard_history.cpp
+        src/host_identity.cpp
+        src/host_identity.h
+        src/main.cpp
+        src/adaptive_stream_controller.cpp
+        src/adaptive_stream_controller.h
+        src/protocol.h
+        src/video_encoder.h
+        src/windows_service.cpp
+        src/windows_service.h
+        src/nvenc_api_loader.cpp
+        src/nvenc_encoder.cpp
+        "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoder.cpp"
+        "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoderD3D11.cpp"
+        ${ARGN})
+
+    target_include_directories(${target} PRIVATE
+        src
+        "${NVENC_INTERFACE_DIR}"
+        "${NVENC_SAMPLE_DIR}"
+        "${NVENC_SDK_ROOT}/Samples/Utils")
+
+    target_compile_definitions(${target} PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        REMOE_VERSION="${PROJECT_VERSION}"
+        _WIN32_WINNT=0x0A00)
+
+    target_compile_options(${target} PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+
+    target_link_options(${target} PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/MANIFESTUAC:NO>)
+
+    target_link_libraries(${target} PRIVATE
+        comdlg32
+        remoe_webrtc_transport
+        remoe_audio
+        remoe_physical_display
+        advapi32
+        d3d11
+        dxgi
+        ole32
+        oleaut32
+        shell32
+        userenv
+        wtsapi32
+        ws2_32)
+    install(TARGETS ${target} RUNTIME DESTINATION bin)
+endfunction()
+
+add_remoe_hardware_host(remoe_host
+    src/host_display_panel.cpp
+    src/host_display_panel.h
+    src/host_display_panel.rc
+    src/confirmed_file_clipboard.cpp
+    src/confirmed_file_inbox.cpp
     src/desktop_capture.cpp
     src/desktop_capture.h
-    src/protocol.h
-    src/video_encoder.cpp
-    src/video_encoder.h
-    src/windows_service.cpp
-    src/windows_service.h
-    src/nvenc_api_loader.cpp
-    src/nvenc_encoder.cpp
-    "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoder.cpp"
-    "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoderD3D11.cpp")
+    src/video_encoder.cpp)
 
 if(TARGET remoe_vpl_dispatcher)
     target_sources(remoe_host PRIVATE src/vpl_encoder.cpp)
@@ -241,41 +288,17 @@ else()
     message(WARNING "Intel oneVPL source not found at ${VPL_ROOT}; remoe_host will use NVENC only")
 endif()
 
-target_include_directories(remoe_host PRIVATE
-    src
-    "${NVENC_INTERFACE_DIR}"
-    "${NVENC_SAMPLE_DIR}"
-    "${NVENC_SDK_ROOT}/Samples/Utils")
+if(REMOE_BUILD_GDI_HOST)
+    add_remoe_hardware_host(remoe_host_gdi
+        src/gdi_capture.cpp
+        src/gdi_capture.h
+        src/cpu_av1_encoder.cpp
+        src/cpu_av1_encoder.h)
+    target_compile_definitions(remoe_host_gdi PRIVATE REMOE_GDI_HARDWARE_HOST=1)
+    target_link_libraries(remoe_host_gdi PRIVATE gdi32 user32)
+endif()
 
-target_compile_definitions(remoe_host PRIVATE
-    WIN32_LEAN_AND_MEAN
-    NOMINMAX
-    REMOE_VERSION="${PROJECT_VERSION}"
-    _WIN32_WINNT=0x0A00)
-
-target_compile_options(remoe_host PRIVATE
-    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
-
-target_link_options(remoe_host PRIVATE
-    $<$<CXX_COMPILER_ID:MSVC>:/MANIFESTUAC:NO>)
-
-target_link_libraries(remoe_host PRIVATE
-    comdlg32
-    remoe_webrtc_transport
-    remoe_audio
-    remoe_physical_display
-    advapi32
-    d3d11
-    dxgi
-    ole32
-    oleaut32
-    shell32
-    userenv
-    wtsapi32
-    ws2_32)
-install(TARGETS remoe_host RUNTIME DESTINATION bin)
-
-# Standalone AV1 recorder; FFmpeg only remuxes the encoded stream into MP4.
+# Standalone AV1 recorder; FFmpeg is needed only for MP4 remux.
 add_executable(remoe_recorder WIN32 src/recorder_main.cpp src/desktop_capture.cpp src/remoe.rc
     src/video_encoder.cpp src/nvenc_encoder.cpp src/nvenc_api_loader.cpp
     "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoder.cpp"
@@ -289,7 +312,7 @@ if(TARGET remoe_vpl_dispatcher)
 endif()
 target_compile_definitions(remoe_recorder PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 target_compile_options(remoe_recorder PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
-target_link_libraries(remoe_recorder PRIVATE remoe_physical_display d3d11 dxgi ole32 shell32 user32 gdi32 winmm)
+target_link_libraries(remoe_recorder PRIVATE remoe_physical_display d3d11 dwmapi dxgi ole32 shell32 user32 gdi32 winmm)
 install(TARGETS remoe_recorder RUNTIME DESTINATION bin)
 
 if(REMOE_BUILD_X264_HOST)
@@ -334,6 +357,8 @@ if(REMOE_BUILD_X264_HOST)
         src/file_download.cpp
         src/clipboard.cpp
         src/clipboard.h
+        src/clipboard_history.cpp
+        src/host_clipboard_history.cpp
         src/encoded_video_frame.h
         src/gdi_capture.cpp
         src/gdi_capture.h
@@ -400,6 +425,8 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         src/http_client.h
         src/launcher_window.cpp
         src/launcher_window.h
+        src/mf_decoder.cpp
+        src/nv_decoder.cpp
         src/video_preferences.cpp
         src/video_preferences.h
         src/video_preferences_controls.cpp
@@ -407,6 +434,12 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         src/protocol.h
         src/remoe_client.manifest
         src/video_chunk_assembler.h
+        src/video_decoder.cpp
+        src/video_decoder.h
+        src/video_delay_load.h
+        src/video_upload.cpp
+        src/video_upload.h
+        src/video_yuv420.h
         src/video_window.cpp
         src/video_window.h
         src/vpl_decoder.cpp
@@ -421,6 +454,34 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         _WIN32_WINNT=0x0A00)
     target_compile_options(remoe_client PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+    if(MSVC)
+        target_link_options(remoe_client PRIVATE "/DELAYLOAD:MFPlat.DLL")
+        target_link_libraries(remoe_client PRIVATE delayimp)
+    endif()
+
+    option(REMOE_BUILD_NVDEC "Enable optional NVIDIA decoding in the Windows client" ON)
+    if(REMOE_BUILD_NVDEC AND MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+        find_path(REMOE_NVDEC_CUDA_INCLUDE cuda.h HINTS ENV CUDA_PATH PATH_SUFFIXES include)
+        find_library(REMOE_NVDEC_CUDA_LIBRARY NAMES cuda HINTS ENV CUDA_PATH
+            PATH_SUFFIXES lib/x64)
+        set(_nvcuvid_library "${NVENC_SDK_ROOT}/Lib/win/x64/nvcuvid.lib")
+        if(EXISTS "${REMOE_NVDEC_CUDA_INCLUDE}/cuda.h"
+                AND EXISTS "${REMOE_NVDEC_CUDA_LIBRARY}"
+                AND EXISTS "${_nvcuvid_library}"
+                AND EXISTS "${NVENC_INTERFACE_DIR}/nvcuvid.h"
+                AND EXISTS "${NVENC_SAMPLE_DIR}/NvDecoder/NvDecoder.h"
+                AND EXISTS "${NVENC_SAMPLE_DIR}/NvDecoder/NvDecoder.cpp")
+            target_sources(remoe_client PRIVATE "${NVENC_SAMPLE_DIR}/NvDecoder/NvDecoder.cpp")
+            target_include_directories(remoe_client PRIVATE "${REMOE_NVDEC_CUDA_INCLUDE}"
+                "${NVENC_INTERFACE_DIR}" "${NVENC_SAMPLE_DIR}" "${NVENC_SDK_ROOT}/Samples/Utils")
+            target_compile_definitions(remoe_client PRIVATE REMOE_HAS_NVDEC=1)
+            target_link_libraries(remoe_client PRIVATE "${REMOE_NVDEC_CUDA_LIBRARY}" "${_nvcuvid_library}")
+            target_link_options(remoe_client PRIVATE "/DELAYLOAD:nvcuda.dll" "/DELAYLOAD:nvcuvid.dll")
+        else()
+            message(STATUS "CUDA or NVDEC SDK not found; remoe_client will use Media Foundation or oneVPL")
+        endif()
+    endif()
+
     target_link_libraries(remoe_client PRIVATE
         comdlg32
         remoe_webrtc_transport_with_receiver
@@ -429,6 +490,8 @@ if(REMOE_BUILD_CLIENT AND TARGET remoe_vpl_dispatcher)
         d3d11
         dxgi
         imm32
+        mfplat
+        mfuuid
         advapi32
         wtsapi32
         shell32
@@ -440,6 +503,15 @@ elseif(REMOE_BUILD_CLIENT)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(remoe_video_yuv420_test tests/video_yuv420_test.cpp)
+    target_include_directories(remoe_video_yuv420_test PRIVATE src)
+    add_test(NAME video_yuv420 COMMAND remoe_video_yuv420_test)
+
+    add_executable(remoe_recorder_options_test tests/recorder_options_test.cpp)
+    target_include_directories(remoe_recorder_options_test PRIVATE src)
+    target_compile_options(remoe_recorder_options_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+    add_test(NAME recorder_options COMMAND remoe_recorder_options_test)
+
     add_executable(remoe_client_video_mode_test tests/client_video_mode_test.cpp src/client_options.cpp)
     target_compile_definitions(remoe_client_video_mode_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
     target_compile_options(remoe_client_video_mode_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
@@ -461,6 +533,10 @@ if(BUILD_TESTING)
     target_compile_definitions(remoe_opus_transport_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     add_test(NAME opus_transport COMMAND remoe_opus_transport_test)
     set_tests_properties(opus_transport PROPERTIES TIMEOUT 35)
+    add_executable(remoe_opus_optional_track_test tests/opus_optional_track_test.cpp)
+    target_link_libraries(remoe_opus_optional_track_test PRIVATE remoe_audio remoe_webrtc_transport_with_receiver)
+    add_test(NAME opus_optional_track COMMAND remoe_opus_optional_track_test)
+    set_tests_properties(opus_optional_track PROPERTIES TIMEOUT 45)
     add_executable(remoe_file_clipboard_transport_test tests/file_clipboard_transport_test.cpp src/file_clipboard.cpp src/file_download.cpp)
     target_include_directories(remoe_file_clipboard_transport_test PRIVATE src)
     target_compile_definitions(remoe_file_clipboard_transport_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -476,9 +552,22 @@ if(BUILD_TESTING)
     add_test(NAME file_clipboard_win32 COMMAND remoe_file_clipboard_test --clipboard)
     set_tests_properties(file_clipboard_win32 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 20)
     add_test(NAME file_clipboard COMMAND remoe_file_clipboard_test)
+
+    add_executable(remoe_confirmed_file_clipboard_test
+        tests/confirmed_file_clipboard_test.cpp src/file_clipboard.cpp)
+    target_include_directories(remoe_confirmed_file_clipboard_test PRIVATE src)
+    target_compile_definitions(remoe_confirmed_file_clipboard_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(remoe_confirmed_file_clipboard_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /EHsc /utf-8>)
+    target_link_libraries(remoe_confirmed_file_clipboard_test PRIVATE shell32 user32 advapi32 wtsapi32)
+    add_test(NAME confirmed_file_clipboard COMMAND remoe_confirmed_file_clipboard_test)
+
     add_executable(remoe_clipboard_privacy_test tests/clipboard_privacy_test.cpp)
     target_include_directories(remoe_clipboard_privacy_test PRIVATE src)
     add_test(NAME clipboard_privacy COMMAND remoe_clipboard_privacy_test)
+    add_executable(remoe_clipboard_history_test tests/clipboard_history_test.cpp src/clipboard_history.cpp)
+    target_include_directories(remoe_clipboard_history_test PRIVATE src)
+    target_compile_options(remoe_clipboard_history_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /EHsc /utf-8>)
+    add_test(NAME clipboard_history COMMAND remoe_clipboard_history_test)
     add_executable(remoe_stdio_log_test tests/stdio_log_test.cpp)
     target_include_directories(remoe_stdio_log_test PRIVATE src)
     target_compile_definitions(remoe_stdio_log_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -504,6 +593,10 @@ if(BUILD_TESTING)
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
     add_test(NAME capture_failure_contract COMMAND remoe_capture_failure_contract_test)
 
+    add_executable(remoe_session_display_test tests/session_display_test.cpp)
+    target_include_directories(remoe_session_display_test PRIVATE src)
+    add_test(NAME session_display COMMAND remoe_session_display_test)
+
     add_executable(remoe_physical_display_test tests/physical_display_test.cpp)
     target_compile_definitions(remoe_physical_display_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(remoe_physical_display_test PRIVATE
@@ -516,6 +609,12 @@ if(BUILD_TESTING)
     target_compile_options(remoe_host_recovery_test PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
     add_test(NAME host_recovery COMMAND remoe_host_recovery_test)
+
+    add_executable(remoe_encoder_recovery_test tests/encoder_recovery_test.cpp)
+    target_include_directories(remoe_encoder_recovery_test PRIVATE src)
+    target_compile_options(remoe_encoder_recovery_test PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
+    add_test(NAME encoder_recovery COMMAND remoe_encoder_recovery_test)
 
     add_executable(remoe_input_desktop_thread_test tests/input_desktop_thread_test.cpp)
     target_include_directories(remoe_input_desktop_thread_test PRIVATE src)

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "video_codec.h"
+
 #include <d3d11.h>
 #include <vpl/mfxdispatcher.h>
 #include <vpl/mfxvideo.h>
@@ -13,18 +15,18 @@
 
 namespace remoe {
 
-class VplAv1Decoder {
+class VplVideoDecoder {
 public:
     using FrameCallback = std::function<void(ID3D11Texture2D*, std::uint32_t, std::uint32_t,
                                              std::uint64_t)>;
     using DiagnosticCallback = std::function<void(std::string)>;
 
-    VplAv1Decoder(ID3D11Device* device, FrameCallback callback,
-                  DiagnosticCallback diagnostic = {});
-    ~VplAv1Decoder();
+    VplVideoDecoder(VideoCodec codec, ID3D11Device* device, FrameCallback callback,
+                    DiagnosticCallback diagnostic = {});
+    ~VplVideoDecoder();
 
-    VplAv1Decoder(const VplAv1Decoder&) = delete;
-    VplAv1Decoder& operator=(const VplAv1Decoder&) = delete;
+    VplVideoDecoder(const VplVideoDecoder&) = delete;
+    VplVideoDecoder& operator=(const VplVideoDecoder&) = delete;
 
     void submit(std::span<const std::uint8_t> encoded_frame, std::uint64_t timestamp_us);
     void drain();
@@ -40,6 +42,7 @@ private:
     void diagnose(std::string message) const noexcept;
 
     mfxLoader loader_ = nullptr;
+    const mfxU32 codec_id_;
     mfxSession session_ = nullptr;
     mfxVideoParam parameters_{};
     mfxBitstream bitstream_{};

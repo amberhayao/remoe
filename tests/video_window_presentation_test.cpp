@@ -52,14 +52,14 @@ int main() {
             if (present_for(500ms) < 2) throw std::runtime_error("presentation did not resume after minimize");
         }
         // Inject a permanently unsignaled wait handle, while keeping a real
-        // Intel D3D11 video processor and DXGI swapchain. This is the old
+        // D3D11 video processor and DXGI swapchain. This is the old
         // permanent-freeze path even though decoded textures keep arriving.
         remoe::VideoWindowPresentationTest::lose_signal(window);
         if (present_for(1200ms) < 3) throw std::runtime_error("lost latency signal froze real DXGI presentation");
         window.request_close(); pump();
-        std::cout << "Intel D3D11: presentation, three minimize/restore cycles and missing-signal recovery passed\n";
+        std::cout << "D3D11: presentation, three minimize/restore cycles and missing-signal recovery passed\n";
         return 0;
-    } catch (const remoe::IntelGraphicsAdapterNotFound& e) {
+    } catch (const remoe::VideoAdapterNotFound& e) {
         std::cout << "SKIP: " << e.what() << '\n';
         return 77;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

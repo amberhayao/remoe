@@ -15,6 +15,8 @@
 namespace remoe {
 constexpr std::uint32_t kFileClipboardMagic = 0x504C4346; // FCLP, little endian
 constexpr std::uint64_t kMaxClipboardFileSize = 64ull * 1024 * 1024;
+constexpr std::uint64_t kMaxClipboardSessionBytes = 256ull * 1024 * 1024;
+constexpr std::uint32_t kMaxClipboardSessionFiles = 256;
 constexpr std::size_t kClipboardFileChunk = 16 * 1024;
 constexpr std::size_t kClipboardFileQueueLimit = 256 * 1024;
 constexpr auto kClipboardFileActivePoll = std::chrono::milliseconds(2);
@@ -60,6 +62,7 @@ public:
     bool pump_batch(const std::function<bool(std::span<const std::uint8_t>)>& send,
                     const std::function<std::size_t()>& buffered);
     std::optional<std::filesystem::path> receive(std::span<const std::uint8_t> message);
+    bool receiving() const { return target_.is_open(); }
 private:
     FileClipboardLog log_;
     std::ifstream source_;

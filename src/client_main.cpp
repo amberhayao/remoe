@@ -9,10 +9,10 @@
 #include "protocol.h"
 #include "stream_status.h"
 #include "video_chunk_assembler.h"
+#include "video_decoder.h"
 #include "windows_audio.h"
 #include "video_recovery_watchdog.h"
 #include "video_window.h"
-#include "vpl_decoder.h"
 
 #include <Windows.h>
 #include <commdlg.h>
@@ -133,7 +133,8 @@ void print_help() {
         "  --fps <1-240>     Requested frame rate (default: 60)\n"
         "  --bitrate <Mbps>  Requested bitrate (default: 20); ceiling in weak-network mode\n"
         "  --video-mode <low-latency|weak-network>  Default: low-latency DataChannel\n"
-        "    weak-network uses AV1 RTP and CBR; rate changes depend on Host/encoder support.\n"
+        "    weak-network uses RTP and CBR; rate changes depend on Host/encoder support.\n"
+        "  --video-codec <auto|av1|h265|h264|legacy> Codec preference in weak-network mode.\n"
         "    If unsupported, reconnect with --video-mode low-latency.\n"
         "  --audio-bitrate <kbps>  Requested Opus bitrate, 6..510 (default: 96)\n"
         "  --quality <1-51>  Fixed quality (low-latency only); smaller is higher quality\n"
@@ -147,23 +148,28 @@ void print_help() {
     MessageBoxA(nullptr, help, "remoe client", MB_OK | MB_ICONINFORMATION);
 }
 
-void validate_stream_header(const remoe::protocol::StreamHeader& header) {
+void validate_stream_header(const remoe::protocol::StreamHeader& header, remoe::VideoCodec codec) {
     if (header.magic != remoe::protocol::kStreamMagic ||
         header.version != remoe::protocol::kVersion ||
         header.header_size != sizeof(header)) {
         throw std::runtime_error("host sent an incompatible stream header");
     }
-    if (header.codec != remoe::protocol::kCodecAv1 || header.codec_profile != 0) {
-        throw std::runtime_error("host stream is not AV1");
+    if (header.codec != remoe::video_codec_wire_value(codec))
+        throw std::runtime_error("host stream does not match the negotiated RTP codec");
+    const bool valid_profile = codec == remoe::VideoCodec::H264
+        ? header.codec_profile > 0 && header.codec_profile <= 0x00ffffffu
+        : header.codec_profile == 0;
+    if (!valid_profile) {
+        throw std::runtime_error("host sent invalid video profile parameters");
     }
     const bool cbr = header.rate_control == remoe::protocol::VideoRateControl::Cbr &&
         header.bitrate_bps >= 1'000'000u && header.quality == 0;
-    const bool fixed_quality =
+    const bool fixed_quality = codec == remoe::VideoCodec::AV1 &&
         header.rate_control == remoe::protocol::VideoRateControl::FixedQuality &&
         header.bitrate_bps >= 1'000'000u &&
         header.quality >= 1 && header.quality <= 51;
     if (!cbr && !fixed_quality) {
-        throw std::runtime_error("host sent invalid AV1 rate-control parameters");
+        throw std::runtime_error("host sent invalid video rate-control parameters");
     }
     if (header.width == 0 || header.height == 0 || header.width > 16384 || header.height > 16384) {
         throw std::runtime_error("host sent an invalid video resolution");
@@ -427,7 +433,8 @@ private:
 void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
                    PipelineState& pipeline, FrameAgeTracker& frame_age,
                    std::atomic_bool& first_frame_presented, ClientPresentTrace& trace,
-                   bool weak_network) {
+                   bool weak_network, remoe::VideoCodec codec,
+                   std::uint32_t stream_width, std::uint32_t stream_height) {
     try {
         auto last_present = std::chrono::steady_clock::now();
         auto last_present_log = last_present;
@@ -444,7 +451,8 @@ void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
                 if (!first_frame_presented) {
                     first_frame_presented = true;
                     window.notify_first_frame();
-                    diagnostic_log().write("First AV1 frame presented: timestamp_us=" +
+                    diagnostic_log().write("First " + std::string(remoe::video_codec_name(codec)) +
+                        " frame presented: timestamp_us=" +
                         std::to_string(timestamp_us));
                 }
                 trace.present(present_us, timestamp_us, age);
@@ -462,8 +470,10 @@ void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
             }
         };
         const auto create_decoder = [&] {
-            return std::make_unique<remoe::VplAv1Decoder>(window.device(), on_decoded,
-                [](std::string message) { diagnostic_log().write(message); });
+            auto decoder = remoe::create_video_decoder(codec, window.device(), on_decoded,
+                [](std::string message) { diagnostic_log().write(message); }, stream_width, stream_height);
+            diagnostic_log().write("Decoder: " + decoder->implementation_name());
+            return decoder;
         };
         auto decoder = create_decoder();
         std::cout << "Decoder: " << decoder->implementation_name() << '\n';
@@ -471,12 +481,12 @@ void decode_frames(remoe::VideoWindow& window, EncodedFrameQueue& queue,
         EncodedFrame frame;
         remoe::Av1SequenceTracker sequence;
         while (queue.pop(frame, *window.running_flag())) {
-            if (weak_network && frame.key_frame && sequence.changed(frame.payload)) {
+            if (codec == remoe::VideoCodec::AV1 && weak_network && frame.key_frame && sequence.changed(frame.payload)) {
                 frame.reset_decoder = true;
                 diagnostic_log().write("AV1 sequence changed; rebuilding decoder before key frame");
             }
             if (frame.reset_decoder) {
-                diagnostic_log().write("Resetting oneVPL decoder at recovered key frame #" +
+                diagnostic_log().write("Resetting decoder at recovered key frame #" +
                                        std::to_string(frame.frame_number));
                 decoder.reset();
                 decoder = create_decoder();
@@ -584,7 +594,7 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
     } video_summary{*state, requested_mode, weak_network};
     ClientPresentTrace present_trace(options.video_mode);
     if (weak_network) {
-        diagnostic_log().write("Weak network requests AV1 RTP/CBR. Adaptation depends on the Host/encoder; "
+        diagnostic_log().write("Weak network requests RTP/CBR. Adaptation depends on the Host/encoder; "
             "check the Host log for rejected runtime bitrate changes. Reconnect in low-latency mode if needed.");
     }
 
@@ -626,12 +636,14 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
         diagnostic_log().write("Control DataChannel opened");
         std::cout << "WebRTC control DataChannel connected\n";
     };
-    auto audio_playback = std::make_shared<remoe::AudioPlayback>([](const char* error) {
-        diagnostic_log().write(std::string("Audio playback: ") + error);
-    });
-    control_callbacks.on_audio_frame = [audio_playback](auto packet, std::uint32_t timestamp) {
-        audio_playback->enqueue(std::move(packet), timestamp);
-    };
+    if (options.receive_audio) {
+        auto audio_playback = std::make_shared<remoe::AudioPlayback>([](const char* error) {
+            diagnostic_log().write(std::string("Audio playback: ") + error);
+        });
+        control_callbacks.on_audio_frame = [audio_playback](auto packet, std::uint32_t timestamp) {
+            audio_playback->enqueue(std::move(packet), timestamp);
+        };
+    }
     control_callbacks.on_video_open = [] {
         diagnostic_log().write("Standard video track opened");
         std::cout << "WebRTC standard video track connected\n";
@@ -640,8 +652,8 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
         diagnostic_log().write("Low-latency video DataChannel opened");
         std::cout << "WebRTC low-latency video DataChannel connected\n";
     };
-    control_callbacks.on_binary = [state, fail, weak_network, ceiling_bps = request.bitrate_bps](
-                                      std::vector<std::uint8_t> message) {
+    control_callbacks.on_binary = [state, fail, weak_network, ceiling_bps = request.bitrate_bps,
+                                   clipboard_files = options.clipboard_files](std::vector<std::uint8_t> message) {
         const auto client_receive_us = FrameAgeTracker::now_us();
         if (message.size() >= sizeof(std::uint32_t)) {
             std::uint32_t magic = 0;
@@ -686,6 +698,7 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
             remoe::FileClipboardHeader h;
             std::memcpy(&h, message.data(), sizeof(h));
             if (h.magic == remoe::kFileClipboardMagic) {
+                if (!clipboard_files) return;
                 if (h.kind >= remoe::download::Request) {
                     state->download.receive(h, std::span<const std::uint8_t>(message).subspan(sizeof(h)));
                     return;
@@ -881,11 +894,30 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
     if (!options.direct_host.empty()) {
         diagnostic_log().write("Connecting using authenticated direct address (optional DNS, no TLS SNI)");
     }
+    Microsoft::WRL::ComPtr<ID3D11Device> video_device;
+    if (playback) video_device = playback->device();
+    else video_device = remoe::VideoWindow::create_render_device();
+    remoe::VideoCodecs codecs{remoe::VideoCodec::AV1};
+    if (weak_network && options.codec_preference != remoe::ClientCodecPreference::Legacy) {
+        std::vector<remoe::VideoCodec> available;
+        for (const auto codec : {remoe::VideoCodec::AV1, remoe::VideoCodec::H265, remoe::VideoCodec::H264}) {
+            try {
+                const auto probe = remoe::create_video_decoder(codec, video_device.Get(), {},
+                    [](std::string message) { diagnostic_log().write(message); });
+                diagnostic_log().write("Decoder probe " + std::string(remoe::video_codec_name(codec)) +
+                                       ": " + probe->implementation_name());
+                available.push_back(codec);
+            } catch (const std::exception& error) {
+                diagnostic_log().write(std::string(remoe::video_codec_name(codec)) + " decoder unavailable: " + error.what());
+            }
+        }
+        codecs = remoe::client_video_codecs(options.codec_preference, available);
+    }
     std::unique_ptr<remoe::WebRtcTransport> control_channel;
     if (resuming) {
         using namespace std::chrono_literals;
         auto connection = std::async(std::launch::async, [&] {
-            return remoe::connect_client_transport(options, std::move(control_callbacks), 5s);
+            return remoe::connect_client_transport(options, std::move(control_callbacks), std::move(codecs), 5s);
         });
         while (connection.wait_for(0ms) != std::future_status::ready) {
             if (!playback->wait_for_reconnect(30)) return 0;
@@ -898,19 +930,22 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
             return 0;
         }
     } else {
-        control_channel = remoe::connect_client_transport(options, std::move(control_callbacks));
+        control_channel = remoe::connect_client_transport(options, std::move(control_callbacks), std::move(codecs));
     }
+    const auto codec = control_channel->negotiated_video_codec();
     {
         // Record the negotiated capability before the stream request can trigger a report.
         std::lock_guard lock(state->mutex);
         state->stream_status_v12 = control_channel->has_stream_status_v12();
     }
-    diagnostic_log().write("Opus requested_kbps=" + std::to_string(options.audio_bitrate_kbps) +
-        ", negotiated_bps=" + std::to_string(control_channel->audio_bitrate_bps()));
+    if (options.receive_audio) {
+        diagnostic_log().write("Opus requested_kbps=" + std::to_string(options.audio_bitrate_kbps) +
+            ", negotiated_bps=" + std::to_string(control_channel->audio_bitrate_bps()));
+    }
     if (!control_channel->send_binary(std::span<const std::uint8_t>(
             reinterpret_cast<const std::uint8_t*>(&request), sizeof(request)))) {
         if (resuming) return 0;
-        throw std::runtime_error("failed to send the protocol v11 stream request");
+        throw std::runtime_error("failed to send the protocol v12 stream request");
     }
 
     remoe::protocol::StreamHeader stream_header;
@@ -936,7 +971,7 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
             // honoring the RTP request. Do not leave the launcher stuck.
             state->changed.wait_for(lock, std::chrono::seconds(20), header_or_closed);
             if (!state->stream_header) {
-                constexpr auto reason = "Weak network: no stream header. The Host may not support AV1 RTP/CBR; "
+                constexpr auto reason = "Weak network: no stream header. The Host may not support this RTP/CBR stream; "
                                         "reconnect in low-latency mode.";
                 diagnostic_log().write(reason);
                 throw std::runtime_error(reason);
@@ -950,7 +985,7 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
         }
         stream_header = *state->stream_header;
     }
-    validate_stream_header(stream_header);
+    validate_stream_header(stream_header, codec);
     if (stream_header.fps_num != request.fps_num ||
         stream_header.fps_den != request.fps_den ||
         stream_header.bitrate_bps != request.bitrate_bps ||
@@ -960,7 +995,8 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
             ? "Host did not honor the requested RTP/CBR settings; reconnect in low-latency mode."
             : "host did not honor the requested video parameters");
     }
-    std::cout << "Stream: " << stream_header.width << 'x' << stream_header.height << ", "
+    std::cout << "Stream: " << remoe::video_codec_name(codec) << ' '
+              << stream_header.width << 'x' << stream_header.height << ", "
               << stream_header.fps_num << '/' << stream_header.fps_den << " fps, ";
     if (stream_header.rate_control == remoe::protocol::VideoRateControl::FixedQuality) {
         std::cout << "fixed quality " << stream_header.quality << ", network target "
@@ -982,9 +1018,12 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
         fail("failed to send a control event");
         return false;
     });
-    if (!playback) playback = std::make_unique<remoe::VideoWindow>(stream_header.width, stream_header.height, weak_network);
+    if (!playback) {
+        playback = std::make_unique<remoe::VideoWindow>(stream_header.width, stream_header.height,
+                                                        weak_network, codec, video_device.Get());
+    }
     auto& window = *playback;
-    window.set_download_callback([state](HWND owner, bool clicked) {
+    if (options.clipboard_files) window.set_download_callback([state](HWND owner, bool clicked) {
         return state->download.update(clicked, [owner](const std::wstring& name, std::uint64_t size) {
             wchar_t path[4096]{}, title[128]{};
             wcscpy_s(path, name.c_str());
@@ -1056,12 +1095,13 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
         std::lock_guard lock(state->mutex);
         if (!state->error.empty()) throw std::runtime_error(state->error);
         if (state->closed) return 0;
-        if (resuming) window.resume_playback();
+        if (resuming) window.resume_playback(codec);
     }
     present_trace.mark("ready");
     std::thread decoder(decode_frames, std::ref(window), std::ref(queue),
                         std::ref(pipeline), std::ref(state->frame_age),
-                        std::ref(state->first_frame_presented), std::ref(present_trace), weak_network);
+                        std::ref(state->first_frame_presented), std::ref(present_trace), weak_network, codec,
+                        stream_header.width, stream_header.height);
     std::atomic_bool clock_running{true};
     std::thread clock_monitor([&] {
         int ticks = 0;
@@ -1109,15 +1149,20 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
                 const DWORD current = GetClipboardSequenceNumber();
                 const DWORD previous = state->clipboard_sequence.exchange(current);
                 if (current != previous) {
-                    state->file_clipboard.cancel_send();
+                    if (options.clipboard_files) state->file_clipboard.cancel_send();
                     if (remoe::clipboard_has_files()) {
-                        if (auto path = remoe::read_clipboard_file(state->file_clipboard_log)) state->file_clipboard.offer(*path);
+                        if (options.clipboard_files) {
+                            if (auto path = remoe::read_clipboard_file(state->file_clipboard_log))
+                                state->file_clipboard.offer(*path);
+                        }
                     } else if (auto text = remoe::read_clipboard_text(); text &&
                         !send_clipboard_text(*control_channel, *text, state->outbound_clipboard_sequence++)) break;
                 }
-                if (!state->file_clipboard.pump_batch([&](auto bytes) { return control_channel->send_binary(bytes); },
-                                                       [&] { return control_channel->buffered_amount(); })) clipboard_running = false;
-                sending = state->file_clipboard.sending();
+                if (options.clipboard_files) {
+                    if (!state->file_clipboard.pump_batch([&](auto bytes) { return control_channel->send_binary(bytes); },
+                                                           [&] { return control_channel->buffered_amount(); })) clipboard_running = false;
+                    sending = state->file_clipboard.sending();
+                }
             }
             std::this_thread::sleep_for(sending ? remoe::kClipboardFileActivePoll : remoe::kClipboardFileIdlePoll);
         }
@@ -1210,7 +1255,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             return 0;
         }
         if (options->signaling_url.empty() && options->direct_host.empty()) {
-            remoe::show_client_launcher(options->video_mode, [](const remoe::ClientOptions& selection) {
+            remoe::show_client_launcher(options->video_mode, options->codec_preference, [](const remoe::ClientOptions& selection) {
                 run(selection);
             });
             return 0;

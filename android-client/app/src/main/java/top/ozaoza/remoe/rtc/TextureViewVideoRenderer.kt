@@ -29,6 +29,8 @@ class TextureViewVideoRenderer @JvmOverloads constructor(
     private var frameWidth = 0
     private var frameHeight = 0
     private var frameRotation = 0
+    @Volatile private var pendingDisplayGeneration = 0
+    internal var onDisplayFramePresented: ((Int) -> Unit)? = null
 
     init {
         surfaceTextureListener = this
@@ -67,7 +69,10 @@ class TextureViewVideoRenderer @JvmOverloads constructor(
         eglRenderer.release()
     }
 
-    override fun onFrame(frame: VideoFrame) {
+    override fun onFrame(frame: VideoFrame) = onDisplayFrame(frame, null)
+
+    internal fun onDisplayFrame(frame: VideoFrame, displayGeneration: Int?) {
+        if (displayGeneration != null) pendingDisplayGeneration = displayGeneration
         frameHealth.decoded(SystemClock.elapsedRealtime())
         val width = frame.rotatedWidth
         val height = frame.rotatedHeight
@@ -114,7 +119,14 @@ class TextureViewVideoRenderer @JvmOverloads constructor(
         return true
     }
 
-    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {
+        val generation = pendingDisplayGeneration
+        if (generation != 0) onDisplayFramePresented?.invoke(generation)
+    }
+
+    internal fun clearPresentedDisplay(generation: Int) {
+        if (pendingDisplayGeneration == generation) pendingDisplayGeneration = 0
+    }
 
     private fun updateLayoutAspectRatio(width: Int, height: Int) {
         if (width > 0 && height > 0) eglRenderer.setLayoutAspectRatio(width.toFloat() / height)
