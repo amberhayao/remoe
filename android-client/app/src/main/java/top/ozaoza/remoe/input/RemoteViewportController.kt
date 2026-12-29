@@ -99,16 +99,6 @@ class RemoteViewportController(
             applyTransform()
         }
 
-    /**
-     * Selects edge-bounded pan instead of the default free pan. The zoom is unchanged.
-     *
-     * Can be set before the first layout and should be applied before replaying a reconnect snapshot.
-     * For a live switch the caller can redraw its cursor locally after this returns.
-     */
-    fun setBoundedPan(enabled: Boolean) {
-        if (transform.setBoundedPan(enabled)) applyTransform()
-    }
-
     /** True when the screen box is taller than it is wide. Derived, never a mode flag. */
     val isPortraitBox: Boolean get() = transform.portrait
 

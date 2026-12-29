@@ -35,8 +35,6 @@ data class HostSummary(
     val id: String,
     val name: String,
     val online: Boolean,
-    val connectionPolicy: HostConnectionPolicy? = null,
-    val supportsTakeoverConfirmation: Boolean = false,
 )
 
 class AndroidBindingClient(
@@ -169,34 +167,7 @@ class AndroidBindingClient(
                 val host = hosts.getJSONObject(index)
                 HostSummary(
                     host.getString("id"), host.getString("name"), host.getBoolean("online"),
-                    HostConnectionPolicy.fromWire(host.opt("connectionPolicy")),
-                    supportsManagedTakeover(host.opt("supportsTakeoverConfirmation")),
                 )
-            }
-        })
-    }
-
-    internal class PolicyWriteFailure(val status: Int) : IOException("连接策略未获服务器确认")
-
-    fun setHostConnectionPolicy(
-        hostId: String,
-        accessToken: String,
-        policy: HostConnectionPolicy,
-        targetServer: HttpUrl = server,
-        callback: (Result<HostConnectionPolicy>) -> Unit,
-    ) {
-        val request = managedHostPolicyRequest(targetServer, hostId, accessToken, policy)
-        httpClient.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) = callback(Result.failure(e))
-
-            override fun onResponse(call: Call, response: Response) {
-                val result = runCatching {
-                    response.use {
-                        if (it.code != 200) throw PolicyWriteFailure(it.code)
-                        policy.confirmedBy(JSONObject(it.body.string()).opt("connectionPolicy"))
-                    }
-                }
-                callback(result)
             }
         })
     }

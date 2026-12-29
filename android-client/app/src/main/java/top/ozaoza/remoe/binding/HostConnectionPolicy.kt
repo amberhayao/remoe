@@ -7,28 +7,8 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
-import java.io.IOException
-
-enum class HostConnectionPolicy(val wireValue: String) {
-    PROTECT("protect"),
-    REPLACE("replace"),
-    TAKEOVER("takeover");
-
-    companion object {
-        fun fromWire(value: Any?): HostConnectionPolicy? = entries.firstOrNull { it.wireValue == value }
-    }
-}
-
 private val managedJson = "application/json; charset=utf-8".toMediaType()
 internal const val MANAGED_HOST_BUSY = "Host is already in use"
-
-internal fun supportsManagedTakeover(value: Any?): Boolean = value == true
-
-internal fun managedHostPolicyOptions(current: HostConnectionPolicy?, supportsTakeover: Boolean) = when {
-    current == null -> emptyList()
-    supportsTakeover -> HostConnectionPolicy.entries
-    else -> listOf(HostConnectionPolicy.PROTECT, HostConnectionPolicy.REPLACE)
-}
 
 internal sealed interface ManagedHostConnectResult {
     class Invite(val value: String) : ManagedHostConnectResult
@@ -82,14 +62,3 @@ internal fun managedHostConnectRequest(server: HttpUrl, hostId: String, bearer: 
         .header("Authorization", "Bearer $bearer")
         .apply { if (reconnect) header("X-Remoe-Reconnect", "1") }
         .post(if (reconnect) "{}".toRequestBody(managedJson) else managedOneShotBody("{}")).build()
-
-internal fun managedHostPolicyRequest(
-    server: HttpUrl, hostId: String, bearer: String, policy: HostConnectionPolicy,
-) = Request.Builder().url(server.managedHostUrl(hostId, "connection-policy"))
-    .header("Authorization", "Bearer $bearer")
-    .post("""{"connectionPolicy":"${policy.wireValue}"}""".toRequestBody(managedJson)).build()
-
-internal fun HostConnectionPolicy.confirmedBy(value: Any?): HostConnectionPolicy {
-    if (HostConnectionPolicy.fromWire(value) != this) throw IOException("连接策略回执不一致")
-    return this
-}

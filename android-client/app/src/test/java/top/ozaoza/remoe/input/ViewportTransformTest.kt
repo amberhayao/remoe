@@ -203,96 +203,8 @@ class ViewportTransformTest {
         assertTrue("a sliver of the picture must remain reachable", right != null)
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Edge-bounded pan changes only the range: fit/zoom, replay and coordinates are still shared.
-    // ---------------------------------------------------------------------------------------------
-
     @Test
-    fun switchingPanModeAtFitRecentresWithoutChangingZoom() {
-        val transform = ViewportTransform()
-        transform.configure(2000, 1000, 1000, 800)
-        assertTrue(transform.panBy(80f, -120f))
-
-        assertTrue(transform.setBoundedPan(true))
-        assertFalse(transform.setBoundedPan(true))
-        assertEquals(1f, transform.scale, 0f)
-        assertEquals(0f, transform.translationX, 0f)
-        assertEquals(0f, transform.translationY, 0f)
-        assertFalse(transform.canPan())
-        assertFalse(transform.panBy(80f, -120f))
-
-        assertTrue(transform.setBoundedPan(false))
-        assertEquals(0f, transform.translationX, 0f)
-        assertEquals(0f, transform.translationY, 0f)
-        assertTrue(transform.canPan())
-        assertTrue(transform.panBy(80f, -120f))
-        assertEquals(80f, transform.translationX, 0f)
-        assertEquals(-120f, transform.translationY, 0f)
-    }
-
-    @Test
-    fun boundedPanUsesOnlyDrawnOverflowAndFreePanKeepsItsOwnMargin() {
-        val transform = ViewportTransform()
-        transform.configure(2000, 1000, 1000, 800) // 0.5x contain-fit, 300 px of vertical slack
-        transform.setScaleAnchored(1.5f) // drawn 1500 x 750, only X overflows
-        assertTrue(transform.panBy(10_000f, -10_000f))
-
-        transform.setBoundedPan(true)
-        assertEquals(1.5f, transform.scale, 0f)
-        assertEquals(250f, transform.translationX, 0f)
-        assertEquals(0f, transform.translationY, 0f)
-        assertTrue(transform.canPan())
-        assertFalse(transform.panBy(1f, -10f))
-        assertTrue(transform.panBy(-10_000f, 10_000f))
-        assertEquals(-250f, transform.translationX, 0f)
-        assertEquals(0f, transform.translationY, 0f)
-
-        transform.setKeepVisible(350f)
-        assertEquals(250f, transform.maxPanX(), 0f)
-        assertEquals(0f, transform.maxPanY(), 0f)
-        transform.setBoundedPan(false)
-        assertEquals(-250f, transform.translationX, 0f)
-        assertTrue(transform.panBy(-10_000f, 10_000f))
-        assertEquals(-900f, transform.translationX, 0f)
-        assertEquals(425f, transform.translationY, 0f)
-    }
-
-    @Test
-    fun boundedPanAllowsTheSameZoomLimitsAndAnchorsWhenItCan() {
-        val transform = ViewportTransform()
-        assertTrue(transform.setBoundedPan(true)) // before content or root size is known
-        assertFalse(transform.canPan())
-        transform.configure(1000, 500, 1000, 500)
-        val focus = point(700f, 400f)
-        val still = point(0f, 0f)
-        val atFit = transform.mapToContent(focus, 1000, 500)
-
-        transform.zoomBy(1.01f, focus, still, 1000, 500)
-        assertTrue("any actual overflow allows bounded pan", transform.canPan())
-        transform.zoomBy(2f, focus, still, 1000, 500)
-        val zoomed = transform.mapToContent(focus, 1000, 500)!!
-        assertEquals(atFit!!.x, zoomed.x, 0.01f)
-        assertEquals(atFit.y, zoomed.y, 0.01f)
-        assertTrue(transform.panBy(10_000f, -10_000f))
-        assertEquals((transform.displayedWidth() - 1000f) / 2f, transform.translationX, 0.001f)
-        assertEquals(-(transform.displayedHeight() - 500f) / 2f, transform.translationY, 0.001f)
-
-        transform.zoomBy(1_000f, focus, still, 1000, 500)
-        assertEquals(ViewportTransform.MAXIMUM_SCALE, transform.scale, 0f)
-        transform.zoomBy(1f / ViewportTransform.MAXIMUM_SCALE, focus, point(10f, 20f), 1000, 500)
-        assertEquals(1f, transform.scale, 0f)
-        assertEquals(0f, transform.translationX, 0f)
-        assertEquals(0f, transform.translationY, 0f)
-        transform.zoomBy(0.01f, focus, point(10f, 20f), 1000, 500)
-        assertEquals(ViewportTransform.MINIMUM_SCALE, transform.scale, 0f)
-        assertEquals(0f, transform.translationX, 0f)
-        assertEquals(0f, transform.translationY, 0f)
-        assertFalse(transform.canPan())
-        assertFalse(transform.panBy(-1000f, 1000f))
-    }
-
-    @Test
-    fun reconnectReplayKeepsGeometryCheckAndUsesCurrentPanPolicy() {
+    fun reconnectReplayKeepsGeometryCheckAndFreePan() {
         val original = ViewportTransform()
         original.configure(2000, 1000, 1000, 800)
         original.setScaleAnchored(1.5f)
@@ -303,43 +215,18 @@ class ViewportTransformTest {
         assertFalse(saved.matches(2000, 1000, 800, 1000))
 
         val reconnected = ViewportTransform()
-        reconnected.setBoundedPan(true)
         reconnected.configure(2000, 1000, 1000, 800)
         reconnected.restore(saved)
         assertEquals(1.5f, reconnected.scale, 0f)
-        assertEquals(250f, reconnected.translationX, 0f)
-        assertEquals(0f, reconnected.translationY, 0f)
-        val bounded = reconnected.snapshot()
+        assertEquals(saved, reconnected.snapshot())
         reconnected.reset()
-        assertFalse(reconnected.canPan())
-        reconnected.restore(bounded)
-        assertEquals(bounded, reconnected.snapshot())
+        assertTrue(reconnected.canPan())
+        reconnected.restore(saved)
+        assertEquals(saved, reconnected.snapshot())
     }
 
     @Test
-    fun boundedPanRefitsLimitsWhenTheBoxRotates() {
-        val transform = ViewportTransform()
-        transform.setBoundedPan(true)
-        transform.configure(1920, 1080, 2400, 1080)
-        transform.setScaleAnchored(2f)
-        assertTrue(transform.panBy(200f, -100f))
-        assertEquals(-100f, transform.translationY, 0f)
-
-        transform.configure(1920, 1080, 1080, 2400)
-        assertTrue(transform.portrait)
-        assertEquals(2f, transform.scale, 0f)
-        assertEquals(0f, transform.translationX, 0f)
-        assertEquals(0f, transform.translationY, 0f)
-        assertFalse(transform.panBy(0f, -100f))
-        assertTrue(transform.panBy(100f, 0f))
-        assertEquals(100f, transform.translationX, 0f)
-        val belowCentre = transform.mapToContent(point(640f, 1312.5f), 1080, 2400)!!
-        assertEquals(960f, belowCentre.x, 0.01f)
-        assertEquals(640f, belowCentre.y, 0.01f)
-    }
-
-    @Test
-    fun cursorProjectionAndTouchMappingUseTheSamePositionAcrossModeChanges() {
+    fun cursorProjectionAndTouchMappingUseTheSamePositionAfterPan() {
         val transform = ViewportTransform()
         transform.configure(2000, 1000, 1000, 800)
         transform.setScaleAnchored(1.5f)
@@ -356,11 +243,9 @@ class ViewportTransformTest {
 
         assertEquals(point(355f, 487.5f), projected())
         assertNull(transform.mapToContent(point(500f, 50f), 1000, 800))
-        transform.setBoundedPan(true)
+        transform.panBy(-130f, -50f)
         assertEquals(point(225f, 437.5f), projected())
         assertNull(transform.mapToContent(point(500f, 15f), 1000, 800))
-        transform.setBoundedPan(false)
-        assertEquals(point(225f, 437.5f), projected())
     }
 
     // ---------------------------------------------------------------------------------------------

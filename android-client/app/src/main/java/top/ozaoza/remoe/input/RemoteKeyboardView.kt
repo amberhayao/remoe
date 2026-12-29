@@ -2,6 +2,7 @@ package top.ozaoza.remoe.input
 
 import android.content.Context
 import android.graphics.Rect
+import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
@@ -12,7 +13,9 @@ class RemoteKeyboardView(context: Context) : View(context) {
     var onInputFocusLost: () -> Unit = {}
 
     private fun fromKeyboard(event: KeyEvent): Boolean =
-        event.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD &&
+        (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) &&
+            event.isFromSource(InputDevice.SOURCE_KEYBOARD) &&
+            event.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD &&
             event.flags and KeyEvent.FLAG_SOFT_KEYBOARD == 0 && sendKey(event)
 
     override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean =

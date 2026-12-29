@@ -24,7 +24,7 @@ Windows、Web 和 Android 默认无声。每次新连接须明确选择声音，
   旧版设置自动迁移，保留全部视频参数，音频默认 96 kbps；新格式带校验和及原子替换，非法值不会覆盖上一次设置。
 - Windows 命令行：使用 `--audio-bitrate 32`（单位 kbps，默认 96）。
 - 网页：邀请连接和设备列表均提供 **Opus kbps**；参数也传入弹出的远程窗口。
-- Android：连接设置提供 **Opus kbps**，与原有视频参数一起保存。
+- Android：勾选“本次接收电脑声音”后显示 **Opus kbps**。码率随视频参数保存；勾选只对本次连接及其重连生效。
 
 客户端在创建 SDP offer 时，把所选值转换为 bps，写到实际 Opus payload 的 `maxaveragebitrate`（不假定固定 RTP payload ID）。
 Host 按 RFC 7587 范围 6000–510000 bps 校验，以该值创建 Opus 编码器（包括声卡失效后重建），

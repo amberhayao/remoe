@@ -188,11 +188,6 @@ class RemoteTouchController(
         gestureAccepted = false
     }
 
-    /** Switches only the trackpad profile; direct touch keeps its own listener and gesture state. */
-    fun setClassicTrackpad(enabled: Boolean) {
-        if (engine.setClassicTrackpad(enabled)) gestureAccepted = false
-    }
-
     /** Applies a new wheel step; takes effect on the very next scroll. */
     fun setScrollScale(scale: Float) {
         engine.scrollScale = scale

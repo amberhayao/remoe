@@ -59,10 +59,8 @@ import top.ozaoza.remoe.binding.ActiveBinding
 import top.ozaoza.remoe.binding.AndroidBindingClient
 import top.ozaoza.remoe.binding.BindInviteParser
 import top.ozaoza.remoe.binding.BindingState
-import top.ozaoza.remoe.binding.HostConnectionPolicy
 import top.ozaoza.remoe.binding.HostSummary
 import top.ozaoza.remoe.binding.ManagedHostConnectResult
-import top.ozaoza.remoe.binding.managedHostPolicyOptions
 import top.ozaoza.remoe.binding.managedHostReconnect
 import top.ozaoza.remoe.binding.QrScannerActivity
 import top.ozaoza.remoe.binding.ServerSettingsStore
@@ -121,9 +119,6 @@ import top.ozaoza.remoe.settings.GestureSettings
 import top.ozaoza.remoe.settings.GestureSettingsStore
 import top.ozaoza.remoe.settings.KeyboardSettings
 import top.ozaoza.remoe.settings.PerformancePanelSettings
-import top.ozaoza.remoe.settings.SessionConnectionSettingsStore
-import top.ozaoza.remoe.settings.SessionConnectionSettingsView
-import top.ozaoza.remoe.settings.SessionRecoveryReason
 import top.ozaoza.remoe.settings.SessionUiSettingsStore
 import top.ozaoza.remoe.settings.ShortcutSettings
 import top.ozaoza.remoe.settings.ShortcutSettingsStore
@@ -153,6 +148,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private lateinit var scaleInput: EditText
     private lateinit var qualityInput: EditText
     private lateinit var audioBitrateInput: EditText
+    private lateinit var receiveAudio: CheckBox
     private lateinit var rateControlButton: Button
     private lateinit var weakNetworkCheck: CheckBox
     private lateinit var dynamicResolutionCheck: CheckBox
@@ -168,7 +164,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private var nativeAuthEpoch = 0L
     private var hostListEpoch = 0L
     private var hostRows = emptyList<HostSummary>()
-    private var savingHostPolicy = false
     private var takeoverUiEpoch = 0L
     private var takeoverDialog: AlertDialog? = null
     private var takeoverConfirmation: ManagedHostConnectResult.Confirmation? = null
@@ -417,7 +412,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      */
     private var cursorCompositingSentFor: Boolean? = null
     private lateinit var gestureSettingsStore: GestureSettingsStore
-    private lateinit var sessionConnectionSettingsStore: SessionConnectionSettingsStore
     private lateinit var sessionUiSettingsStore: SessionUiSettingsStore
     private lateinit var shortcutSettingsStore: ShortcutSettingsStore
 
@@ -553,8 +547,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     /** Activity 是否在前台。决定"会话死了"是当场报错还是留到回前台再恢复。 */
     private var appInForeground = true
 
-    /** 回到前台待恢复的原因：主动挂起与意外断线可以分别控制。 */
-    private var pendingRecovery: SessionRecoveryReason? = null
+    /** 回前台时恢复挂起或意外断开的会话。 */
+    private var resumePending = false
 
     /**
      * **这次会话开始尝试连接**的时刻（单调时钟）。
@@ -706,16 +700,15 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      */
     private val suspendWhenBackgrounded = Runnable {
         if (appInForeground || !userWantsConnected || session == null) return@Runnable
-        val delay = sessionConnectionSettingsStore.load().suspendDelayMillis ?: return@Runnable
         if (session?.wasReplaced == true) {
             stopReplacedSession()
             return@Runnable
         }
         app.diagnosticLog.append(
             "lifecycle",
-            "suspending: backgrounded for over ${delay}ms",
+            "suspending: backgrounded for over ${BACKGROUND_SUSPEND_AFTER_MS}ms",
         )
-        releaseSessionKeepingRemoteMode("后台挂起（长时间未回到前台）", SessionRecoveryReason.SMART_SUSPEND)
+        releaseSessionKeepingRemoteMode("后台挂起（长时间未回到前台）")
     }
     private val qrScannerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -739,7 +732,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         //   the mode itself must both reflect what the user last chose (2026-10-05). A fresh install
         //   gets [GestureSettings.DEFAULT_DIRECT_INPUT] = direct touch.
         directInputMode = gestureSettingsStore.load().directInput
-        sessionConnectionSettingsStore = SessionConnectionSettingsStore(this)
         sessionUiSettingsStore = SessionUiSettingsStore(this)
         actionBarSettings = sessionUiSettingsStore.loadActionBar()
         performancePanelSettings = sessionUiSettingsStore.loadPerformancePanel()
@@ -967,7 +959,9 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                 showStatus("日志已复制到剪贴板（${payload.length} 字）")
             }
         }
-        connectButton = primaryButton(getString(R.string.connect)).apply { setOnClickListener { connect() } }
+        connectButton = primaryButton(getString(R.string.connect)).apply {
+            setOnClickListener { withAudioChoice { connect(audioBitrateKbps = it) } }
+        }
         disconnectButton = secondaryButton(getString(R.string.disconnect)).apply {
             isEnabled = false
             setOnClickListener { disconnect("用户断开") }
@@ -1005,7 +999,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             orientation = LinearLayout.HORIZONTAL
             addView(settingColumn("码控", rateControlButton), weightedColumn())
             addView(settingColumn("质量（小=好）", qualityInput), weightedColumn(start = 8))
-            addView(settingColumn("Opus kbps", audioBitrateInput), weightedColumn(start = 8))
         }
         val videoSettings = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1015,6 +1008,21 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             // （不进 ClientConfig），而且**主机到底能不能编，要连上之后才知道** —— 那一句
             // 说明就写在栏位底下，免得用户以为选了没生效。
             addView(buildCodecChoiceRow(), matchWrap(top = 12))
+            receiveAudio = CheckBox(this@MainActivity).apply {
+                text = "本次接收电脑声音"
+                setTextColor(Color.rgb(225, 232, 240))
+                isSaveEnabled = false
+            }
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(receiveAudio, weightedColumn())
+                val bitrate = settingColumn("Opus kbps", audioBitrateInput)
+                bitrate.visibility = View.GONE
+                addView(bitrate, weightedColumn(start = 8))
+                receiveAudio.setOnCheckedChangeListener { _, checked ->
+                    bitrate.visibility = if (checked) View.VISIBLE else View.GONE
+                }
+            }, matchWrap(top = 6))
             addView(buildNetworkChoices(), matchWrap(top = 6))
             addView(textView(12f, Color.rgb(145, 154, 170)).apply {
                 setText(R.string.paired_network_choices_hint)
@@ -1029,9 +1037,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             orientation = LinearLayout.VERTICAL
             addView(inviteInput, matchWrap(top = 10))
             addView(actions, matchWrap(top = 6))
-            addView(secondaryButton("连接并接收电脑声音").apply {
-                setOnClickListener { selectedPlaybackBitrate()?.let { connect(audioBitrateKbps = it) } }
-            }, matchWrap(top = 6))
             addView(codecProbeButton, matchWrap(top = 6))
             // ★★ 2026-09-29 加：把诊断日志**全文**放进剪贴板。
             //
@@ -1090,11 +1095,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                 text = "设置"
                 typeface = Typeface.DEFAULT_BOLD
             }, matchWrap(top = 30))
-            addView(secondaryButton("连接与后台设置").apply {
-                setOnClickListener {
-                    SessionConnectionSettingsView(this@MainActivity, sessionConnectionSettingsStore).show()
-                }
-            }, matchWrap(top = 8))
             addView(buildSessionUiSettingsSection(), matchWrap(top = 8))
             addView(statusView, matchWrap(top = 20))
             addView(secondaryButton("开发工具").apply {
@@ -1306,36 +1306,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         rows.addView(textView(12f, Color.rgb(145, 154, 170)).apply {
             text = "勾上后每次连上都会请主机开启虚拟屏并切过去；不勾则连实体屏。" +
                 "需要主机 0.8.9 及以上。"
-        }, matchWrap(top = 4))
-
-        val gestures = gestureSettingsStore.load()
-        rows.addView(CheckBox(this).apply {
-            setText(R.string.limit_viewport_pan)
-            isChecked = gestures.boundedPan
-            setTextColor(Color.rgb(225, 232, 240))
-            setOnCheckedChangeListener { _, checked ->
-                gestureSettingsStore.save(gestureSettingsStore.load().copy(boundedPan = checked))
-                touchController?.let { controller ->
-                    controller.viewport.setBoundedPan(checked)
-                    reflectRemotePointerAfterRelayout()
-                    remoteRoot.post { reflectRemotePointerAfterRelayout() }
-                }
-            }
-        }, matchWrap(top = 14))
-        rows.addView(textView(12f, Color.rgb(145, 154, 170)).apply {
-            setText(R.string.limit_viewport_pan_hint)
-        }, matchWrap(top = 4))
-        rows.addView(CheckBox(this).apply {
-            setText(R.string.classic_trackpad_drag)
-            isChecked = gestures.classicTrackpad
-            setTextColor(Color.rgb(225, 232, 240))
-            setOnCheckedChangeListener { _, checked ->
-                gestureSettingsStore.save(gestureSettingsStore.load().copy(classicTrackpad = checked))
-                touchController?.setClassicTrackpad(checked)
-            }
-        }, matchWrap(top = 8))
-        rows.addView(textView(12f, Color.rgb(145, 154, 170)).apply {
-            setText(R.string.classic_trackpad_drag_hint)
         }, matchWrap(top = 4))
 
         // ★★ 0.7.33: 远端指针 —— 自绘的虚拟光标，还是画面里的真实光标。
@@ -1828,7 +1798,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private fun invalidateNativeAuth(cancelInvites: Boolean = true) {
         ++nativeAuthEpoch
         ++hostListEpoch
-        savingHostPolicy = false
         hostRows = emptyList()
         hostListView.removeAllViews()
         if (takeoverConfirmation != null || takeoverCall != null) {
@@ -1891,7 +1860,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     }
 
     private fun loadHosts() {
-        if (savingHostPolicy) return
         val scope = nativeAuthScope()
         val epoch = ++hostListEpoch
         hostRows = emptyList()
@@ -1919,18 +1887,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         }
     }
 
-    private fun policyLabel(policy: HostConnectionPolicy) = when (policy) {
-        HostConnectionPolicy.PROTECT -> "保护当前连接"
-        HostConnectionPolicy.REPLACE -> "允许新连接接管"
-        HostConnectionPolicy.TAKEOVER -> "每次确认后接管"
-    }
-
-    private fun policyDescription(policy: HostConnectionPolicy) = when (policy) {
-        HostConnectionPolicy.PROTECT -> "保护当前连接：有人使用时拒绝新连接"
-        HostConnectionPolicy.REPLACE -> "允许新连接接管：同账号下次主动连接可接管，原连接会断开；仅保存设置不会断开"
-        HostConnectionPolicy.TAKEOVER -> "每次确认后接管：主动连接时若电脑正在使用，只有确认后才会断开原连接"
-    }
-
     private fun renderHosts(scope: NativeAuthScope, epoch: Long) {
         hostListView.removeAllViews()
         if (hostRows.isEmpty()) {
@@ -1940,86 +1896,14 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         }
         hostRows.forEach { host ->
             hostListView.addView(secondaryButton("${if (host.online) "●" else "○"} ${host.name}").apply {
-                isEnabled = host.online && session == null && !savingHostPolicy
-                setOnClickListener {
-                    if (scope.isCurrent() && epoch == hostListEpoch) connectManagedHost(host)
-                }
-            }, matchWrap(top = 4))
-            hostListView.addView(secondaryButton("连接 ${host.name}（带声音）").apply {
-                isEnabled = host.online && session == null && !savingHostPolicy
+                isEnabled = host.online && session == null
                 setOnClickListener {
                     if (scope.isCurrent() && epoch == hostListEpoch) {
-                        selectedPlaybackBitrate()?.let { connectManagedHost(host, it) }
+                        withAudioChoice { connectManagedHost(host, it) }
                     }
                 }
             }, matchWrap(top = 4))
-            host.connectionPolicy?.let { policy ->
-                val options = managedHostPolicyOptions(policy, host.supportsTakeoverConfirmation)
-                val label = if (policy in options) "连接策略：${policyLabel(policy)}" else "连接策略"
-                hostListView.addView(secondaryButton(label).apply {
-                    isEnabled = !savingHostPolicy
-                    setOnClickListener { showHostPolicy(scope, epoch, host, policy) }
-                }, matchWrap(top = 4))
-            }
         }
-    }
-
-    private fun showHostPolicy(scope: NativeAuthScope, epoch: Long, host: HostSummary, current: HostConnectionPolicy) {
-        if (!scope.isCurrent() || epoch != hostListEpoch || savingHostPolicy || takeoverCall != null) return
-        val policies = managedHostPolicyOptions(current, host.supportsTakeoverConfirmation)
-        var choice = current
-        AlertDialog.Builder(this)
-            .setTitle("连接策略（仅此电脑）")
-            .setSingleChoiceItems(policies.map(::policyDescription).toTypedArray(), policies.indexOf(current)) { _, index ->
-                choice = policies[index]
-            }
-            .setNegativeButton("取消", null)
-            .setPositiveButton("保存") { _, _ ->
-                if (choice != current) saveHostPolicy(scope, epoch, host.id, choice)
-            }
-            .show()
-    }
-
-    private fun saveHostPolicy(scope: NativeAuthScope, epoch: Long, hostId: String, policy: HostConnectionPolicy) {
-        fun isCurrent() = scope.isCurrent() && epoch == hostListEpoch
-        if (!isCurrent() || savingHostPolicy || takeoverCall != null) return
-        if (takeoverConfirmation != null) cancelManagedTakeover()
-        savingHostPolicy = true
-        renderHosts(scope, epoch)
-        bindingStatusView.setTextColor(Color.rgb(205, 214, 228))
-        bindingStatusView.text = "正在保存连接策略…"
-
-        fun finish(confirmed: HostConnectionPolicy?) {
-            if (!isCurrent()) return
-            savingHostPolicy = false
-            if (confirmed != null) {
-                hostRows = hostRows.map { if (it.id == hostId) it.copy(connectionPolicy = confirmed) else it }
-                bindingStatusView.setTextColor(Color.rgb(90, 225, 175))
-                bindingStatusView.text = "连接策略已保存。"
-            } else {
-                bindingStatusView.setTextColor(Color.rgb(255, 130, 130))
-                bindingStatusView.text = "未能确认连接策略已保存，请刷新电脑列表后重试。"
-            }
-            renderHosts(scope, epoch)
-        }
-
-        fun write(forceRefresh: Boolean) {
-            withAccess(scope, forceRefresh, onFailure = { finish(null) }) { token ->
-                if (!isCurrent()) return@withAccess
-                bindingClient.setHostConnectionPolicy(hostId, token, policy, scope.server) { result ->
-                    postUi {
-                        if (!isCurrent()) return@postUi
-                        val failure = result.exceptionOrNull()
-                        if (!forceRefresh && failure is AndroidBindingClient.PolicyWriteFailure && failure.status == 401) {
-                            write(forceRefresh = true)
-                        } else {
-                            finish(result.getOrNull())
-                        }
-                    }
-                }
-            }
-        }
-        write(forceRefresh = false)
     }
 
     /**
@@ -2116,7 +2000,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     ) {
         fun isCurrent() = scope.isCurrent() && generation == resumeRetryGeneration.get() &&
             confirmationEpoch == takeoverUiEpoch && appInForeground && !isFinishing && !isDestroyed &&
-            session == null && !connectionPreparing && !savingHostPolicy
+            session == null && !connectionPreparing
 
         if (!isCurrent() || takeoverDialog != null || takeoverCall != null) {
             confirmation.discard()
@@ -2244,8 +2128,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         }
     }
 
-    private fun connectManagedHost(host: HostSummary, audioBitrateKbps: Int? = null) {
-        if (session != null || connectionPreparing || savingHostPolicy || takeoverCall != null) return
+    private fun connectManagedHost(host: HostSummary, audioBitrateKbps: Int?) {
+        if (session != null || connectionPreparing || takeoverCall != null) return
         cancelPendingResumeRetries()
         bindingStatusView.text = "正在请求 Host 连接…"
         requestInviteWithRetry(host.id, attempt = 1, tag = TAG_MANUAL, manualHost = host) { managedInvite ->
@@ -2278,11 +2162,13 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private fun enteredAudioBitrate(): Int? =
         audioBitrateInput.text.toString().toIntOrNull()?.takeIf(OpusSdp::isValidBitrateKbps)
 
-    private fun selectedPlaybackBitrate(): Int? = enteredAudioBitrate().also {
-        if (it == null) showStatus("Opus 码率必须为 6–510 kbps 的整数", true)
+    private fun withAudioChoice(start: (Int?) -> Unit) {
+        if (!receiveAudio.isChecked) return start(null)
+        val bitrate = enteredAudioBitrate() ?: return showStatus("Opus 码率必须为 6–510 kbps 的整数", true)
+        start(bitrate)
     }
 
-    private fun connect(hostId: String? = null, audioBitrateKbps: Int? = null) {
+    private fun connect(hostId: String? = null, audioBitrateKbps: Int?) {
         if (takeoverCall != null) return
         // ★ 这两条 return 原先什么都不写，于是"点了没反应"这件事在日志里完全不存在 ——
         //   用户报的正是"点连接毫无反应"，而我只能靠猜（铁律 5：要能区分"没生效"和"没执行"）。
@@ -2332,7 +2218,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         videoSettingsStore.save(videoSettings)
         diagnosticsView.text = "log: ${app.diagnosticLog.path()}"
         userWantsConnected = true
-        pendingRecovery = null
+        receiveAudio.isChecked = false
+        resumePending = false
         // 用户主动发起的连接拿满重试额度；否则上一次自动恢复用剩的计数会立刻把这次也判成"超限"。
         autoResumeAttempts.set(0)
         // 手动连接优先于任何在飞的自动恢复重试。
@@ -2428,7 +2315,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         // 用户主动断开 ⇒ 关掉所有自动恢复。少了这一条，用户断开后随便切一次后台再回来，
         // 连接会自己冒出来。
         userWantsConnected = false
-        pendingRecovery = null
+        resumePending = false
         lastConnection = null
         connectionPreparing = false
         autoResumeAttempts.set(0)
@@ -2511,9 +2398,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             // all), so this is only the sliver that must stay reachable: below it the picture could not
             // be dragged back. Scaled by density so it feels the same on any screen.
             viewport.keepVisiblePx = KEEP_VISIBLE_DP * resources.displayMetrics.density
-            val gestures = gestureSettingsStore.load()
-            viewport.setBoundedPan(gestures.boundedPan)
-            setClassicTrackpad(gestures.classicTrackpad)
             viewport.setRootSize(remoteRoot.width, remoteRoot.height)
         }
         remoteKeySender = RemoteKeySender(::sendRemoteInput)
@@ -3008,12 +2892,12 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     }
 
     /**
-     * 收掉会话与渲染器，但**保留远程模式的界面**，并置 `pendingRecovery` 等回前台重建。
+     * 收掉会话与渲染器，但**保留远程模式的界面**，并置 `resumePending` 等回前台重建。
      *
      * 两条路径共用：**主动挂起**（后台太久）与**后台死亡**（host / ICE 报错）。两处都绝不能
      * `leaveRemoteMode()` —— 那会让用户回到前台时看到一块空地、还得自己重连，正是要修的那件事。
      */
-    private fun releaseSessionKeepingRemoteMode(reason: String, recovery: SessionRecoveryReason) {
+    private fun releaseSessionKeepingRemoteMode(reason: String) {
         connectionPreparing = false
         watchdogHandler.removeCallbacks(preparationWatchdog)
         releaseSessionKeyboard()
@@ -3038,7 +2922,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         //   放掉之后 `ensureRemoteRenderer()` 会重建渲染器 / 触摸控制器 / remoteKeySender
         //   （三者都在那里创建），所以不会有"清了没人重建"的问题。
         releaseRemoteRenderer()
-        pendingRecovery = recovery
+        resumePending = true
     }
 
     override fun onConnectionReplaced(reporter: RtcSession) = postUi {
@@ -3078,18 +2962,17 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                 stopReplacedSession()
                 return@postUi
             }
-            if (userWantsConnected && lastConnection != null &&
-                sessionConnectionSettingsStore.load().permitsRecovery(SessionRecoveryReason.UNEXPECTED_LOSS)) {
+            if (userWantsConnected && lastConnection != null) {
                 // ★★ 关键的一条：**不要把人踢回选择界面让他自己重连。**
                 //
                 // 会话死掉的原因绝大多数是"后台待久了"或"链路抖了一下"，两者都不需要用户介入。
                 // 之前的做法是拆掉界面、显示错误，用户回来看到的就是断开状态 —— 正是要修的。
                 app.diagnosticLog.append("lifecycle", "session failed: $message")
-                releaseSessionKeepingRemoteMode(message, SessionRecoveryReason.UNEXPECTED_LOSS)
+                releaseSessionKeepingRemoteMode(message)
                 if (wasInForeground) {
                     // 人已经在看着屏幕了，不必等下一次 onStart，立刻重连。
                     // （重试预算在 resumeConnectionNow 里判，超了它会自己收尾并报错。）
-                    pendingRecovery = null
+                    resumePending = false
                     resumeConnectionNow("会话失败：$message")
                 }
                 return@postUi
@@ -3109,20 +2992,13 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      *   ② **重试预算**。`autoResumeAttempts` 只在这个函数里递增 —— 预算只有一个来源，
      *      才不会出现"A 处加了 B 处忘了"这种漏算。
      */
-    private fun resumeConnectionNow(
-        reason: String,
-        recovery: SessionRecoveryReason = SessionRecoveryReason.UNEXPECTED_LOSS,
-    ) {
+    private fun resumeConnectionNow(reason: String) {
         if (takeoverDialog != null || takeoverCall != null) return
         if (session?.wasReplaced == true) {
             stopReplacedSession()
             return
         }
         val request = lastConnection ?: return
-        if (!sessionConnectionSettingsStore.load().permitsRecovery(recovery)) {
-            finishFailedSession("$reason，请手动重新连接")
-            return
-        }
         val generation = resumeRetryGeneration.get()
         val attempt = autoResumeAttempts.incrementAndGet()
         if (attempt > MAX_AUTO_RESUME_ATTEMPTS) {
@@ -3280,7 +3156,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         //   还能自己再试一轮；用户主动断开与"确实连不了"仍然彻底放弃。
         if (!keepIntent) {
             userWantsConnected = false
-            pendingRecovery = null
+            resumePending = false
             lastConnection = null
         } else {
             autoResumeAttempts.set(0)
@@ -3361,9 +3237,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         bindingHandler.removeCallbacks(bindingPoll)
         // 后台先留着，超过阈值再挂起 —— 用户要的是"长时间切后台才暂停"，短切一次不值一次重连。
         bindingHandler.removeCallbacks(suspendWhenBackgrounded)
-        sessionConnectionSettingsStore.load().suspendDelayMillis?.let { delay ->
-            bindingHandler.postDelayed(suspendWhenBackgrounded, delay)
-        }
+        bindingHandler.postDelayed(suspendWhenBackgrounded, BACKGROUND_SUSPEND_AFTER_MS)
         touchController?.cancel()
         if (session != null) {
             app.diagnosticLog.append(
@@ -3419,16 +3293,15 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         if (SessionResumePolicy.shouldResume(
                 userWantsConnected = userWantsConnected,
                 hasSavedRequest = lastConnection != null,
-                sessionDiedInBackground = pendingRecovery != null,
+                sessionDiedInBackground = resumePending,
                 sessionIsClosed = session?.isClosed == true,
                 sessionLooksStale = sessionLooksStale,
             )
         ) {
-            val recovery = pendingRecovery ?: SessionRecoveryReason.UNEXPECTED_LOSS
-            pendingRecovery = null
+            resumePending = false
             // `sessionLooksStale` 那条路下会话对象还在（只是已经没用了）；resumeConnectionNow
             // 会先把它收干净再重建。
-            resumeConnectionNow("回到前台", recovery)
+            resumeConnectionNow("回到前台")
         }
     }
 
@@ -5149,8 +5022,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             .toTypedArray()
         val checked = GestureSettings.SCROLL_STEPS.indexOf(current).coerceAtLeast(0)
         AlertDialog.Builder(this)
-            .setTitle(if (gestureSettingsStore.load().classicTrackpad && !directInputMode)
-                "滚轮速度（双指滚动）" else "滚轮速度（双指长按后拖动）")
+            .setTitle("滚轮速度（双指长按后拖动）")
             .setSingleChoiceItems(labels, checked) { dialog, which ->
                 val step = GestureSettings.SCROLL_STEPS[which]
                 // ★★ Must go through `copy`, not a fresh `GestureSettings(scrollStep = step)`:
@@ -5825,6 +5697,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private companion object {
+        const val BACKGROUND_SUSPEND_AFTER_MS = 45_000L
         // The on-screen keyboard's size is *not* configured here any more. It knows its own content,
         // the user's two sliders and the current orientation, and reports what it needs through
         // `preferredOverlayHeightPx()`; the knobs live in `KeyboardSettings`.

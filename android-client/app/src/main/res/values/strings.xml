@@ -14,10 +14,6 @@
     <string name="remote_session_active">远程桌面已连接</string>
     <string name="remote_session_background_hint">点按返回远程画面</string>
     <string name="paired_network_choices_hint">下次连接生效，仅新版配套主机的 CBR 模式支持。弱网优先可降低帧率；动态分辨率仅调整 AV1 视频，不改电脑桌面尺寸。</string>
-    <string name="limit_viewport_pan">限制画面平移范围</string>
-    <string name="limit_viewport_pan_hint">关闭时可自由移动画面。开启后，适应窗口或缩小时居中，放大后只能移到画面边缘。</string>
-    <string name="classic_trackpad_drag">经典触控板：双击拖动</string>
-    <string name="classic_trackpad_drag_hint">仅影响触控板。开启后，第二次点按不松手即可拖动，双指轻点右击；关闭后恢复原长按手势。</string>
     <string name="background_suspend_seconds">%1$d</string>
     <string name="background_suspend_range">切到后台后挂起的秒数（%1$d–%2$d 秒）</string>
     <string name="background_suspend_error">请输入 %1$d–%2$d 秒</string>

@@ -1,6 +1,5 @@
 package top.ozaoza.remoe.binding
 
-import java.io.IOException
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okio.Buffer
@@ -10,41 +9,6 @@ import top.ozaoza.remoe.signaling.isManagedConnectionReplacement
 
 class HostConnectionPolicyTest {
     private val site = "https://policy.invalid/tenant/".toHttpUrl()
-
-    @Test fun onlyExactKnownPolicyValuesExposeASetting() {
-        assertEquals(HostConnectionPolicy.PROTECT, HostConnectionPolicy.fromWire("protect"))
-        assertEquals(HostConnectionPolicy.REPLACE, HostConnectionPolicy.fromWire("replace"))
-        assertEquals(HostConnectionPolicy.TAKEOVER, HostConnectionPolicy.fromWire("takeover"))
-        listOf(null, false, 1, "", "REPLACE", " protect", "replace ", "unknown").forEach {
-            assertNull(HostConnectionPolicy.fromWire(it))
-        }
-    }
-
-    @Test fun confirmationOptionRequiresBothPolicyAndBooleanTrueCapability() {
-        val oldOptions = listOf(HostConnectionPolicy.PROTECT, HostConnectionPolicy.REPLACE)
-        assertTrue(managedHostPolicyOptions(null, true).isEmpty())
-        assertEquals(HostConnectionPolicy.entries, managedHostPolicyOptions(HostConnectionPolicy.PROTECT, supportsManagedTakeover(true)))
-        for (value in listOf(null, false, "true", 1)) {
-            assertFalse(supportsManagedTakeover(value))
-            assertEquals(oldOptions, managedHostPolicyOptions(HostConnectionPolicy.PROTECT, supportsManagedTakeover(value)))
-            assertEquals(oldOptions, managedHostPolicyOptions(HostConnectionPolicy.TAKEOVER, supportsManagedTakeover(value)))
-        }
-    }
-
-    @Test fun policyWriteSendsOnlyRequestedValueAndRequiresMatchingEcho() {
-        for (policy in HostConnectionPolicy.entries) {
-            val request = managedHostPolicyRequest(site, "host/例", "synthetic", policy)
-            assertEquals("POST", request.method)
-            assertEquals("/tenant/api/client/hosts/host%2F%E4%BE%8B/connection-policy", request.url.encodedPath)
-            assertEquals("Bearer synthetic", request.header("Authorization"))
-            assertEquals("""{"connectionPolicy":"${policy.wireValue}"}""", request.bodyText())
-            assertEquals(policy, policy.confirmedBy(policy.wireValue))
-            assertThrows(IOException::class.java) { policy.confirmedBy(null) }
-            for (other in HostConnectionPolicy.entries.filterNot { it == policy }) {
-                assertThrows(IOException::class.java) { policy.confirmedBy(other.wireValue) }
-            }
-        }
-    }
 
     @Test fun onlyFirstManualRequestMayReplaceAnExistingConnection() {
         for ((automatic, attempt) in listOf(false to 1, false to 2, true to 1, true to 3)) {

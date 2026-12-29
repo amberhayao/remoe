@@ -38,15 +38,15 @@ object AndroidKeyMapper {
     val RIGHT_ALT = WindowsKey(0x38, extended = true)
     val RIGHT_WIN = WindowsKey(0x5C, extended = true)
 
+    private val LETTER_BASE = intArrayOf(
+        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+        0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
+    )
+
     private val BY_KEYCODE: Map<Int, WindowsKey> = buildMap {
-        // Letters A..Z map to a contiguous run of scancodes starting at 0x10 Q.
-        val letters = intArrayOf(
-            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, // Q W E R T Y U I O P
-            0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,       // A S D F G H J K L
-            0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32,                   // Z X C V B N M
-        )
-        for (index in letters.indices) {
-            put(KeyEvent.KEYCODE_A + index, WindowsKey(letters[index]))
+        // Android key codes are A..Z, not in physical keyboard row order.
+        for (index in LETTER_BASE.indices) {
+            put(KeyEvent.KEYCODE_A + index, WindowsKey(LETTER_BASE[index]))
         }
 
         // Digits: KEYCODE_0 is physically the '0' key, whose scancode is 0x0B (after 9 = 0x0A).
@@ -101,11 +101,12 @@ object AndroidKeyMapper {
         put(KeyEvent.KEYCODE_INSERT, WindowsKey(0x52, extended = true))
         put(KeyEvent.KEYCODE_SYSRQ, WindowsKey(0x37, extended = true))   // PrintScreen
 
-        // Function keys F1..F12.
-        val functionKeys = intArrayOf(0x3B, 0x3C, 0x3D, 0x3E, 0x44, 0x57, 0x58, 0x64, 0x65, 0x66, 0x67, 0x68)
-        for (index in functionKeys.indices) {
-            put(KeyEvent.KEYCODE_F1 + index, WindowsKey(functionKeys[index]))
+        // F1..F10 are contiguous in Set-1, but F11 and F12 are not.
+        for (index in 0..9) {
+            put(KeyEvent.KEYCODE_F1 + index, WindowsKey(0x3B + index))
         }
+        put(KeyEvent.KEYCODE_F11, WindowsKey(0x57))
+        put(KeyEvent.KEYCODE_F12, WindowsKey(0x58))
 
         // Numeric keypad.
         val numpad = intArrayOf(0x52, 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49)
@@ -197,11 +198,6 @@ object AndroidKeyMapper {
             else -> null
         }
     }
-
-    private val LETTER_BASE = intArrayOf(
-        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
-        0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
-    )
 
     // Index 0..9 corresponds to '1'..'9','0' (the '0' key sits after '9' at 0x0B).
     private val DIGIT_BASE = intArrayOf(0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B)

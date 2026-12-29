@@ -108,7 +108,6 @@ class ViewportTransform {
 
     /** Margin that must stay on screen when panning freely; see [setKeepVisible]. */
     private var keepVisiblePx: Float = DEFAULT_KEEP_VISIBLE_PX
-    private var boundedPanEnabled = false
 
     /**
      * The box the picture is fitted into, in the same coordinates the touch layer receives.
@@ -288,11 +287,10 @@ class ViewportTransform {
         return translationX != beforeX || translationY != beforeY
     }
 
-    /** True when the picture has room to move under the active pan policy. */
+    /** Leave a reachable sliver, but allow intentional black edges. */
     fun canPan(): Boolean {
         if (!isReady) return false
-        val threshold = if (boundedPanEnabled) 0f else PAN_CONFIDENCE_BAND
-        return maxPanX() > threshold || maxPanY() > threshold
+        return maxPanX() > PAN_CONFIDENCE_BAND || maxPanY() > PAN_CONFIDENCE_BAND
     }
 
     /** How far the picture's centre may travel from the frame centre, per axis. */
@@ -302,22 +300,7 @@ class ViewportTransform {
 
     private fun panLimit(frameSize: Int, displayedSize: Float): Float {
         if (!isReady) return 0f
-        return if (boundedPanEnabled) {
-            // Use drawn pixels (contain-fit × user zoom), not the natural desktop size.
-            // At/below fit, stay centred even if rounding leaves a tiny apparent overflow.
-            if (scale <= 1f) 0f else max(0f, (displayedSize - frameSize) / 2f)
-        } else {
-            // Leave a reachable sliver; exposing black edges in this mode is intentional.
-            max(0f, (frameSize + displayedSize) / 2f - keepVisiblePx)
-        }
-    }
-
-    /** Changes the pan policy and re-clamps the current position without changing the zoom. */
-    internal fun setBoundedPan(enabled: Boolean): Boolean {
-        if (boundedPanEnabled == enabled) return false
-        boundedPanEnabled = enabled
-        clamp()
-        return true
+        return max(0f, (frameSize + displayedSize) / 2f - keepVisiblePx)
     }
 
     /**

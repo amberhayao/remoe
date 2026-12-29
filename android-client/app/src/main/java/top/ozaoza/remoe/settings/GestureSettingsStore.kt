@@ -32,10 +32,6 @@ data class GestureSettings(
      *   hard-coded mode.
      */
     val directInput: Boolean = DEFAULT_DIRECT_INPUT,
-    /** True = use second-tap hold to drag; false = the existing long-press trackpad profile. */
-    val classicTrackpad: Boolean = false,
-    /** True = keep viewport panning bounded; false = the existing free-panning policy. */
-    val boundedPan: Boolean = false,
 ) {
     init {
         require(scrollStep in MIN_SCROLL_STEP..MAX_SCROLL_STEP)
@@ -83,13 +79,12 @@ class GestureSettingsStore(context: Context) {
                 .getInt(KEY_SCROLL_STEP, GestureSettings.DEFAULT_SCROLL_STEP)
                 .coerceIn(GestureSettings.MIN_SCROLL_STEP, GestureSettings.MAX_SCROLL_STEP),
             // ★ `getBoolean` with a default is also what makes "never chosen" and "chosen false" the
-            //   same read when the explicit choice equals the default.
+            //   same read — the write below is the only thing that distinguishes them, and it always
+            //   writes both keys together, so there is no half-written state to interpret.
             directInput = preferences.getBoolean(
                 KEY_DIRECT_INPUT,
                 GestureSettings.DEFAULT_DIRECT_INPUT,
             ),
-            classicTrackpad = preferences.getBoolean(KEY_CLASSIC_TRACKPAD, false),
-            boundedPan = preferences.getBoolean(KEY_BOUNDED_PAN, false),
         )
     }.getOrDefault(GestureSettings())
 
@@ -97,8 +92,6 @@ class GestureSettingsStore(context: Context) {
         preferences.edit()
             .putInt(KEY_SCROLL_STEP, settings.scrollStep)
             .putBoolean(KEY_DIRECT_INPUT, settings.directInput)
-            .putBoolean(KEY_CLASSIC_TRACKPAD, settings.classicTrackpad)
-            .putBoolean(KEY_BOUNDED_PAN, settings.boundedPan)
             .apply()
     }
 
@@ -106,7 +99,5 @@ class GestureSettingsStore(context: Context) {
         const val PREFERENCES_NAME = "gesture_settings"
         const val KEY_SCROLL_STEP = "scroll_step"
         const val KEY_DIRECT_INPUT = "direct_input"
-        const val KEY_CLASSIC_TRACKPAD = "classic_trackpad"
-        const val KEY_BOUNDED_PAN = "bounded_pan"
     }
 }

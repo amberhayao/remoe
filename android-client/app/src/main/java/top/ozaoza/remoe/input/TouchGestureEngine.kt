@@ -80,16 +80,21 @@ class TouchGestureEngine(
      *  * [SINGLE] — undecided yet: a tap (left click), a long press, or a pointer move.
      *  * [HOLD]   — the long press already fired (and buzzed): the pointer moves, and a release right
      *    clicks. Mirrors `RemoteDirectTouchController`'s HOLD phase exactly.
-     *  * [LEFT_DRAG] — the left button is held after a long press and movement (custom profile),
-     *    or from the second touch of a double tap (classic profile).
+     *  * [LEFT_DRAG] — a long press that then travelled past the slop: ahead of the press, i.e. the
+     *    touch mode's "long press then drag" gesture.
+     *
+     * There used to be a [SCROLL] state here for "double tap then drag turns the wheel". It was
+     * removed: two taps never land on the same pixel, so the double tap itself was unreliable and the
+     * user asked for the wheel to move to a two-finger hold instead (see [MultiMode.SCROLL]).
      */
     private enum class Mode { IDLE, SINGLE, HOLD, LEFT_DRAG, MULTI }
 
     /**
      * What a two-finger gesture is doing.
      *
-     *  * [SCROLL] — in the custom profile, the fingers rested long enough to buzz, so from now on
-     *    their drag turns the wheel. It is decided *before* [PAN]/[PINCH] and takes priority over both.
+     *  * [SCROLL] — the fingers rested long enough to buzz without travelling, so from now on their
+     *    drag turns the wheel. This is the wheel gesture; it is decided *before* [PAN]/[PINCH] and
+     *    takes priority over both.
      *  * [PAN]    — the centre travelled: pan the local picture (or scroll, if the viewport refuses
      *    to pan because nothing overflows).
      *  * [PINCH]  — the spread changed: zoom the local picture.
@@ -109,9 +114,8 @@ class TouchGestureEngine(
     private var start = Point(0f, 0f)
     private var gestureDistance = 0f
     private var maximumPointers = 0
-    private var classicTrackpad = false
     private var lastTap: Tap? = null
-    private var pressedButton: InputType? = null
+    private var leftPressed = false
     private var longPressFired = false
 
     /** Where the long press landed; the drag only starts once the finger leaves this by the slop. */
@@ -127,7 +131,7 @@ class TouchGestureEngine(
      * that a hold recognised by *either* one buzzes exactly once.
      */
     private val longPressRunnable = Runnable {
-        if (!classicTrackpad && mode == Mode.SINGLE && gestureDistance < touchSlopPx) {
+        if (mode == Mode.SINGLE && gestureDistance < touchSlopPx) {
             longPressFired = true
             mode = Mode.HOLD
             holdAnchorX = firstPointerX
@@ -217,36 +221,32 @@ class TouchGestureEngine(
         require(doubleTapDistancePx > 0f)
     }
 
-    /** Returns true when the active touch stream was discarded for a different profile. */
-    internal fun setClassicTrackpad(enabled: Boolean): Boolean {
-        if (classicTrackpad == enabled) return false
-        cancel()
-        classicTrackpad = enabled
-        return true
-    }
-
     fun down(pointerId: Int, point: Point) {
+        releaseLeft()
         cancelMultiHold()
         resetGesture()
-        val previousTap = lastTap
-        lastTap = null
-        if (!releaseButton()) return
         setPointers(pointerId, point.x, point.y)
         primaryPointerId = pointerId
         startedAtMs = clockMs()
         start = point
         maximumPointers = 1
-        if (classicTrackpad && previousTap != null &&
+        longPressFired = false
+        mode = Mode.SINGLE
+        scheduleLongPress(longPressRunnable, LONG_PRESS_MS)
+        trace("down id=$pointerId at=(${point.x.toInt()},${point.y.toInt()}) -> SINGLE")
+        // The double tap is deliberately not tracked any more. It used to open the wheel gesture, but
+        // two taps never land on the same pixel, so recognising it was unreliable — the user asked for
+        // the wheel to move to a two-finger hold instead. `lastTap` now only tells `up()` whether a
+        // release is the second half of a double click, so a plain double tap still double clicks.
+        val previousTap = lastTap
+        lastTap = if (previousTap != null &&
             startedAtMs - previousTap.timeMs in 0 until DOUBLE_TAP_TIMEOUT_MS &&
             distance(previousTap.point, point) < doubleTapDistancePx
         ) {
-            if (!pressButton(InputType.MOUSE_LEFT)) return cancel()
-            mode = Mode.LEFT_DRAG
+            previousTap
         } else {
-            mode = Mode.SINGLE
-            if (!classicTrackpad) scheduleLongPress(longPressRunnable, LONG_PRESS_MS)
+            null
         }
-        trace("down id=$pointerId at=(${point.x.toInt()},${point.y.toInt()}) -> $mode")
     }
 
     fun pointerDown(activePointers: Map<Int, Point>) {
@@ -271,10 +271,9 @@ class TouchGestureEngine(
         secondY: Float,
         activeCount: Int,
     ) {
-        if (mode == Mode.IDLE) return
         setPointers(firstId, firstX, firstY, secondId, secondX, secondY, activeCount)
         if (pointerCount < 2) return
-        if (!releaseButton()) return discardGesture()
+        releaseLeft()
         lastTap = null
         mode = Mode.MULTI
         maximumPointers = maxOf(maximumPointers, activeCount)
@@ -303,7 +302,7 @@ class TouchGestureEngine(
         // actually are — a phantom jump that instantly blows past the slop and kills the hold.
         lastMultiX = multiStartCenterX
         lastMultiY = multiStartCenterY
-        if (!classicTrackpad) armMultiHold()
+        armMultiHold()
         trace(
             "pointerDown n=$activeCount ids=($firstId,$secondId) " +
                 "centre=(${multiStartCenterX.toInt()},${multiStartCenterY.toInt()}) " +
@@ -523,7 +522,7 @@ class TouchGestureEngine(
 
         // Lazy long-press promotion. The timer only supplies the buzz, so the state is decided here as
         // well: a finger held long enough without travelling is a hold even if no timer ever fired.
-        if (!classicTrackpad && mode == Mode.SINGLE && !longPressFired &&
+        if (mode == Mode.SINGLE && !longPressFired &&
             clockMs() - startedAtMs >= LONG_PRESS_MS && gestureDistance < touchSlopPx
         ) {
             longPressFired = true
@@ -537,7 +536,7 @@ class TouchGestureEngine(
             hypot(currentX - holdAnchorX, currentY - holdAnchorY) > touchSlopPx
         ) {
             // Past the slop from the anchor: this is the touch mode's "long press then drag" gesture.
-            if (!pressButton(InputType.MOUSE_LEFT)) return cancel()
+            pressLeft()
             mode = Mode.LEFT_DRAG
         }
         moveRelative(deltaX, deltaY)
@@ -581,7 +580,7 @@ class TouchGestureEngine(
             gestureDistance < tapDistancePx
         // A press held past the threshold without travelling is a hold even if no timer ran, so the
         // gesture never depends on the feedback timer firing.
-        if (!classicTrackpad && mode == Mode.SINGLE && !longPressFired &&
+        if (mode == Mode.SINGLE && !longPressFired &&
             now - startedAtMs >= LONG_PRESS_MS && gestureDistance < tapDistancePx
         ) {
             longPressFired = true
@@ -590,8 +589,8 @@ class TouchGestureEngine(
         }
         when (mode) {
             Mode.SINGLE -> if (isTap) {
-                val clicked = click(InputType.MOUSE_LEFT)
-                lastTap = if (classicTrackpad && clicked) Tap(now, start) else null
+                click(InputType.MOUSE_LEFT)
+                lastTap = Tap(now, start)
             } else {
                 lastTap = null
             }
@@ -601,7 +600,7 @@ class TouchGestureEngine(
                 lastTap = null
             }
             Mode.LEFT_DRAG -> {
-                releaseButton()
+                releaseLeft()
                 lastTap = null
             }
             Mode.MULTI -> {
@@ -626,11 +625,7 @@ class TouchGestureEngine(
     }
 
     fun cancel() {
-        releaseButton()
-        discardGesture()
-    }
-
-    private fun discardGesture() {
+        releaseLeft()
         cancelMultiHold()
         lastTap = null
         resetGesture()
@@ -649,23 +644,22 @@ class TouchGestureEngine(
         onPointerMoved(mouseX, mouseY)
     }
 
-    private fun pressButton(type: InputType): Boolean {
-        if (pressedButton != null || !emit(RemoteInputEvent(type))) return false
-        pressedButton = type
-        return true
+    private fun pressLeft() {
+        if (leftPressed) return
+        emit(RemoteInputEvent(InputType.MOUSE_LEFT))
+        leftPressed = true
     }
 
-    private fun releaseButton(): Boolean {
-        val type = pressedButton ?: return true
-        val release = RemoteInputEvent(type, flags = Protocol.INPUT_FLAG_RELEASE)
-        // Sending can fail while flushing a pending pointer move. Retry once, then keep the
-        // button pending so cancellation or the next DOWN can release it before any new press.
-        if (!emit(release) && !emit(release)) return false
-        pressedButton = null
-        return true
+    private fun releaseLeft() {
+        if (!leftPressed) return
+        emit(RemoteInputEvent(InputType.MOUSE_LEFT, flags = Protocol.INPUT_FLAG_RELEASE))
+        leftPressed = false
     }
 
-    private fun click(type: InputType): Boolean = pressButton(type) && releaseButton()
+    private fun click(type: InputType) {
+        emit(RemoteInputEvent(type))
+        emit(RemoteInputEvent(type, flags = Protocol.INPUT_FLAG_RELEASE))
+    }
 
     private fun moveRelative(deltaX: Float, deltaY: Float) {
         if (deltaX == 0f && deltaY == 0f) return
@@ -727,7 +721,7 @@ class TouchGestureEngine(
      * Deliberately a no-op once the pair has resolved into a pan/pinch — moving is not holding.
      */
     private fun promoteMultiHold(centerX: Float, centerY: Float, drift: Float = centreDrift) {
-        if (classicTrackpad || mode != Mode.MULTI || multiLongPressFired || multiMode != null) return
+        if (mode != Mode.MULTI || multiLongPressFired || multiMode != null) return
         if (multiScrollRejected) return
         if (pointerCount < 2) return
         if (clockMs() - multiStartedAtMs < WHEEL_HOLD_MS) return
