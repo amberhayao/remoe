@@ -13,7 +13,8 @@ struct VideoPreferences {
     bool operator==(const VideoPreferences&) const = default;
 };
 bool valid_video_preferences(const VideoPreferences& settings) noexcept;
-// Separate from account/direct-key storage. Missing/corrupt/unreadable data
+// Paired launcher storage only; never reads the original launcher settings.
+// Missing/corrupt/unreadable data
 // returns defaults. Optional settings errors must not prevent connecting.
 std::filesystem::path video_preferences_path();
 VideoPreferences load_video_preferences() noexcept;

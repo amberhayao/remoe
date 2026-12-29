@@ -121,7 +121,6 @@ private:
 
 class LowLatencyVideoGate {
 public:
-    [[nodiscard]] bool waiting_for_key_frame() const noexcept { return waiting_for_key_frame_; }
     struct Decision {
         std::optional<ReassembledVideoFrame> frame;
         bool request_key_frame = false;

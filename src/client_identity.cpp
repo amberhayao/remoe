@@ -1,5 +1,8 @@
 #include "client_identity.h"
+
+#if REMOE_ENABLE_PAIRED_DIRECT
 #include "direct_connection.h"
+#endif
 
 #include <windows.h>
 #include <dpapi.h>
@@ -52,6 +55,7 @@ std::string read_text(const std::vector<std::uint8_t>& bytes, std::size_t& offse
     return result;
 }
 
+#if REMOE_ENABLE_PAIRED_DIRECT
 // Separate from account identity: forgetting a direct PSK never logs out the account.
 std::filesystem::path direct_profile_path() {
     return identity_path().parent_path() / L"client-direct.bin";
@@ -67,6 +71,7 @@ struct ProtectedBlob {
     }
 };
 constexpr std::uint32_t kDirectProfileMagic = 0x3152444D; // MDR1
+#endif
 
 }  // namespace
 
@@ -129,6 +134,7 @@ void delete_client_identity() noexcept {
     try { DeleteFileW(identity_path().c_str()); } catch (...) {}
 }
 
+#if REMOE_ENABLE_PAIRED_DIRECT
 std::optional<DirectClientProfile> load_direct_client_profile() {
     try {
         std::ifstream file(direct_profile_path(), std::ios::binary | std::ios::ate);
@@ -207,5 +213,6 @@ void delete_direct_client_profile() {
         }
     }
 }
+#endif
 
 }  // namespace remoe

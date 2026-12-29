@@ -23,7 +23,7 @@ struct State{
     remoe::LowLatencyVideoGate gate;
     remoe::VideoRecoveryWatchdog watchdog;
     std::weak_ptr<remoe::WebRtcTransport> host;
-    bool initial=false,recovered=false;
+    bool initial=false,recovered=false,waiting=false;
     int requests=0;
 };
 }
@@ -44,15 +44,17 @@ int main(){try{
         // packets or user input follow the gap until the third request arrives.
         if(host)(void)host->send_video_binary(chunk(100,true));
     };
-    auto host_future=std::async(std::launch::async,[&]{return listener.accept(key,std::move(host_callbacks),[&]{return stop.load();});});
+    auto host_future=std::async(std::launch::async,[&]{return listener.accept(key,std::move(host_callbacks),[&]{return stop.load();},{remoe::WebRtcTransport::VideoCodec::Av1});});
     remoe::WebRtcTransport::Callbacks client_callbacks;
     client_callbacks.on_video_binary=[state](std::vector<std::uint8_t> bytes){
         std::lock_guard lock(state->mutex);state->watchdog.packet_received();
         auto result=state->assembler.consume(bytes);
         auto decision=state->gate.evaluate(std::move(result.frame),result.loss_detected);
+        if (decision.request_key_frame) state->waiting = true;
+        if (decision.frame && decision.frame->key_frame) state->waiting = false;
         if(decision.frame){state->watchdog.frame_queued();if(decision.frame->frame_number==0)state->initial=true;if(decision.frame->frame_number==100)state->recovered=true;}
     };
-    auto client=remoe::connect_direct("127.0.0.1",port,key,std::move(client_callbacks),10s);
+    auto client=remoe::connect_direct("127.0.0.1",port,key,std::move(client_callbacks),10s,{remoe::WebRtcTransport::VideoCodec::Av1});
     std::shared_ptr<remoe::WebRtcTransport> host(host_future.get());
     {std::lock_guard lock(state->mutex);state->host=host;}
     require(host->send_video_binary(chunk(0,true)),"Initial key send failed");
@@ -63,7 +65,13 @@ int main(){try{
     bool recovered=false;
     while(std::chrono::steady_clock::now()<deadline){
         bool request=false;
-        {std::lock_guard lock(state->mutex);recovered=state->recovered;if(!recovered&&state->watchdog.needs_recovery(state->gate.waiting_for_key_frame()))request=state->watchdog.reserve_request();}
+        {
+            std::lock_guard lock(state->mutex);
+            recovered = state->recovered;
+            const auto now = remoe::VideoRecoveryWatchdog::Clock::now();
+            const auto reason = state->watchdog.timer_reason(state->waiting, now);
+            if (!recovered) request = state->watchdog.reserve_request(reason, now);
+        }
         if(recovered)break;
         if(request){remoe::protocol::InputEvent event;event.type=remoe::protocol::InputType::RequestKeyFrame;require(client->send_binary({reinterpret_cast<const std::uint8_t*>(&event),sizeof(event)}),"Recovery request send failed");}
         std::this_thread::sleep_for(20ms);

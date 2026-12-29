@@ -1,9 +1,7 @@
 #pragma once
 
-#include "video_codec.h"
+#include "video_encoder.h"
 
-#include "opus_bitrate.h"
-#include "session_extension.h"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +31,17 @@ public:
         Answerer,
     };
 
+    /**
+     * ★ The same enum the encoders use — deliberately **not** a second one.
+     *
+     * This used to be a private `{ H264, AV1 }`. Stage 4 of the codec-negotiation work extended
+     * `remoe::VideoCodec` to H265 but left this copy at two values, so the transport had no way to
+     * name HEVC: a negotiated H265 fell through to the AV1 packetizer, and the client got healthy
+     * RTP carrying HEVC bytes, a healthy session, and a black screen with no error (2026-09-28).
+     *
+     * Two enums for one concept is the defect, not the missing `case`. Merging them means a new
+     * codec cannot be added to negotiation without the transport seeing it too.
+     */
     using VideoCodec = remoe::VideoCodec;
 
     enum class VideoDirection {
@@ -74,17 +83,35 @@ public:
         bool enable_video_data_channel = false;
         std::string video_data_channel_label = "remoe-video";
         VideoDirection video_direction = VideoDirection::Disabled;
-        VideoCodec video_codec = VideoCodec::H264;
-        std::optional<std::vector<VideoCodec>> video_codecs;
-        // Optional host-to-client Opus RTP track, independent of video.
-        VideoDirection audio_direction = VideoDirection::Disabled;
-        std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate;
+        /**
+         * The codecs this side is willing to use, **in preference order** (AV1 → H265 → H264).
+         *
+         * ★ A list rather than "the codec", because the codec is decided by negotiation and the
+         * host only learns what the peer accepts from the peer's offer. Naming a single codec here
+         * was a compile-time constant, which is how selecting HEVC on the client still put AV1 on
+         * the wire.
+         *
+         * - **Answerer (host sending video):** the transport picks the first entry that the peer
+         *   actually offered, so the codec on the wire is always one the peer said it can decode,
+         *   and never one this build cannot encode.
+         * - **Offerer:** the first entry is the codec declared in the offer, and likewise the codec
+         *   the receiver expects.
+         *
+         * Empty is treated as "no video codec"; prefer setting it explicitly.
+         */
+        std::vector<VideoCodec> video_codecs = {VideoCodec::Av1};
         // Only explicit stun: URLs are accepted; TURN is intentionally disabled.
         std::vector<std::string> ice_servers;
         std::optional<std::string> bind_address;
         std::uint16_t port_range_begin = 1024;
         std::uint16_t port_range_end = 65535;
         bool enable_ice_tcp = false;
+        // Local per-session permission; the peer must also offer recvonly Opus.
+        bool allow_system_audio_send = false;
+        // Answerer only. Leave disabled for the generic byte transport.
+        bool paired_control = false;
+        // Permission for RFIL and its separate SDP marker; never enables file I/O.
+        bool paired_file = false;
     };
 
     struct LocalDescription {
@@ -138,11 +165,6 @@ public:
         std::function<void(GatheringState)> on_gathering_state_changed;
         std::function<void()> on_open;
         std::function<void()> on_video_open;
-        // Startup policy for answerers; no effect on an offerer.
-        bool allow_system_audio_send = true;
-        std::function<void()> on_audio_open;
-        // Complete 20 ms Opus packets; timestamp is the raw 48 kHz RTP clock.
-        std::function<void(std::vector<std::uint8_t>, std::uint32_t)> on_audio_frame;
         std::function<void()> on_video_data_open;
         std::function<void()> on_closed;
         std::function<void(std::string)> on_text;
@@ -154,6 +176,10 @@ public:
         // the 90 kHz RTP clock.
         std::function<void(std::vector<std::uint8_t>, std::uint64_t timestamp_us,
                            bool key_frame)> on_video_frame;
+        // Offered only by native clients; never derive optional modes from the host address.
+        std::function<void(std::string_view)> on_remote_answer;
+        std::function<void(std::vector<std::uint8_t>, std::uint32_t)> on_audio_frame;
+        std::uint32_t receive_audio_bitrate_bps = 0;
 #endif
         // Raised for RTCP PLI/FIR feedback received by a sending track.
         std::function<void()> on_video_keyframe_requested;
@@ -168,8 +194,11 @@ public:
         std::function<void(std::string)> on_diagnostic;
 #endif
         std::function<void(std::string)> on_error;
-        // Only a host with installed on_binary handlers may answer these offers.
-        std::vector<SessionExtension> control_extensions;
+        // Local bootstrap input, not a received signal or protocol capability.
+        bool allow_system_audio_send = false;
+        // Local bootstrap inputs; copied into the answerer Configuration.
+        bool paired_control = false;
+        bool paired_file = false;
     };
 
     WebRtcTransport(Configuration configuration, Callbacks callbacks);
@@ -185,28 +214,32 @@ public:
     void start();
 
     void set_remote_description(std::string_view sdp, std::string_view type);
-    [[nodiscard]] VideoCodec negotiated_video_codec() const noexcept;
     void add_remote_candidate(std::string_view candidate, std::string_view mid);
 
     // Returns true when the message was accepted. libdatachannel may queue it
     // internally for SCTP backpressure; that is still considered success.
     [[nodiscard]] bool send_text(std::string_view message) noexcept;
     [[nodiscard]] bool send_binary(std::span<const std::uint8_t> message) noexcept;
-    [[nodiscard]] bool send_stream_status(std::uint32_t media_bitrate_bps,
-                                          std::uint64_t pacing_bitrate_bps,
-                                          std::uint32_t encode_time_us = 0) noexcept;
     [[nodiscard]] bool send_video_binary(std::span<const std::uint8_t> message) noexcept;
-    [[nodiscard]] bool send_audio_frame(std::span<const std::uint8_t> packet,
-                                         std::uint64_t timestamp_us) noexcept;
-    [[nodiscard]] bool is_audio_open() const noexcept;
+    // SDP agreement is known before the optional SCTP repair channel opens.
+    [[nodiscard]] bool video_repair_negotiated() const noexcept;
+    // Only an open repair channel can carry feedback or permit an AV1 resize.
     [[nodiscard]] bool has_video_repair() const noexcept;
-    [[nodiscard]] bool has_stream_status_v12() const noexcept;
-    [[nodiscard]] bool supports_extension(SessionExtension extension) const noexcept;
-    // Selected maxaveragebitrate from SDP (0 if no accepted Opus track).
-    [[nodiscard]] std::uint32_t audio_bitrate_bps() const noexcept;
+    // First valid control Config: version 0 before lock, 11 or 12 afterwards.
+    // Flags are unmasked from that Config; local permissions remain separate.
+    [[nodiscard]] std::uint16_t paired_version() const noexcept;
+    [[nodiscard]] std::uint32_t paired_client_flags() const noexcept;
     // Sends one complete encoded access unit through the configured RTP
     // packetizer. The timestamp is expressed in the caller's monotonic epoch.
     [[nodiscard]] bool send_video_frame(std::span<const std::uint8_t> frame,
+                                        std::uint64_t timestamp_us) noexcept;
+    // Optional host-only Opus media route; failure never aborts video/control.
+    [[nodiscard]] std::uint32_t audio_send_bitrate_bps() const noexcept;
+#if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
+    [[nodiscard]] std::uint32_t audio_receive_bitrate_bps() const noexcept;
+#endif
+    [[nodiscard]] bool is_audio_open() const noexcept;
+    [[nodiscard]] bool send_audio_frame(std::span<const std::uint8_t> packet,
                                         std::uint64_t timestamp_us) noexcept;
     // Installs the sender-side RTP pacer before the first video frame. The
     // supplied rate is the actual wire pacing rate, not the encoder target.
@@ -228,6 +261,14 @@ public:
     [[nodiscard]] std::size_t video_buffered_amount() const noexcept;
     [[nodiscard]] bool is_video_open() const noexcept;
     [[nodiscard]] bool is_video_data_open() const noexcept;
+    /**
+     * The codec the video track actually settled on, as picked from the peer's offer.
+     *
+     * ★ Callers must use this — not the preference list, and not a compile-time constant — for the
+     * encoder and for `StreamHeader.codec`. The client trusts `StreamHeader` over the SDP, so a
+     * disagreement between the two is a black screen rather than an error.
+     */
+    [[nodiscard]] VideoCodec negotiated_video_codec() const noexcept;
     [[nodiscard]] Statistics statistics() const;
 
 private:

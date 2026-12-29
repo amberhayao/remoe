@@ -44,8 +44,6 @@ input:focus, select:focus { outline: 2px solid #49dcaf; outline-offset: 1px; }
 .help { margin: 8px 0 18px; font-size: 12px; }
 .settings { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
 .actions { display: flex; gap: 10px; margin-top: 20px; }
-.receive-audio { display: inline-flex; align-items: center; gap: 8px; margin-top: 14px; }
-.receive-audio input { width: auto; margin: 0; }
 button {
   border: 0;
   border-radius: 9px;
@@ -86,8 +84,6 @@ button:disabled { opacity: .45; cursor: default; }
   border-radius: 13px;
   background: rgba(15, 20, 27, .88);
 }
-.host-takeover { grid-column: 1 / -1; }
-.host-takeover p { margin: 0 0 10px; }
 .presence { width: 9px; height: 9px; border-radius: 50%; background: #566170; }
 .presence.online { background: #49dcaf; box-shadow: 0 0 14px rgba(73, 220, 175, .6); }
 .host-copy { display: grid; gap: 4px; min-width: 0; }

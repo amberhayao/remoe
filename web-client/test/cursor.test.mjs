@@ -14,7 +14,7 @@ test('removes the hidden inline style when capturing again', async () => {
       status: '', statusError: false, performanceStats: {},
       fileBusy: false, fileStatus: '', fileName: '', fileUrl: '',
       touchMode: 'trackpad', activeModifiers: [], orientationLocked: false,
-      wakeLockEnabled: false, viewportZoom: 1,
+      wakeLockEnabled: false, viewportZoom: 1, pairedText: false,
     }),
   });
   app.mount(root);

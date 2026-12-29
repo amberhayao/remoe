@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
                 std::move(host_callbacks), 15s, {}, [&] {
                     host_registered = true;
                     received.notify_all();
-                }, remoe::WebRtcTransport::VideoCodec::H264);
+                }, {remoe::WebRtcTransport::VideoCodec::H264});
         });
         {
             std::unique_lock lock(mutex);
@@ -116,7 +116,7 @@ int main(int argc, char** argv) {
             return remoe::establish_webrtc_over_websocket(
                 remoe::WebRtcTransport::Role::Offerer, invite,
                 std::move(client_callbacks), 15s, {}, {},
-                remoe::WebRtcTransport::VideoCodec::H264);
+                {remoe::WebRtcTransport::VideoCodec::H264});
         });
 
         auto host = host_future.get();

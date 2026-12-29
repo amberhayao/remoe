@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <utility>
 #include <vector>
 namespace remoe {
 // Caller serializes access. Bounded to 120 ms. Signed timestamp deltas support

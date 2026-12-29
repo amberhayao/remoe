@@ -29,20 +29,27 @@ void check_hr(HRESULT hr, const char* operation) {
     }
 }
 
-Microsoft::WRL::ComPtr<ID3D11Device> create_video_device(IDXGIAdapter1* adapter) {
-    constexpr D3D_FEATURE_LEVEL levels[] = {
-        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
-    };
-    Microsoft::WRL::ComPtr<ID3D11Device> device;
-    if (FAILED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                                levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-                                &device, nullptr, nullptr))) return {};
-    UINT support = 0;
-    if (FAILED(device->CheckFormatSupport(DXGI_FORMAT_NV12, &support)) ||
-        !(support & D3D11_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT)) return {};
-    return device;
+// Prefers the Intel adapter, but NOT as a hard requirement.
+//
+// The original client could not live without this: its only decoder was Intel oneVPL, whose
+// D3D11 textures belong to the Intel device, so the window had to be created on that same
+// device. On a machine with an NVIDIA card and no Intel adapter this threw, the session died
+// with "no Intel graphics adapter was found", and the real cause was misread for a long time
+// as a decoder problem. NvDecoder decodes into host memory and uploads into a texture we
+// create ourselves, so for it any adapter works — hence "nullptr means let the caller use the
+// system default".
+Microsoft::WRL::ComPtr<IDXGIAdapter1> find_intel_adapter(IDXGIFactory2* factory) {
+    for (UINT index = 0;; ++index) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        if (factory->EnumAdapters1(index, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        DXGI_ADAPTER_DESC1 description{};
+        check_hr(adapter->GetDesc1(&description), "IDXGIAdapter1::GetDesc1");
+        if (description.VendorId == 0x8086 &&
+            (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+            return adapter;
+        }
+    }
+    return nullptr; // no Intel adapter; the caller falls back to the default one
 }
 
 RECT fitted_video_rectangle(std::uint32_t input_width, std::uint32_t input_height,
@@ -67,9 +74,8 @@ RECT fitted_video_rectangle(std::uint32_t input_width, std::uint32_t input_heigh
 
 } // namespace
 
-VideoWindow::VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_network,
-                         VideoCodec codec, ID3D11Device* device)
-    : weak_network_(weak_network), codec_(codec), device_(device) {
+VideoWindow::VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_network)
+    : weak_network_(weak_network) {
     video_width_ = width;
     video_height_ = height;
     HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -101,21 +107,25 @@ VideoWindow::VideoWindow(std::uint32_t width, std::uint32_t height, bool weak_ne
         throw std::runtime_error("failed to disable input methods for the remote window");
     }
 
-    try {
-        create_device_and_swapchain(width, height);
-    } catch (...) {
-        DestroyWindow(window_);
-        window_ = nullptr;
-        throw;
-    }
-    if (weak_network_) refresh_title();
+    create_device_and_swapchain(width, height);
     ShowWindow(window_, SW_SHOWMAXIMIZED);
     UpdateWindow(window_);
+    // ★ Take the keyboard focus on appearance. Keyboard messages only reach the FOCUSED
+    // window, and this one is created maximized without any activation guarantee — so
+    // "I pressed a key and nothing happened" was, at least partly, a focus problem waiting
+    // to happen (clicking the picture did focus it, via WM_LBUTTONDOWN, but nothing said so).
+    SetForegroundWindow(window_);
+    SetFocus(window_);
     SetTimer(window_, kTitleTimer, 1000, nullptr);
 }
 
 VideoWindow::~VideoWindow() {
     running_ = false;
+    // The pointer must never be left hidden: capture pairs ShowCursor(FALSE) with a restore.
+    if (mouse_captured_.exchange(false)) {
+        ReleaseCapture();
+        ShowCursor(TRUE);
+    }
     if (frame_latency_waitable_) {
         CloseHandle(frame_latency_waitable_);
         frame_latency_waitable_ = nullptr;
@@ -123,36 +133,26 @@ VideoWindow::~VideoWindow() {
     if (window_ && IsWindow(window_)) DestroyWindow(window_);
 }
 
-Microsoft::WRL::ComPtr<ID3D11Device> VideoWindow::create_render_device() {
+void VideoWindow::create_device_and_swapchain(std::uint32_t width, std::uint32_t height) {
     Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
     check_hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
-    // Keep the Intel path for oneVPL where possible. CPU-backed NVDEC/MFT output
-    // can also be uploaded on a non-Intel rendering adapter.
-    for (const bool intel : {true, false}) {
-        for (UINT index = 0;; ++index) {
-            Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-            const HRESULT result = factory->EnumAdapters1(index, &adapter);
-            if (result == DXGI_ERROR_NOT_FOUND) break;
-            check_hr(result, "IDXGIFactory2::EnumAdapters1");
-            DXGI_ADAPTER_DESC1 description{};
-            check_hr(adapter->GetDesc1(&description), "IDXGIAdapter1::GetDesc1");
-            if ((description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
-                ((description.VendorId == 0x8086) != intel)) continue;
-            if (auto device = create_video_device(adapter.Get())) return device;
-        }
-    }
-    throw VideoAdapterNotFound();
-}
+    // ★ Intel first (identical behaviour on an Intel machine), otherwise the system default.
+    // `ADAPTER_FLAG_NONE`-style null adapter + D3D_DRIVER_TYPE_UNKNOWN is only valid when an
+    // adapter is supplied, so the driver type has to follow the same branch.
+    const auto adapter = find_intel_adapter(factory.Get());
 
-void VideoWindow::create_device_and_swapchain(std::uint32_t width, std::uint32_t height) {
-    if (!device_) device_ = create_render_device();
-    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
-    check_hr(device_.As(&dxgi_device), "Query IDXGIDevice");
-    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-    check_hr(dxgi_device->GetAdapter(&adapter), "IDXGIDevice::GetAdapter");
-    Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
-    check_hr(adapter->GetParent(IID_PPV_ARGS(&factory)), "IDXGIAdapter::GetParent");
-    device_->GetImmediateContext(&context_);
+    constexpr D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
+    };
+    D3D_FEATURE_LEVEL selected{};
+    check_hr(D3D11CreateDevice(adapter.Get(),
+                               adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+                               nullptr,
+                               D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                               levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                               &device_, &selected, &context_),
+             adapter ? "D3D11CreateDevice(Intel)" : "D3D11CreateDevice(default adapter)");
 
     Microsoft::WRL::ComPtr<ID3D10Multithread> multithread;
     if (SUCCEEDED(context_.As(&multithread))) multithread->SetMultithreadProtected(TRUE);
@@ -244,7 +244,7 @@ bool VideoWindow::present(ID3D11Texture2D* texture, std::uint32_t width, std::ui
     if (!GetClientRect(window_, &client)) return false;
     const auto output_width = static_cast<std::uint32_t>((std::max)(client.right - client.left, 0L));
     const auto output_height = static_cast<std::uint32_t>((std::max)(client.bottom - client.top, 0L));
-    // Do not consume a readiness signal when there is nothing to present to.
+    // Do not consume a readiness signal while the window cannot be drawn.
     if (output_width == 0 || output_height == 0 || IsIconic(window_)) return false;
     if (!presentation_gate_.ready()) {
         const DWORD wait_result = WaitForSingleObject(frame_latency_waitable_, 1);
@@ -290,8 +290,6 @@ bool VideoWindow::present(ID3D11Texture2D* texture, std::uint32_t width, std::ui
     // The waitable object keeps one VSync-paced frame in flight. DO_NOT_WAIT is
     // a final guard against DXGI turning a transiently busy queue into latency.
     const HRESULT result = swapchain_->Present(1, DXGI_PRESENT_DO_NOT_WAIT);
-    // A busy or occluded Present has not displayed a frame. Retain readiness
-    // so the next decoded frame can retry without waiting for another signal.
     presentation_gate_.completed(result == S_OK);
     if (result == DXGI_ERROR_WAS_STILL_DRAWING || result == DXGI_STATUS_OCCLUDED) return false;
     check_hr(result, "IDXGISwapChain::Present");
@@ -301,17 +299,10 @@ bool VideoWindow::present(ID3D11Texture2D* texture, std::uint32_t width, std::ui
 int VideoWindow::message_loop() {
     MSG message{};
     int exit_code = 0;
-    loop_exit_reason_ = "window closed/stopped";
     while (running_) {
         const int result = GetMessageW(&message, nullptr, 0, 0);
-        if (result == 0) {
-            loop_exit_reason_ = "thread WM_QUIT";
-            exit_code = static_cast<int>(message.wParam);
-            break;
-        }
-        if (result < 0) {
-            loop_exit_reason_ = "GetMessageW failed";
-            exit_code = 1;
+        if (result <= 0) {
+            exit_code = result == 0 ? static_cast<int>(message.wParam) : 1;
             break;
         }
         TranslateMessage(&message);
@@ -322,8 +313,7 @@ int VideoWindow::message_loop() {
 }
 
 void VideoWindow::request_close() noexcept {
-    // Let the owner thread consume WM_CLOSE and destroy this window before the
-    // session loop ends. Pre-clearing running_ skips pumping that close message.
+    // The owner thread must dispatch WM_CLOSE before leaving its message loop.
     if (window_) PostMessageW(window_, WM_CLOSE, 0, 0);
 }
 
@@ -337,35 +327,35 @@ void VideoWindow::notify_first_frame() noexcept {
 
 void VideoWindow::detach_session() noexcept {
     input_callback_ = {};
-    download_callback_ = {};
+    clear_download();
     pressed_keys_.clear();
     pressed_buttons_.clear();
+    disable_mouse_capture();
     if (GetCapture() == window_) ReleaseCapture();
 }
 
 bool VideoWindow::wait_for_reconnect(DWORD milliseconds) {
     const auto deadline = GetTickCount64() + milliseconds;
     while (reconnect_requested_) {
-        MSG msg{};
-        while (reconnect_requested_ && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) {
+        MSG message{};
+        while (reconnect_requested_ && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_QUIT) {
                 reconnect_requested_ = false;
                 return false;
             }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
         }
         const auto now = GetTickCount64();
         if (!reconnect_requested_ || now >= deadline) break;
         if (MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(deadline - now),
-                                        QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED)
+                                         QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED)
             throw std::runtime_error("Failed to process messages during reconnect");
     }
     return reconnect_requested_;
 }
 
-void VideoWindow::resume_playback(VideoCodec codec) {
-    codec_ = codec;
+void VideoWindow::resume_playback() {
     reconnect_requested_ = false;
     waiting_for_frame_ = true;
     input_sequence_ = 0;
@@ -381,7 +371,7 @@ void VideoWindow::set_input_callback(
 }
 
 bool VideoWindow::send_input(protocol::InputEvent event) {
-    if (!input_callback_ || !running_) return false;
+    if (!input_callback_ || !running_ || waiting_for_frame_) return false;
     event.sequence = input_sequence_++;
     if (input_callback_(event)) return true;
     request_close();
@@ -422,6 +412,58 @@ void VideoWindow::send_mouse_button(protocol::InputType type, bool release) {
     send_input(event);
 }
 
+// ★ Raw Input, not WM_MOUSEMOVE — and that choice IS the fix for a crash.
+//
+// The first version measured the delta between the cursor and the centre of the picture, then
+// called SetCursorPos to put the cursor back. SetCursorPos re-enters WM_MOUSEMOVE, and the guard
+// ("is it exactly the centre?") is defeated by one pixel of DPI/rounding error: the re-entrant
+// message then looks like genuine motion, the two calls ping-pong, and the stack overflows. That
+// is the crash that shipped.
+//
+// Raw Input reports the hardware's RELATIVE deltas directly — which is also exactly what a 3D
+// game reads. No cursor parking, no re-entrancy, no rounding assumptions. The system pointer is
+// simply hidden for the duration.
+void VideoWindow::set_raw_mouse_capture(bool enabled) {
+    RAWINPUTDEVICE device{};
+    device.usUsagePage = 0x01; // Generic Desktop Controls
+    device.usUsage = 0x02;     // Mouse
+    // A null target plus RIDEV_REMOVE unregisters; otherwise this window is the target, so
+    // deltas arrive only while it is the foreground window.
+    device.dwFlags = enabled ? 0u : RIDEV_REMOVE;
+    device.hwndTarget = enabled ? window_ : nullptr;
+    RegisterRawInputDevices(&device, 1, sizeof(device));
+}
+
+void VideoWindow::enable_mouse_capture() {
+    if (mouse_captured_.exchange(true)) return;
+    SetCapture(window_);
+    ShowCursor(FALSE);
+    set_raw_mouse_capture(true);
+    refresh_title();
+}
+
+void VideoWindow::disable_mouse_capture() {
+    if (!mouse_captured_.exchange(false)) return;
+    set_raw_mouse_capture(false);
+    ReleaseCapture();
+    ShowCursor(TRUE); // must be paired with the ShowCursor(FALSE) above
+    refresh_title();
+}
+
+void VideoWindow::toggle_mouse_capture() {
+    if (mouse_captured_) disable_mouse_capture();
+    else enable_mouse_capture();
+}
+
+bool VideoWindow::send_relative_delta(int dx, int dy) {
+    if (dx == 0 && dy == 0) return true;
+    protocol::InputEvent event;
+    event.type = protocol::InputType::MouseMoveRelative;
+    event.value1 = dx;
+    event.value2 = dy;
+    return send_input(event);
+}
+
 void VideoWindow::send_keyboard(LPARAM key_data, bool release) {
     const std::uint32_t scan_code = (static_cast<std::uint32_t>(key_data) >> 16) & 0xFFu;
     if (scan_code == 0) return;
@@ -431,6 +473,11 @@ void VideoWindow::send_keyboard(LPARAM key_data, bool release) {
     event.type = protocol::InputType::Keyboard;
     event.value1 = static_cast<std::int32_t>(scan_code);
     if (extended) event.flags |= protocol::kInputExtendedKey;
+    // Counted so the title bar can show that this side really did see the key press: it is
+    // the only observable that separates "never received" from "received but not injected".
+    ++keyboard_events_;
+    last_key_scan_ = scan_code;
+    last_key_release_ = release;
     if (release) {
         event.flags |= protocol::kInputRelease;
         pressed_keys_.erase(key);
@@ -463,69 +510,95 @@ void VideoWindow::update_transfer_statistics(double video_mbps,
     network_mb_per_second_ = network_mb_per_second;
 }
 
+void VideoWindow::set_codec_name(std::wstring name) {
+    codec_name_ = std::move(name);
+    refresh_title();
+}
+
 void VideoWindow::set_download_callback(std::function<std::wstring(HWND, bool)> callback) {
-    if (GetMenu(window_)) {
-        download_callback_ = std::move(callback);
+    if (!callback) {
+        clear_download();
         return;
     }
-    const HMENU menu = CreateMenu();
-    if (!menu || !AppendMenuW(menu, MF_STRING, kDownload, L"从服务端下载文件…") || !SetMenu(window_, menu)) {
-        if (menu) DestroyMenu(menu);
-        throw std::runtime_error("Failed to create file download menu");
+    if (!download_menu_) {
+        const HMENU menu = CreateMenu();
+        if (!menu || !AppendMenuW(menu, MF_STRING, kDownload, L"从服务端下载文件…") ||
+            !SetMenu(window_, menu)) {
+            if (menu) DestroyMenu(menu);
+            throw std::runtime_error("Failed to create file download menu");
+        }
+        download_menu_ = menu;
+        DrawMenuBar(window_);
     }
     download_callback_ = std::move(callback);
-    DrawMenuBar(window_);
+}
+
+void VideoWindow::clear_download() noexcept {
+    download_callback_ = {};
+    download_label_.clear();
+    if (!download_menu_) return;
+    if (window_ && GetMenu(window_) == download_menu_) {
+        if (!SetMenu(window_, nullptr)) return;
+        DrawMenuBar(window_);
+    }
+    DestroyMenu(std::exchange(download_menu_, nullptr));
 }
 
 void VideoWindow::refresh_download(bool clicked) {
-    if (!download_callback_ || !running_ || waiting_for_frame_) return;
+    if (!download_callback_ || !download_menu_ || !running_ || waiting_for_frame_) return;
     if (clicked) release_local_inputs();
-    auto label = download_callback_(window_, clicked);
-    if (running_ && label != download_label_) {
+    // A local save dialog pumps messages. Retain the callable if reconnect clears it.
+    const auto callback = download_callback_;
+    auto label = callback(window_, clicked);
+    if (running_ && download_menu_ && label != download_label_) {
         download_label_ = std::move(label);
-        ModifyMenuW(GetMenu(window_), kDownload, MF_BYCOMMAND | MF_STRING, kDownload, download_label_.c_str());
+        ModifyMenuW(download_menu_, kDownload, MF_BYCOMMAND | MF_STRING, kDownload, download_label_.c_str());
         DrawMenuBar(window_);
     }
 }
 
+void VideoWindow::update_weak_network_status(bool rtp_received, std::uint32_t host_target_bps,
+                                             bool target_changed) noexcept {
+    host_target_bps_ = host_target_bps;
+    host_target_changed_ = target_changed;
+    rtp_received_ = rtp_received;
+}
+
 void VideoWindow::refresh_title() noexcept {
     if (!running_ || !window_ || waiting_for_frame_) return;
-    const wchar_t* codec = codec_ == VideoCodec::H265 ? L"H.265" : codec_ == VideoCodec::H264 ? L"H.264" : L"AV1";
     wchar_t mode[144]{};
     if (weak_network_) {
         const auto target_bps = host_target_bps_.load();
         if (!rtp_received_) {
-            swprintf_s(mode, L" | Weak network: waiting for %ls RTP (try Low latency if unavailable)", codec);
+            swprintf_s(mode, L" | Weak network: waiting for RTP (try Low latency if unavailable)");
         } else if (!target_bps) {
-            swprintf_s(mode, L" | %ls RTP: no Host rate report (adaptation unconfirmed)", codec);
+            swprintf_s(mode, L" | RTP: no Host rate report (adaptation unconfirmed)");
         } else {
-            swprintf_s(mode, L" | %ls RTP: last Host target %.2f Mbps%ls", codec, target_bps / 1'000'000.0,
+            swprintf_s(mode, L" | RTP: last Host target %.2f Mbps%ls", target_bps / 1'000'000.0,
                        host_target_changed_ ? L"" : L" (adaptation unconfirmed)");
         }
     }
-    wchar_t encode[48]{};
-    if (const auto us = host_encode_time_us_.load())
-        swprintf_s(encode, L" | Host encode %.2f ms", us / 1000.0);
     wchar_t title[320]{};
-    swprintf_s(title, L"remoe client%ls | %ls%ls %.2f Mbps | Network %.2f MB/s | Age +%.1f ms%ls",
-               mode, weak_network_ ? L"Received " : L"", codec, video_mbps_.load(),
-               network_mb_per_second_.load(), frame_age_ms_.load(), encode);
+    // "P7" is a build marker: it makes "am I running the version I just copied?" answerable at a
+    // glance, instead of another round of md5 checks. Bumped from P6 on 2026-09-29 together with
+    // the Media Foundation output-sample ownership fix (mf_decoder.cpp) so a stale copy is
+    // visible in the title bar rather than inferred.
+    // ★ The codec comes from the StreamHeader the host sent, not from a literal. This used to
+    // read "AV1" unconditionally, so a session that had correctly negotiated H264 still claimed
+    // AV1 in the title — a display bug that made a working session look broken.
+    swprintf_s(title,
+               L"remoe client%ls | P7 | %s %.2f Mbps | Net %.2f MB/s | Age +%.1f ms | Keys %u | "
+               L"VK 0x%02X m%u | Scan 0x%02X %s%s",
+               mode, codec_name_.c_str(),
+               video_mbps_.load(), network_mb_per_second_.load(), frame_age_ms_.load(),
+               keyboard_events_.load(), last_key_vk_.load(), last_modifiers_.load(),
+               last_key_scan_.load(), last_key_release_.load() ? L"up" : L"down",
+               mouse_captured_.load() ? L" | CAPTURED - Ctrl+Alt+M / F12 releases" : L"");
     SetWindowTextW(window_, title);
 }
 
 void VideoWindow::update_frame_age(double age_ms) noexcept {
     frame_age_ms_ = (std::max)(age_ms, 0.0);
-}
-
-void VideoWindow::update_host_encode_time(std::uint32_t encode_time_us) noexcept {
-    host_encode_time_us_ = encode_time_us;
-}
-
-void VideoWindow::update_weak_network_status(bool rtp_received, std::uint32_t host_target_bps,
-                                            bool target_changed) noexcept {
-    host_target_bps_ = host_target_bps;
-    host_target_changed_ = target_changed;
-    rtp_received_ = rtp_received;
 }
 
 LRESULT CALLBACK VideoWindow::window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -545,13 +618,10 @@ LRESULT CALLBACK VideoWindow::window_proc(HWND window, UINT message, WPARAM wpar
         if (self) {
             self->running_ = false;
             self->reconnect_requested_ = false;
+            self->download_menu_ = nullptr; // Windows owns the attached menu on HWND destruction.
         }
-        // This is one playback session, not the owner thread/process lifetime.
-        // MSVC std::async can reuse this thread: a queued WM_QUIT would instantly
-        // terminate the next session after it successfully received its header.
-        // A synchronous WM_CLOSE may run *inside* GetMessage without producing
-        // a queued MSG. Wake that GetMessage so it can observe running_=false.
-        // Unlike WM_QUIT, a leftover WM_NULL is harmless to a reused thread.
+        // A synchronous destroy can occur inside GetMessageW. Wake the loop
+        // without leaving WM_QUIT behind on a reusable launcher worker thread.
         PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
         return 0;
     }
@@ -560,13 +630,9 @@ LRESULT CALLBACK VideoWindow::window_proc(HWND window, UINT message, WPARAM wpar
         if (message == kReconnect && self->running_) {
             self->running_ = false;
             self->reconnect_requested_ = true;
-            self->loop_exit_reason_ = "direct transport lost";
+            self->disable_mouse_capture();
             SetWindowTextW(window, L"remoe client | 连接中断，正在重连…");
-            if (const auto menu = GetMenu(window)) {
-                ModifyMenuW(menu, kDownload, MF_BYCOMMAND | MF_STRING | MF_GRAYED, kDownload, L"正在重连…");
-                self->download_label_.clear();
-                DrawMenuBar(window);
-            }
+            self->clear_download();
             return 0;
         }
         if (message == kFirstFrame && self->running_ && self->waiting_for_frame_) {
@@ -606,8 +672,28 @@ LRESULT CALLBACK VideoWindow::window_proc(HWND window, UINT message, WPARAM wpar
             }
             return 0;
         case WM_MOUSEMOVE:
+            // While captured, motion arrives through WM_INPUT as raw deltas. This message
+            // carries a cursor position that means nothing once the pointer is hidden, so it
+            // must NOT be forwarded — forwarding it was the road to the re-entrancy crash.
+            if (self->mouse_captured_) return 0;
             self->send_mouse_move(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
             return 0;
+        case WM_INPUT: {
+            if (!self->running_ || self->waiting_for_frame_) break;
+            if (!self->mouse_captured_) return 0;
+            RAWINPUT raw{};
+            UINT size = sizeof(raw);
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &raw, &size,
+                                sizeof(RAWINPUTHEADER)) == static_cast<UINT>(-1)) {
+                return 0;
+            }
+            if (raw.header.dwType != RIM_TYPEMOUSE) return 0;
+            // Absolute-mode devices still report absolute data; treating a screen coordinate as
+            // a delta would fling the remote view across the screen.
+            if ((raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0) return 0;
+            self->send_relative_delta(raw.data.mouse.lLastX, raw.data.mouse.lLastY);
+            return 0;
+        }
         case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
         case WM_XBUTTONDOWN: {
             if (!self->send_mouse_move(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam))) return 0;
@@ -644,13 +730,37 @@ LRESULT CALLBACK VideoWindow::window_proc(HWND window, UINT message, WPARAM wpar
             self->send_input(event);
             return 0;
         }
-        case WM_KEYDOWN: case WM_SYSKEYDOWN:
+        case WM_KEYDOWN: case WM_SYSKEYDOWN: {
+            // ★ GetAsyncKeyState, not GetKeyState. Ctrl+Alt+M arrives as WM_SYSKEYDOWN (Alt makes
+            // it a system key), and in that message GetKeyState(VK_MENU) reports this thread's
+            // message-queue view rather than the physical key state — which is why the trigger
+            // looked like it did nothing. GetAsyncKeyState reflects the physical state.
+            const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+            const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+            const bool win = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+                             (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+            self->last_key_vk_ = static_cast<std::uint32_t>(wparam);
+            self->last_modifiers_ = (ctrl ? 1u : 0u) | (alt ? 2u : 0u) | (shift ? 4u : 0u) |
+                                    (win ? 8u : 0u);
+            const auto vk = static_cast<UINT>(wparam);
+            // Two triggers on purpose. Ctrl+Alt+M is what was asked for; F12 involves no
+            // modifier at all, so it still works even if some other app has claimed the Alt
+            // combination.
+            if ((vk == 'M' && ctrl && alt) || vk == VK_F12) {
+                self->toggle_mouse_capture();
+                return 0;
+            }
             self->send_keyboard(lparam, false);
             return 0;
+        }
         case WM_KEYUP: case WM_SYSKEYUP:
             self->send_keyboard(lparam, true);
             return 0;
         case WM_KILLFOCUS:
+            // Losing focus always drops capture: otherwise the pointer stays hidden while the
+            // remote no longer receives anything, which reads as a frozen machine.
+            self->disable_mouse_capture();
             self->release_local_inputs();
             return 0;
         }

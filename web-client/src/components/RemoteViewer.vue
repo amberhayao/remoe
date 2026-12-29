@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, type CSSProperties } from 'vue';
-import FileClipboardPanel from './FileClipboardPanel.vue';
+import { computed, nextTick, ref, watch, type CSSProperties } from 'vue';
 
 interface PerformanceStats {
   fps: number;
@@ -25,10 +24,6 @@ interface PerformanceStats {
 }
 
 const props = defineProps<{
-  fileBusy: boolean;
-  fileStatus: string;
-  fileName: string;
-  fileUrl: string;
   frameVisible: boolean;
   controlActive: boolean;
   status: string;
@@ -42,17 +37,22 @@ const props = defineProps<{
   orientationLocked: boolean;
   wakeLockEnabled: boolean;
   viewportZoom: number;
+  pairedText: boolean;
 }>();
 
+// The parent mutates one reactive style object, including deleting display.
+// Give the DOM patch a snapshot and explicitly clear any previous inline hiding.
+const remoteCursorStyle = computed(() => ({ ...props.cursorStyle, display: props.cursorStyle.display ?? '' }));
+
 const emit = defineEmits<{
-  sendFile: [file: File];
   capture: [];
+  performanceVisible: [visible: boolean];
   stop: [];
   touchMode: [mode: 'trackpad' | 'direct'];
   virtualKey: [code: string];
   virtualModifier: [code: string];
   virtualMouse: [button: 'left' | 'right'];
-  textInput: [text: string];
+  textInput: [text: string, pureCommit: boolean];
   fullscreen: [];
   orientation: [];
   wakeLock: [];
@@ -66,6 +66,10 @@ const showPerformance = ref(false);
 const showMobileKeyboard = ref(false);
 const showMobilePanel = ref(false);
 const mobileToolbarHidden = ref(false);
+watch(() => showPerformance.value && !mobileToolbarHidden.value,
+  visible => emit('performanceVisible', visible));
+let composing = false;
+let completedComposition: { text: string } | null = null;
 
 const modifierKeys = [
   { code: 'ControlLeft', label: 'Ctrl' },
@@ -109,16 +113,36 @@ function hideMobileToolbar() {
 }
 
 function handleBeforeInput(event: InputEvent) {
+  if (props.pairedText && (composing || event.isComposing)) return;
   event.preventDefault();
+  if (props.pairedText && (event.inputType === 'insertFromComposition' ||
+      (event.inputType === 'insertText' && completedComposition?.text === event.data))) return;
   if (event.inputType.startsWith('delete')) {
     emit('virtualKey', 'Backspace');
   } else if (event.data) {
-    emit('textInput', event.data);
+    emit('textInput', event.data, props.pairedText && event.inputType !== 'insertReplacementText');
   }
+}
+
+function handleCompositionStart() {
+  if (props.pairedText) composing = true;
+}
+
+function handleCompositionEnd(event: CompositionEvent) {
+  if (!composing) return;
+  composing = false;
+  (event.target as HTMLInputElement).value = '';
+  if (!props.pairedText || !event.data) return;
+  const completed = { text: event.data };
+  completedComposition = completed;
+  // Some engines also deliver insertText for the same commit in this turn.
+  setTimeout(() => { if (completedComposition === completed) completedComposition = null; }, 0);
+  emit('textInput', event.data, true);
 }
 
 function handleMobileKeyDown(event: KeyboardEvent) {
   event.stopPropagation();
+  if (props.pairedText && (composing || event.isComposing || event.keyCode === 229)) return;
   if (event.key === 'Enter' || event.key === 'Backspace') {
     event.preventDefault();
     emit('virtualKey', event.key);
@@ -126,6 +150,7 @@ function handleMobileKeyDown(event: KeyboardEvent) {
 }
 
 function clearMobileInput(event: Event) {
+  if (props.pairedText && (composing || (event as InputEvent).isComposing)) return;
   (event.target as HTMLInputElement).value = '';
 }
 
@@ -157,9 +182,7 @@ defineExpose({
       :style="videoStyle"
       @pointerdown="handleViewerPointerDown"
     ></canvas>
-    <!-- Snapshot mutable styles so removed properties (display on recapture)
-         remain in the previous VNode and are cleared from the DOM. -->
-    <div id="remote-cursor" class="remote-cursor" :style="{ ...cursorStyle }" aria-hidden="true"></div>
+    <div id="remote-cursor" class="remote-cursor" :style="remoteCursorStyle" aria-hidden="true"></div>
     <div
       class="remote-toolbar"
       :class="{ 'show-performance': showPerformance, 'mobile-toolbar-hidden': mobileToolbarHidden }"
@@ -171,7 +194,6 @@ defineExpose({
         aria-label="展开远程控制工具栏"
         @click="mobileToolbarHidden = false"
       >控制</button>
-      <FileClipboardPanel v-show="!mobileToolbarHidden" :busy="fileBusy" :status="fileStatus" :name="fileName" :url="fileUrl" @send="emit('sendFile', $event)" />
       <div v-show="!mobileToolbarHidden" class="remote-toolbar-main">
         <span id="remote-status" :class="{ error: statusError }">{{ status }}</span>
         <button
@@ -191,6 +213,8 @@ defineExpose({
         <div><dt>Host 目标</dt><dd>{{ performanceStats.hostBitrateMbps === null
           ? '—' : (performanceStats.hostBitrateMbps === 0
             ? '固定质量' : `${performanceStats.hostBitrateMbps.toFixed(1)} Mbps`) }}</dd></div>
+        <div><dt>主机编码</dt><dd>{{ performanceStats.hostEncodeMs === null
+          ? '—' : `${performanceStats.hostEncodeMs.toFixed(2)} ms` }}</dd></div>
         <div><dt>发送节奏</dt><dd>{{ performanceStats.pacingBitrateMbps === null
           ? '—' : (performanceStats.pacingBitrateMbps === 0
             ? '即时发送' : `${performanceStats.pacingBitrateMbps.toFixed(1)} Mbps`) }}</dd></div>
@@ -202,8 +226,6 @@ defineExpose({
         <div><dt>抖动缓冲</dt><dd>{{ performanceStats.jitterBufferMs.toFixed(1) }} ms</dd></div>
         <div><dt>缓冲目标</dt><dd>{{ performanceStats.jitterTargetMs.toFixed(1) }} ms</dd></div>
         <div><dt>缓冲下限</dt><dd>{{ performanceStats.jitterMinimumMs.toFixed(1) }} ms</dd></div>
-        <div><dt>Host 编码耗时</dt><dd>{{ performanceStats.hostEncodeMs == null
-          ? '—' : `${performanceStats.hostEncodeMs.toFixed(2)} ms` }}</dd></div>
         <div><dt>解码耗时</dt><dd>{{ performanceStats.decodeMs.toFixed(1) }} ms</dd></div>
         <div><dt>接收到解码</dt><dd>{{ performanceStats.processingMs.toFixed(1) }} ms</dd></div>
         <div><dt>本周期丢包</dt><dd>{{ performanceStats.lostPackets }}</dd></div>
@@ -212,6 +234,8 @@ defineExpose({
           ? '未知' : (performanceStats.powerEfficientDecoder ? '是' : '否') }}</dd></div>
         <div class="performance-decoder"><dt>解码器</dt><dd>{{ performanceStats.decoderImplementation || '未知' }}</dd></div>
       </dl>
+      <slot v-if="!mobileToolbarHidden" name="audio" />
+      <slot v-if="!mobileToolbarHidden" name="files" />
       <div v-show="!mobileToolbarHidden" class="mobile-controls" :class="{ expanded: showMobilePanel || showMobileKeyboard }">
         <div class="mobile-quick-actions">
           <div class="touch-mode-switch" role="group" aria-label="触控方式">
@@ -261,9 +285,11 @@ defineExpose({
             autocapitalize="off"
             autocorrect="off"
             spellcheck="false"
-            placeholder="在此输入英文和常用符号"
+            :placeholder="pairedText ? '在此输入并提交文字' : '在此输入英文和常用符号'"
             aria-label="发送文字到远程电脑"
             @beforeinput="handleBeforeInput"
+            @compositionstart="handleCompositionStart"
+            @compositionend="handleCompositionEnd"
             @input="clearMobileInput"
             @keydown="handleMobileKeyDown"
             @keyup.stop

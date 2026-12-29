@@ -11,12 +11,23 @@ class RtcRuntime private constructor(
     val peerConnectionFactory: PeerConnectionFactory,
 ) {
     companion object {
+        /**
+         * `PeerConnectionFactory.initialize` 是"整个进程一次"的事，[create] 可能被调用多次
+         * （运行时会被重建，见 [RemoeApplication.resetRtcRuntime]），所以这里要挡住重复初始化。
+         */
+        private var globalsInitialized = false
+
         fun create(context: Context): RtcRuntime {
-            PeerConnectionFactory.initialize(
-                PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
-                    .setEnableInternalTracer(false)
-                    .createInitializationOptions(),
-            )
+            synchronized(this) {
+                if (!globalsInitialized) {
+                    PeerConnectionFactory.initialize(
+                        PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                            .setEnableInternalTracer(false)
+                            .createInitializationOptions(),
+                    )
+                    globalsInitialized = true
+                }
+            }
 
             val eglBase = EglBase.create()
             try {

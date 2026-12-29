@@ -14,6 +14,7 @@ namespace remoe {
 class AdaptiveStreamController {
 public:
     using Clock = std::chrono::steady_clock;
+    enum class Policy { Classic, WeakNetwork };
     struct Decision {
         std::uint32_t media_bitrate_bps = 0;
         std::uint32_t capture_fps = 0;
@@ -38,10 +39,8 @@ public:
         std::uint64_t dropped_batches = 0;
     };
 
-    enum class Policy { Standard, WeakNetwork };
-
-    AdaptiveStreamController(std::uint32_t maximum_bitrate_bps, std::uint32_t maximum_fps,
-                             Policy policy = Policy::Standard);
+    explicit AdaptiveStreamController(std::uint32_t maximum_bitrate_bps, std::uint32_t maximum_fps = 60,
+                                      Policy policy = Policy::Classic);
 
     [[nodiscard]] Decision initial_decision() const;
     void observe_network(const NetworkFeedback& feedback, Clock::time_point now = Clock::now());
@@ -52,6 +51,9 @@ public:
                                              std::uint32_t encoder_bps) const;
 
 private:
+    void observe_classic_network_locked(const NetworkFeedback& feedback, Clock::time_point now);
+    void observe_classic_local_locked(const LocalFeedback& feedback, Clock::time_point now);
+    bool decrease_allowed_locked(Clock::time_point now) const;
     void reduce_locked(Clock::time_point now, double factor, bool force_key_frame,
                        const char* reason);
     void publish_locked(std::uint32_t bitrate_bps, bool force_key_frame,
@@ -60,6 +62,7 @@ private:
 
     mutable std::mutex mutex_;
     const Policy policy_;
+    std::optional<std::chrono::milliseconds> previous_rtt_;
     const std::uint32_t maximum_bitrate_bps_;
     const std::uint32_t maximum_fps_;
     const std::uint32_t minimum_bitrate_bps_;

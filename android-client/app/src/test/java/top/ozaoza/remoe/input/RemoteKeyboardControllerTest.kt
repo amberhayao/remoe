@@ -21,6 +21,16 @@ class RemoteKeyboardControllerTest {
     }
 
     @Test
+    fun windowsLetterAndFunctionScansAreNotAndroidOrRowOrder() {
+        assertEquals(0x1e, AndroidKeyMap.windowsKey(KeyEvent.KEYCODE_A)?.scanCode)
+        assertEquals(0x10, AndroidKeyMap.windowsKey(KeyEvent.KEYCODE_Q)?.scanCode)
+        assertEquals(0x2c, AndroidKeyMap.windowsKey(KeyEvent.KEYCODE_Z)?.scanCode)
+        assertEquals(0x40, AndroidKeyMap.windowsKey(KeyEvent.KEYCODE_F6)?.scanCode)
+        assertEquals(0x44, AndroidKeyMap.windowsKey(KeyEvent.KEYCODE_F10)?.scanCode)
+        assertEquals(0x57, AndroidKeyMap.windowsKey(KeyEvent.KEYCODE_F11)?.scanCode)
+    }
+
+    @Test
     fun shortcutsAndAutoRepeatKeepBalancedPresses() {
         keyboard.keyDown(KeyEvent.KEYCODE_CTRL_RIGHT)
         keyboard.keyDown(KeyEvent.KEYCODE_C)

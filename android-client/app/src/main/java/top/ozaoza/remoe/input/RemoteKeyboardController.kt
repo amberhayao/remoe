@@ -105,16 +105,15 @@ class RemoteKeyboardController(private val send: (RemoteInputEvent) -> Boolean) 
 
     fun isPressed(keyCode: Int): Boolean = keyCode in pressed
 
-    internal fun shortcutHeld(): Boolean = listOf(
-        KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT,
-        KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT,
-        KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT,
-    ).any(::isPressed)
-
     // A latched Ctrl/Alt/Win plus a soft-keyboard letter is a shortcut, not a
     // Unicode character. Only this explicit shortcut path maps text to keys.
     fun shortcutText(text: String): Boolean? {
-        if (!shortcutHeld()) return null
+        val shortcutHeld = listOf(
+            KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT,
+            KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT,
+            KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT,
+        ).any(::isPressed)
+        if (!shortcutHeld) return null
         val codes = text.map { character ->
             when (val lower = character.lowercaseChar()) {
                 in 'a'..'z' -> KeyEvent.KEYCODE_A + (lower - 'a')

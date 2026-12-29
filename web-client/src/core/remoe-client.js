@@ -7,6 +7,7 @@ import {
   av1CodecString,
   h264CodecString,
   MAGIC,
+  PROTOCOL_VERSION,
   decodeClipboardText,
   decodeClockSyncResponse,
   decodeCursorState,
@@ -16,14 +17,15 @@ import {
   encodeClockSyncRequest,
   encodeKeyFrameRequest,
   encodeInputEvent,
+  encodeTelemetryRequest,
   encodeClipboardText,
   encodeSignal,
   encodeStreamReady,
-  hasStreamStatusV12,
-  withStreamStatusV12,
 } from './protocol.js';
-
+import { PAIRED_VERSION, PAIRED_TEXT, PAIRED_FILE, encodePairedTextCommit, pairedAnswerCapabilities, translateControlVersion } from './paired-control.js';
 import { FILE_MAGIC, FileClipboardReceiver, decodeFileMessage, sendClipboardFile } from './file-clipboard.js';
+import { PairedAudioPlayer, acceptsPairedAudio, offerPairedAudio } from './paired-audio.js';
+import { DEFAULT_OPUS_BITRATE_KBPS, validateOpusBitrate, withOpusBitrate, opusBitrateFromSdp } from './opus-sdp.js';
 
 const registrationErrors = Object.freeze({
   'error:invite-not-found': '邀请不存在、已经过期，或 Host 不在线',
@@ -71,9 +73,6 @@ export function parseInvite(input, pageLocation = globalThis.location) {
   };
 }
 
-import { RemoteAudioPlayer } from './audio.js';
-import { validateOpusBitrate, withOpusBitrate, opusPlaybackBitrate } from './opus-sdp.js';
-
 export class RemoeBrowserClient {
   #invite;
   #settings;
@@ -83,10 +82,9 @@ export class RemoeBrowserClient {
   #control = null;
   #video = null;
   #remoteTrack = null;
-  #audioPlayer = null;
+  #audioBitrateKbps = null;
   #audioTransceiver = null;
-  #pendingAudioTrack = null;
-  #audioBitrateBps = null;
+  #audioPlayer = null;
   #streamHeader = null;
   #decoder = null;
   #decoderConfig = null;
@@ -113,8 +111,15 @@ export class RemoeBrowserClient {
   #signalBuffer = new SignalFrameBuffer();
   #pendingCandidates = [];
   #remoteDescription = false;
-  #offeredStreamStatusV12 = false;
-  #streamStatusV12Agreed = false;
+  #descriptionSeen = false;
+  #controlVersion = PROTOCOL_VERSION;
+  #extensions = 0;
+  #fileReceiver = new FileClipboardReceiver();
+  #fileSequence = 0;
+  #fileAck = null;
+  #fileReceiveStarted = 0;
+  #fileProgressAt = 0;
+  #textSequence = 0;
   #controlOpen = false;
   #videoTrackReady = false;
   #videoDataOpen = false;
@@ -127,13 +132,10 @@ export class RemoeBrowserClient {
   #stopped = false;
   #inputSequence = 0;
   #inputReady = false;
+  #showEncoding = false;
+  #extendedStatus = false;
+  #encodingSubscribed = false;
   #clipboardSequence = 0;
-  #fileReceiver = new FileClipboardReceiver();
-  #fileSending = false;
-  #fileSequence = 0;
-  #fileAck = null;
-  #fileReceiveStarted = 0;
-  #fileProgressAt = 0;
   #lastKeyFrameRequest = Number.NEGATIVE_INFINITY;
 
   /**
@@ -142,7 +144,11 @@ export class RemoeBrowserClient {
    * @param {object} events
    */
   constructor(invite, settings, events = {}) {
-    if (settings.receiveAudio === true) validateOpusBitrate(settings.audioBitrateKbps ?? 96);
+    if (settings.receiveAudio === true) {
+      const bitrate = settings.audioBitrateKbps ?? DEFAULT_OPUS_BITRATE_KBPS;
+      validateOpusBitrate(bitrate);
+      this.#audioBitrateKbps = bitrate;
+    }
     this.#invite = invite;
     this.#settings = settings;
     this.#events = events;
@@ -155,36 +161,47 @@ export class RemoeBrowserClient {
     if (!('RTCPeerConnection' in globalThis)) throw new Error('浏览器不支持 WebRTC');
     if (!('VideoDecoder' in globalThis)) throw new Error('浏览器不支持 WebCodecs VideoDecoder');
     this.#status('正在注册邀请…');
-    await this.#connectWebSocket();
-    this.#createPeerConnection();
-    this.#status('正在交换 SDP/ICE…');
-    let offer;
     try {
-      const original = await this.#peer.createOffer();
-      offer = this.#audioTransceiver
-        ? { type: original.type, sdp: withOpusBitrate(original.sdp, this.#settings.audioBitrateKbps ?? 96) }
-        : original;
-      await this.#peer.setLocalDescription(offer);
+      await this.#connectWebSocket();
+      if (this.#stopped) return;
+      this.#createPeerConnection();
+      this.#status('正在交换 SDP/ICE…');
+      let offer;
+      try {
+        offer = await this.#peer.createOffer();
+        if (this.#stopped) return;
+        if (this.#audioTransceiver && this.#audioBitrateKbps !== null) {
+          offer = { type: offer.type, sdp: withOpusBitrate(offer.sdp, this.#audioBitrateKbps) };
+        }
+        await this.#peer.setLocalDescription(offer);
+      } catch (error) {
+        if (this.#stopped || !this.#audioTransceiver) throw error;
+        // Retry without the optional track if this browser cannot offer Opus.
+        this.#audioTransceiver.stop();
+        this.#audioTransceiver = null;
+        this.#audioPlayer?.settle(false);
+        this.#audioPlayer = null;
+        offer = await this.#peer.createOffer();
+        if (this.#stopped) return;
+        await this.#peer.setLocalDescription(offer);
+      }
+      if (this.#stopped) return;
+      this.#sendSignal(SIGNAL_TYPE.description, offer.sdp, offer.type);
     } catch (error) {
-      if (!this.#audioTransceiver) throw error;
-      // If this browser cannot offer Opus, retry without the optional track.
-      this.#audioTransceiver.stop();
-      this.#audioTransceiver = null;
-      offer = await this.#peer.createOffer();
-      await this.#peer.setLocalDescription(offer);
+      // An in-flight SDP operation can reject after being stopped on replacement.
+      if (!this.#stopped) throw error;
     }
-    const signaledSdp = withStreamStatusV12(offer.sdp);
-    this.#offeredStreamStatusV12 = hasStreamStatusV12(signaledSdp);
-    this.#sendSignal(SIGNAL_TYPE.description, signaledSdp, offer.type);
   }
 
   stop() {
     if (this.#stopped) return;
     this.#stopped = true;
     this.#audioPlayer?.stop();
-    this.#pendingAudioTrack = null;
+    this.#audioPlayer = null;
+    this.#audioTransceiver = null;
     this.#fileReceiver.reset();
     this.#fileAck?.reject(new Error('文件传输已断开'));
+    this.#fileAck = null;
     if (this.#clockTimer) clearInterval(this.#clockTimer);
     try { this.#decoder?.close(); } catch { /* already closed */ }
     try { this.#control?.close(); } catch { /* already closed */ }
@@ -194,36 +211,73 @@ export class RemoeBrowserClient {
     this.#status('已停止');
   }
 
+  resumeAudio() { this.#audioPlayer?.resume(); }
+
+  setPerformanceVisible(visible) {
+    this.#showEncoding = visible === true;
+    this.#syncEncoding();
+  }
+
+  #syncEncoding() {
+    if (!this.#extendedStatus || this.#controlVersion !== PAIRED_VERSION || this.#stopped ||
+        !this.#inputReady || this.#control?.readyState !== 'open' ||
+        this.#showEncoding === this.#encodingSubscribed) return;
+    this.#sendControl(encodeTelemetryRequest(this.#showEncoding, this.#inputSequence++));
+    this.#encodingSubscribed = this.#showEncoding;
+  }
+
   sendInput(event) {
     if (!this.#inputReady || this.#control?.readyState !== 'open') return false;
-    this.#control.send(encodeInputEvent({ ...event, sequence: this.#inputSequence++ }));
+    this.#sendControl(encodeInputEvent({ ...event, sequence: this.#inputSequence++ }));
     return true;
   }
 
   sendClipboardText(text) {
     if (!this.#inputReady || this.#control?.readyState !== 'open') return false;
-    this.#control.send(encodeClipboardText(text, this.#clipboardSequence++));
+    this.#sendControl(encodeClipboardText(text, this.#clipboardSequence++));
+    return true;
+  }
+
+  sendTextCommit(text) {
+    if (!this.#inputReady || this.#control?.readyState !== 'open' || !(this.#extensions & PAIRED_TEXT)) return false;
+    const message = encodePairedTextCommit(text, this.#textSequence);
+    this.#sendControl(message);
+    this.#textSequence++;
     return true;
   }
 
   async sendFile(file, onProgress = (_percent) => {}) {
-    if (this.#fileSending) throw new Error('已有文件正在发送');
-    if (!this.#inputReady || this.#control?.readyState !== 'open') throw new Error('请先连接远端');
-    this.#fileSending = true;
-    const id = ++this.#fileSequence;
-    let timer;
-    const ack = new Promise((resolve, reject) => {
-      this.#fileAck = { id, resolve, reject };
-      timer = setTimeout(() => reject(new Error('Host 文件接收确认超时')), 120_000);
-    });
-    // Observe rejection while chunks are still being sent.
-    ack.catch(() => {});
-    try {
-      await sendClipboardFile(this.#control, file, id, onProgress, () => !this.#stopped);
-      await ack;
-    } finally {
-      clearTimeout(timer); this.#fileAck = null; this.#fileSending = false;
+    const channel = this.#control;
+    if (this.#stopped || !this.#inputReady || !(this.#extensions & PAIRED_FILE) || channel?.readyState !== 'open') {
+      throw new Error('此会话尚未启用文件互传');
     }
+    if (this.#fileAck) throw new Error('已有文件正在发送');
+    const id = this.#fileSequence = (this.#fileSequence + 1) >>> 0 || 1;
+    const pending = { id, size: file.size, awaiting: false, resolve: () => {}, reject: (_error) => {} };
+    const confirmed = new Promise((resolve, reject) => {
+      pending.resolve = () => resolve(undefined);
+      pending.reject = reject;
+    });
+    // Disconnect can reject before the final chunk has been queued.
+    confirmed.catch(() => {});
+    this.#fileAck = pending;
+    const active = () => !this.#stopped && this.#control === channel && this.#fileAck === pending;
+    let timer;
+    try {
+      await sendClipboardFile(channel, file, id, (percent) => {
+        if (active()) onProgress(percent);
+      }, active);
+      pending.awaiting = true;
+      timer = setTimeout(() => pending.reject(new Error('Host 文件接收确认超时')), 120_000);
+      await confirmed;
+    } finally {
+      clearTimeout(timer);
+      if (this.#fileAck === pending) this.#fileAck = null;
+    }
+  }
+
+  #sendControl(bytes) {
+    this.#control.send(translateControlVersion(bytes, PROTOCOL_VERSION, this.#controlVersion));
   }
 
   async #connectWebSocket() {
@@ -252,11 +306,13 @@ export class RemoeBrowserClient {
       };
       socket.onerror = () => fail(new Error('无法连接 WSS 信令服务器'));
       socket.onclose = (event) => {
-        if (!this.#stopped && event.code === 4001 && event.reason === 'Replaced by a newer connection') {
-          fail(new Error('此 Host 已被其他客户端接管，当前连接已断开'));
+        if (this.#stopped) {
+          if (!settled) { settled = true; resolve(); }
           return;
         }
-        if (!this.#stopped && !this.#bootstrapComplete) {
+        if (event.code === 4001 && event.reason === 'Replaced by a newer connection') {
+          fail(new Error('当前连接已被同账号的新连接接管，不会自动重连。'));
+        } else if (!this.#bootstrapComplete) {
           fail(new Error(event.reason || 'WebSocket 在 WebRTC 握手完成前关闭'));
         }
       };
@@ -285,22 +341,20 @@ export class RemoeBrowserClient {
     };
     peer.ontrack = (event) => this.#attachRemoteTrack(event);
 
-    if (this.#settings.receiveAudio === true) {
-      try {
-        const opus = globalThis.RTCRtpReceiver?.getCapabilities?.('audio')?.codecs
-          ?.filter(({ mimeType }) => mimeType.toLowerCase() === 'audio/opus');
-        if (opus?.length) {
-          this.#audioTransceiver = peer.addTransceiver('audio', { direction: 'recvonly' });
-          try { this.#audioTransceiver.setCodecPreferences?.(opus); } catch { /* optional API */ }
-        }
-      } catch { /* Opus support is optional. */ }
-    }
     const transceiver = peer.addTransceiver('video', { direction: 'recvonly' });
     const capabilities = globalThis.RTCRtpReceiver?.getCapabilities?.('video');
     if (capabilities?.codecs && transceiver.setCodecPreferences) {
       const codecs = capabilities.codecs.filter(({ mimeType }) =>
         /video\/(AV1|H264)/i.test(mimeType));
       if (codecs.length > 0) transceiver.setCodecPreferences(codecs);
+    }
+
+    if (this.#audioBitrateKbps !== null) {
+      this.#audioTransceiver = offerPairedAudio(peer);
+      if (this.#audioTransceiver) {
+        this.#audioPlayer = new PairedAudioPlayer((state) => this.#events.onAudioState?.(state));
+        this.#events.onAudioState?.('waiting');
+      } else this.#events.onAudioState?.('unsupported');
     }
 
     this.#control = peer.createDataChannel('remoe-control', { ordered: true });
@@ -335,22 +389,18 @@ export class RemoeBrowserClient {
   async #handleSignalBytes(value) {
     for (const frame of this.#signalBuffer.push(toBytes(value))) {
       if (frame.type === SIGNAL_TYPE.description) {
-        if (this.#remoteDescription) throw new Error('Host 发来了多个 SDP description');
-        this.#audioBitrateBps = frame.metadata === 'answer' && this.#audioTransceiver
-          ? opusPlaybackBitrate(frame.value, this.#audioTransceiver.mid, this.#settings.audioBitrateKbps ?? 96)
-          : null;
+        if (this.#descriptionSeen) throw new Error('Host 发来了多个 SDP description');
+        this.#descriptionSeen = true;
+        const capabilities = pairedAnswerCapabilities(frame.metadata, frame.value);
         await this.#peer.setRemoteDescription({ type: frame.metadata, sdp: frame.value });
         if (this.#stopped) return;
-        if (this.#audioBitrateBps !== null) {
-          this.#audioPlayer = new RemoteAudioPlayer(() => {
-            this.#events.onStatus?.('浏览器阻止了声音播放，点击画面开启声音');
-          });
-          if (this.#pendingAudioTrack) this.#audioPlayer.attach(this.#pendingAudioTrack);
-          this.#pendingAudioTrack = null;
+        if (this.#audioPlayer && this.#audioBitrateKbps !== null) {
+          const bitrate = opusBitrateFromSdp(frame.value);
+          this.#audioPlayer.settle(frame.metadata === 'answer' && bitrate !== null &&
+            bitrate <= this.#audioBitrateKbps * 1000 && acceptsPairedAudio(frame.value, this.#audioTransceiver.mid));
         }
-        this.#streamStatusV12Agreed = frame.metadata === 'answer' &&
-          this.#offeredStreamStatusV12 && hasStreamStatusV12(frame.value);
-        this.#events.onAudioBitrate?.(this.#audioBitrateBps);
+        this.#controlVersion = capabilities.version;
+        this.#extensions = capabilities.extensions;
         this.#remoteDescription = true;
         this.#maybeStartStream();
         for (const candidate of this.#pendingCandidates) await this.#peer.addIceCandidate(candidate);
@@ -385,18 +435,18 @@ export class RemoeBrowserClient {
   }
 
   #maybeStartStream() {
-    if (!this.#remoteDescription || !this.#bootstrapComplete || !this.#videoTrackReady ||
-        !this.#videoDataOpen || this.#streamStarted) return;
+    if (this.#stopped || !this.#remoteDescription || !this.#bootstrapComplete ||
+        !this.#videoTrackReady || !this.#videoDataOpen || this.#streamStarted) return;
     this.#streamStarted = true;
-    this.#control.send(encodeClientConfig(this.#settings));
+    this.#control.send(encodeClientConfig(this.#settings, {
+      version: this.#controlVersion, flags: 0x0f | this.#extensions,
+    }));
   }
 
   #attachRemoteTrack(event) {
     if (event.track.kind === 'audio') {
-      if (this.#audioBitrateBps !== null && event.transceiver === this.#audioTransceiver) {
-        if (this.#audioPlayer) this.#audioPlayer.attach(event.track);
-        else this.#pendingAudioTrack = event.track;
-      }
+      if (this.#audioPlayer && event.transceiver === this.#audioTransceiver) this.#audioPlayer.attach(event.track);
+      else event.track.stop();
       return;
     }
     if (event.track.kind !== 'video') return;
@@ -412,49 +462,59 @@ export class RemoeBrowserClient {
     this.#maybeStartStream();
   }
 
+  #handleFile(bytes) {
+    try {
+      const h = decodeFileMessage(bytes);
+      if (h.kind === 5 || h.kind === 6) {
+        const pending = this.#fileAck;
+        if (pending?.awaiting && pending.id === h.id && pending.size === h.size &&
+            h.offset === h.size && !h.payload.length) {
+          pending.awaiting = false;
+          if (h.kind === 5) pending.resolve();
+          else pending.reject(new Error('Host 未接受文件：剪贴板已更改、桌面不可用或缓存限额已满'));
+        }
+        return;
+      }
+      const result = this.#fileReceiver.receive(bytes);
+      const now = performance.now();
+      if (h.kind === 1) { this.#fileReceiveStarted = now; this.#fileProgressAt = 0; }
+      const elapsed = Math.max(1, now - this.#fileReceiveStarted);
+      const received = h.offset + (h.kind === 2 ? h.payload.length : 0);
+      const speed = received / 1048576 / (elapsed / 1000);
+      if (h.kind !== 2 || now - this.#fileProgressAt >= 100) {
+        this.#fileProgressAt = now;
+        this.#events.onFileProgress?.(h.kind === 4 ? '远端已取消文件传输' :
+          h.kind === 3 ? '文件接收完成' :
+          '正在接收 ' + (h.size ? Math.round(received / h.size * 100) : 0) + '% · ' + speed.toFixed(2) + ' MiB/s');
+      }
+      if (result && !this.#stopped) this.#events.onFile?.({ ...result, speedMiBs: speed });
+    } catch (error) {
+      this.#fileReceiver.reset();
+      if (!this.#stopped) this.#events.onFileProgress?.(error.message);
+    }
+  }
+
   async #handleControl(value) {
-    const bytes = toBytes(value);
-    const magic = bytes.byteLength >= 4
-      ? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true)
+    if (this.#stopped) return;
+    const incoming = toBytes(value);
+    const magic = incoming.byteLength >= 4
+      ? new DataView(incoming.buffer, incoming.byteOffset, incoming.byteLength).getUint32(0, true)
       : 0;
     if (magic === FILE_MAGIC) {
-      try {
-        const h = decodeFileMessage(bytes);
-        if (h.kind === 5 || h.kind === 6) {
-          if (this.#fileAck?.id === h.id) {
-            if (h.kind === 5) this.#fileAck.resolve();
-            else this.#fileAck.reject(new Error('Host 未接受文件：剪贴板已更改、桌面不可用或缓存限额已满'));
-          }
-        } else {
-          const result = this.#fileReceiver.receive(bytes);
-          const now = performance.now();
-          if (h.kind === 1) { this.#fileReceiveStarted = now; this.#fileProgressAt = 0; }
-          const elapsed = Math.max(1, now - this.#fileReceiveStarted);
-          const received = h.offset + (h.kind === 2 ? h.payload.length : 0);
-          const speed = received / 1048576 / (elapsed / 1000);
-          if (h.kind !== 2 || now - this.#fileProgressAt >= 100) {
-            this.#fileProgressAt = now;
-            this.#events.onFileProgress?.(h.kind === 4 ? '远端已取消文件传输' :
-              h.kind === 3 ? '文件接收完成' :
-              '正在接收 ' + (h.size ? Math.round(received / h.size * 100) : 0) + '% · ' + speed.toFixed(2) + ' MiB/s');
-          }
-          if (result) this.#events.onFile?.({ ...result, speedMiBs: speed });
-        }
-      } catch (error) { this.#events.onFileProgress?.(error.message); }
+      if (this.#streamStarted && (this.#extensions & PAIRED_FILE)) this.#handleFile(incoming);
       return;
     }
+    if (!this.#streamStarted) throw new Error('Host 在 ClientConfig 之前发来了控制消息');
+    const bytes = translateControlVersion(incoming, this.#controlVersion, PROTOCOL_VERSION);
     if (magic === MAGIC.clipboard) {
       const clipboard = decodeClipboardText(bytes);
       this.#events.onClipboard?.(clipboard.text);
       return;
     }
     if (magic === MAGIC.streamStatus) {
-      let status;
-      try {
-        status = decodeStreamStatus(bytes, this.#streamStatusV12Agreed);
-      } catch {
-        return; // Optional telemetry must not tear down a video session.
-      }
+      const status = decodeStreamStatus(bytes);
+      this.#extendedStatus = status.headerSize === 24;
+      this.#syncEncoding();
       this.#events.onStreamStatus?.(status);
       return;
     }
@@ -478,6 +538,7 @@ export class RemoeBrowserClient {
       optimizeForLatency: true,
     };
     const support = await VideoDecoder.isConfigSupported(config);
+    if (this.#stopped) return;
     if (!support.supported) throw new Error(`浏览器不支持此视频配置：${codec}`);
     this.#decoder = new VideoDecoder({
       output: (frame) => {
@@ -529,8 +590,13 @@ export class RemoeBrowserClient {
     this.#streamHeader = header;
     this.#statsStartedAt = performance.now();
     this.#events.onStream?.({ ...header, codec, lowLatency: true });
-    this.#control.send(encodeStreamReady());
+    this.#sendControl(encodeStreamReady());
     this.#inputReady = true;
+    this.#syncEncoding();
+    this.#events.onCapabilities?.({
+      text: Boolean(this.#extensions & PAIRED_TEXT),
+      file: Boolean(this.#extensions & PAIRED_FILE),
+    });
     this.#sendClockSync();
     this.#clockTimer = setInterval(() => this.#sendClockSync(), 2_000);
     this.#status(`等待第一张 ${isH264 ? 'H.264' : 'AV1'} 画面…`);
@@ -625,7 +691,7 @@ export class RemoeBrowserClient {
     const sequence = this.#clockSequence++ >>> 0;
     this.#clockPending.set(sequence, clientSendUs);
     while (this.#clockPending.size > 8) this.#clockPending.delete(this.#clockPending.keys().next().value);
-    this.#control.send(encodeClockSyncRequest(sequence, clientSendUs));
+    this.#sendControl(encodeClockSyncRequest(sequence, clientSendUs));
   }
 
   #handleClockSync(bytes) {
@@ -648,9 +714,9 @@ export class RemoeBrowserClient {
 
   #requestKeyFrame() {
     const now = performance.now();
-    if (now - this.#lastKeyFrameRequest < 500 || this.#control?.readyState !== 'open') return;
+    if (!this.#streamStarted || now - this.#lastKeyFrameRequest < 500 || this.#control?.readyState !== 'open') return;
     this.#lastKeyFrameRequest = now;
-    this.#control.send(encodeKeyFrameRequest(this.#inputSequence++));
+    this.#sendControl(encodeKeyFrameRequest(this.#inputSequence++));
   }
 
   #sendSignal(type, value = '', metadata = '') {

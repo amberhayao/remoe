@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { once } from 'node:events';
+import { on, once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { createStore, openDatabase } from '../lib/database.mjs';
 import { tokenHash } from '../lib/security.mjs';
@@ -18,6 +19,7 @@ const testHostId = 'test_host_123456789';
 const testHostToken = 'host_token_abcdefghijklmnopqrstuvwxyz123456';
 const testWebSession = 'web_session_abcdefghijklmnopqrstuvwxyz123456';
 const testCredentialId = 'credential_abcdefghijklmnopqrstuvwxyz123456';
+const testStaleConnectGraceMs = 1200;
 let serverProcess;
 
 before(async () => {
@@ -37,26 +39,49 @@ before(async () => {
     createdAt: Date.now(),
   });
   database.close();
+  await startTestServer();
+});
+
+after(async () => {
+  try {
+    await stopTestServer();
+  } finally {
+    rmSync(testDirectory, { recursive: true, force: true });
+  }
+});
+
+async function startTestServer() {
   serverProcess = spawn(process.execPath, ['server.mjs'], {
     cwd: new URL('..', import.meta.url),
     env: {
       ...process.env,
+      REMOE_SIGNAL_HOST: '127.0.0.1',
       REMOE_SIGNAL_PORT: String(port),
       REMOE_DATABASE_PATH: databasePath,
       REMOE_ORIGIN: `http://localhost:${port}`,
       REMOE_RP_ID: 'localhost',
+      // 让"收回残局"这条用例不用真的等 20 秒。
+      REMOE_STALE_CONNECT_GRACE_MS: String(testStaleConnectGraceMs),
     },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
-  await once(serverProcess.stdout, 'data');
-});
+  const signal = AbortSignal.timeout(8000);
+  await Promise.race([
+    once(serverProcess.stdout, 'data', { signal }),
+    once(serverProcess, 'exit', { signal }).then(([code]) => {
+      throw new Error(`Test signaling server exited before listening (${code})`);
+    }),
+  ]);
+}
 
-after(async () => {
-  const exited = serverProcess && serverProcess.exitCode === null ? once(serverProcess, 'exit') : null;
-  serverProcess?.kill('SIGTERM');
-  if (exited) await exited;
-  rmSync(testDirectory, { recursive: true, force: true });
-});
+async function stopTestServer() {
+  const child = serverProcess;
+  serverProcess = undefined;
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, 'exit', { signal: AbortSignal.timeout(8000) });
+  child.kill('SIGTERM');
+  await exited;
+}
 
 function connect(role, session = 'test_session_1234') {
   return new WebSocket(`ws://127.0.0.1:${port}/signal?session=${session}&role=${role}`);
@@ -265,95 +290,42 @@ test('assigns an authenticated managed Host without exposing an invite to the us
   host.close();
 });
 
-for (const native of [false, true]) {
-  test(`${native ? 'native' : 'web'} connection replaces active and pending sessions safely`, { timeout: 10_000 }, async (t) => {
-    const hostId = randomBytes(18).toString('base64url');
-    const refreshToken = randomBytes(32).toString('base64url');
-    const outsiderCookie = randomBytes(32).toString('base64url');
-    const outsiderId = randomBytes(18).toString('base64url');
-    const database = openDatabase(databasePath);
-    const store = createStore(database);
-    store.createHost(hostId, testUserId, 'Takeover test', tokenHash(testHostToken));
-    store.createNativeSession(tokenHash(refreshToken), testUserId, 'Takeover client', Date.now() + 60_000);
-    database.prepare('INSERT INTO users(id, created_at) VALUES(?, ?)').run(outsiderId, Date.now());
-    store.createSession(tokenHash(outsiderCookie), outsiderId, Date.now() + 60_000);
-    database.close();
-    const refreshed = await fetch(`http://127.0.0.1:${port}/api/client/token/refresh`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ refreshToken }),
-    });
-    assert.equal(refreshed.status, 200);
-    const { accessToken } = await refreshed.json();
-    const sockets = [];
-    t.after(() => sockets.forEach((socket) => socket.terminate()));
-    const openHost = async () => {
-      const socket = new WebSocket(`ws://127.0.0.1:${port}/host`,
-        `remoe-host.${hostId}.${testHostToken}`);
-      sockets.push(socket);
-      const registered = once(socket, 'message');
-      assert.equal((await registered)[0].toString(), 'registered');
-      return socket;
-    };
-    const headers = {
-      origin: `http://localhost:${port}`, 'content-type': 'application/json',
-      ...(native ? { authorization: `Bearer ${accessToken}` } : { cookie: `remoe_session=${testWebSession}` }),
-    };
-    const requestInvite = async () => {
-      const response = await fetch(`http://127.0.0.1:${port}/api/${native ? 'client/' : ''}hosts/${hostId}/connect`,
-        { method: 'POST', headers, body: '{}' });
-      assert.equal(response.status, 200);
-      return new URL((await response.json()).invite).hash.slice(1);
-    };
-    const oldHost = await openHost();
-    const first = await requestInvite();
-    const oldClient = await connectRegistered('client', first);
-    sockets.push(oldClient);
-    // Neither unauthenticated requests nor another account may evict the owner.
-    for (const cookie of ['', `remoe_session=${outsiderCookie}`]) {
-      const denied = await fetch(`http://127.0.0.1:${port}/api/hosts/${hostId}/connect`, {
-        method: 'POST', headers: { origin: headers.origin, cookie },
-      });
-      assert.equal(denied.status, cookie ? 404 : 401);
-    }
-    const oldMessage = once(oldHost, 'message');
-    oldClient.send(Buffer.from('still authorized'));
-    assert.equal((await oldMessage)[0].toString(), 'still authorized');
-    const hostClosed = once(oldHost, 'close');
-    const clientClosed = once(oldClient, 'close');
-    const second = await requestInvite();
-    assert.notEqual(first, second);
-    assert.equal((await clientClosed)[0], 4001);
-    assert.equal((await hostClosed)[0], 4001);
-    await expectRejected('client', first, 'invite-not-found');
-    // A second takeover while the host is rebuilding invalidates pending invites too.
-    const pendingClient = await connectRegistered('client', second);
-    sockets.push(pendingClient);
-    pendingClient.send(Buffer.from('obsolete queued offer'));
-    const pendingClosed = once(pendingClient, 'close');
-    const third = await requestInvite();
-    await pendingClosed;
-    await expectRejected('client', second, 'invite-not-found');
-    // The invite is a client capability, never permission to impersonate its managed host.
-    await expectRejected('host', third, 'host-in-use');
-    const newClient = await connectRegistered('client', third);
-    sockets.push(newClient);
-    newClient.send(Buffer.from('fresh queued offer'));
-    // Listen before registration to capture queued signaling flushed immediately after it.
-    const newHost = new WebSocket(`ws://127.0.0.1:${port}/host`,
-      `remoe-host.${hostId}.${testHostToken}`);
-    sockets.push(newHost);
-    const received = [];
-    newHost.on('message', (data) => received.push(data.toString()));
-    await once(newHost, 'message');
-    const reply = once(newClient, 'message');
-    newHost.send(Buffer.from('fresh answer'));
-    assert.equal((await reply)[0].toString(), 'fresh answer');
-    assert.deepEqual(received, ['registered', 'fresh queued offer']);
-    const fresh = once(newHost, 'message');
-    newClient.send(Buffer.from('fresh control'));
-    assert.equal((await fresh)[0].toString(), 'fresh control');
+test('reclaims a managed Host after the previous session loses its client', async () => {
+  const host = new WebSocket(`ws://127.0.0.1:${port}/host`,
+    `remoe-host.${testHostId}.${testHostToken}`);
+  const registration = once(host, 'message');
+  await once(host, 'open');
+  assert.equal((await registration)[0].toString(), 'registered');
+
+  const connect = () => fetch(`http://127.0.0.1:${port}/api/hosts/${testHostId}/connect`, {
+    method: 'POST',
+    headers: {
+      cookie: `remoe_session=${testWebSession}`,
+      origin: `http://localhost:${port}`,
+      'content-type': 'application/json',
+    },
+    body: '{}',
   });
-}
+
+  // 第一次拿到邀请，但**故意不接客户端** —— 这正是"客户端不干净地消失"之后留下的样子。
+  const first = await connect();
+  assert.equal(first.status, 200);
+  const firstInvite = (await first.json()).invite;
+
+  // ★ 紧接着再要一次：**仍在宽限期内，必须照旧拒绝** ——
+  //   否则会踩掉"刚拿到邀请、正在连"的那一次。
+  const immediate = await connect();
+  assert.equal(immediate.status, 409);
+
+  // 宽限期过后：客户端始终没出现 ⇒ 残局应当被收回，而不是永远占着。
+  await new Promise((resolve) => setTimeout(resolve, 1400));
+  const reclaimed = await connect();
+  assert.equal(reclaimed.status, 200);
+  const secondInvite = (await reclaimed.json()).invite;
+  assert.notEqual(secondInvite, firstInvite);
+
+  host.close();
+});
 
 test('pairs a new Host to an authenticated account', async () => {
   const pairingSocket = new WebSocket(`ws://127.0.0.1:${port}/host`, 'remoe-pair.new');
@@ -708,3 +680,510 @@ test('reports rejected and expired Android bindings as terminal states', async (
   assert.equal((await claimAndroidBinding(
     expired, 'expired_android_secret_abcdefghijklmnopqrstuvwxyz123456')).status, 409);
 });
+
+function policyFixtureId() {
+  return randomBytes(24).toString('base64url');
+}
+
+function seedPolicyLogin(store, userId) {
+  const webSession = policyFixtureId();
+  const refreshToken = policyFixtureId();
+  const expiresAt = Date.now() + 60 * 60_000;
+  store.createSession(tokenHash(webSession), userId, expiresAt);
+  store.createNativeSession(tokenHash(refreshToken), userId, 'Policy test client', expiresAt);
+  return { userId, webSession, refreshToken };
+}
+
+function seedConnectionPolicyFixture() {
+  const database = openDatabase(databasePath);
+  try {
+    const store = createStore(database);
+    const account = () => {
+      const userId = policyFixtureId();
+      database.prepare('INSERT INTO users(id, created_at) VALUES(?, ?)').run(userId, Date.now());
+      return seedPolicyLogin(store, userId);
+    };
+    const owner = account();
+    const otherAccount = account();
+    const sameOwnerNewLogin = seedPolicyLogin(store, owner.userId);
+    const hostId = policyFixtureId();
+    const hostToken = policyFixtureId();
+    const otherHostId = policyFixtureId();
+    const otherHostToken = policyFixtureId();
+    store.createHost(hostId, owner.userId, 'Policy test host', tokenHash(hostToken));
+    store.createHost(otherHostId, owner.userId, 'Second policy test host', tokenHash(otherHostToken));
+    return { owner, sameOwnerNewLogin, otherAccount, hostId, hostToken, otherHostId, otherHostToken };
+  } finally {
+    database.close();
+  }
+}
+
+function policyApi(path, { headers = {}, body } = {}) {
+  return fetch(`http://127.0.0.1:${port}${path}`, {
+    signal: AbortSignal.timeout(6000),
+    method: body === undefined ? 'GET' : 'POST',
+    headers: body === undefined ? headers : { 'content-type': 'application/json', ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+async function policyChannels(account) {
+  const response = await policyApi('/api/client/token/refresh', {
+    body: { refreshToken: account.refreshToken },
+  });
+  assert.equal(response.status, 200);
+  const { accessToken } = await response.json();
+  assert.ok(typeof accessToken === 'string' && accessToken.length >= 32);
+  return {
+    browser: {
+      base: '/api/hosts', list: '/api/account',
+      headers: { cookie: `remoe_session=${account.webSession}`, origin: `http://localhost:${port}` },
+    },
+    native: {
+      base: '/api/client/hosts', list: '/api/client/hosts',
+      headers: { authorization: `Bearer ${accessToken}` },
+    },
+  };
+}
+
+function writePolicy(channel, hostId, body, headers = channel.headers) {
+  return policyApi(`${channel.base}/${hostId}/connection-policy`, { headers, body });
+}
+
+async function setPolicy(channel, hostId, connectionPolicy) {
+  const response = await writePolicy(channel, hostId, { connectionPolicy });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { connectionPolicy });
+}
+
+async function assertHostPolicy(channel, hostId, expected) {
+  const response = await policyApi(channel.list, { headers: channel.headers });
+  assert.equal(response.status, 200);
+  const { hosts } = await response.json();
+  const host = hosts.find((entry) => entry.id === hostId);
+  assert.equal(host?.connectionPolicy, expected);
+  assert.equal(host.supportsTakeoverConfirmation, true);
+  assert.equal(Object.hasOwn(host, 'takeoverId'), false);
+}
+
+function policyInvite(channel, hostId, { headers = {}, query = '' } = {}) {
+  return policyApi(`${channel.base}/${hostId}/connect${query}`, {
+    headers: { ...channel.headers, ...headers }, body: {},
+  });
+}
+
+function policyTakeover(channel, hostId, body, { headers = channel.headers, query = '' } = {}) {
+  return policyApi(`${channel.base}/${hostId}/takeover${query}`, { headers, body });
+}
+
+async function takeoverChallenge(channel, hostId) {
+  const response = await policyInvite(channel, hostId);
+  assert.equal(response.status, 409);
+  const body = await response.json();
+  assert.deepEqual(Object.keys(body).sort(), ['error', 'takeoverId']);
+  assert.ok(body.error === 'Host is already in use', 'Expected a busy host with an explicit confirmation challenge');
+  assert.ok(typeof body.takeoverId === 'string' && /^[A-Za-z0-9_-]{32}$/.test(body.takeoverId),
+    'Expected a 32-character confirmation ID');
+  assert.ok(!response.headers.get('location')?.includes(body.takeoverId), 'Confirmation ID must not enter a URL');
+  return body.takeoverId;
+}
+
+async function assertTakeoverDenied(response, status, { busy = false, takeoverId } = {}) {
+  assert.equal(response.status, status);
+  const text = await response.text();
+  assert.ok(!takeoverId || !text.includes(takeoverId), 'Rejected requests must not echo the confirmation ID');
+  const body = JSON.parse(text);
+  assert.equal(Object.hasOwn(body, 'takeoverId'), false);
+  assert.equal(Object.hasOwn(body, 'invite'), false);
+  if (busy) assert.ok(body.error === 'Host is already in use', 'Expected a busy response without a challenge');
+}
+
+async function assertAutoReconnectDenied(browser, native, hostId) {
+  await assertTakeoverDenied(await policyInvite(browser, hostId, { query: '?reconnect=1' }), 409, { busy: true });
+  await assertTakeoverDenied(await policyInvite(native, hostId, { headers: { 'X-Remoe-Reconnect': '1' } }), 409, { busy: true });
+}
+
+async function inviteSession(response, takeoverId) {
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.deepEqual(Object.keys(body), ['invite']);
+  assert.ok(typeof body.invite === 'string' && (!takeoverId || !body.invite.includes(takeoverId)),
+    'Expected an invitation URL without a confirmation ID');
+  const session = new URL(body.invite).hash.slice(1);
+  assert.ok(/^[A-Za-z0-9_-]{20,64}$/.test(session), 'Expected a server-issued invitation');
+  return session;
+}
+
+function trackPolicySocket(t, socket) {
+  socket.on('error', () => {}); // Awaited events surface errors; cleanup may also terminate a connecting socket.
+  t.after(() => socket.terminate());
+  return socket;
+}
+
+async function registerPolicySocket(t, socket, queued) {
+  trackPolicySocket(t, socket);
+  const messages = on(socket, 'message', { signal: AbortSignal.timeout(6000) });
+  try {
+    const { value: [message, binary] } = await messages.next();
+    assert.equal(binary, false);
+    assert.equal(message.toString(), 'registered');
+    if (queued !== undefined) {
+      const { value: [pending, pendingBinary] } = await messages.next();
+      assert.equal(pendingBinary, true);
+      assert.deepEqual(pending, queued);
+    }
+    return socket;
+  } finally {
+    await messages.return();
+  }
+}
+
+function policyHost(t, { hostId, hostToken }, queued) {
+  return registerPolicySocket(t, new WebSocket(`ws://127.0.0.1:${port}/host`,
+    `remoe-host.${hostId}.${hostToken}`), queued);
+}
+
+function waitForSocketEvent(socket, event) {
+  const pending = once(socket, event, { signal: AbortSignal.timeout(6000) });
+  pending.catch(() => {}); // The caller awaits this later, after the trigger request.
+  return pending;
+}
+
+async function assertPolicyRelay(from, to, payload) {
+  const received = waitForSocketEvent(to, 'message');
+  const bytes = Buffer.from(payload);
+  from.send(bytes);
+  const [data, binary] = await received;
+  assert.equal(binary, true);
+  assert.deepEqual(data, bytes);
+}
+
+async function assertSignalDenied(t, role, session, reason) {
+  const socket = trackPolicySocket(t, connect(role, session));
+  const upgraded = waitForSocketEvent(socket, 'message').then(([data, binary]) => ({ data, binary }));
+  const rejected = waitForSocketEvent(socket, 'unexpected-response').then(([, response]) => {
+    response.resume();
+    return { status: response.statusCode };
+  });
+  const outcome = await Promise.race([upgraded, rejected]);
+  if (outcome.status !== undefined && !reason) {
+    assert.ok([400, 401, 403, 404, 409].includes(outcome.status));
+    return;
+  }
+  assert.equal(outcome.binary, false);
+  if (reason) assert.equal(outcome.data.toString(), `error:${reason}`);
+  else assert.match(outcome.data.toString(), /^error:/);
+}
+
+function countReplacementNotices(socket) {
+  let count = 0;
+  socket.on('message', (message, binary) => {
+    if (!binary && message.toString() === 'session:replaced') count++;
+  });
+  return () => count;
+}
+
+async function assertReplaced(closed) {
+  const [code, reason] = await closed;
+  assert.equal(code, 4001);
+  assert.equal(reason.toString(), 'Replaced by a newer connection');
+}
+
+test('shares host connection policy across browser and native sessions, with owner and input checks',
+  { timeout: 25_000 }, async () => {
+    const { owner, otherAccount, hostId, otherHostId } = seedConnectionPolicyFixture();
+    const { browser, native } = await policyChannels(owner);
+    const foreign = await policyChannels(otherAccount);
+    const replace = { connectionPolicy: 'replace' };
+    await assertHostPolicy(browser, hostId, 'protect');
+    await assertHostPolicy(native, hostId, 'protect');
+    assert.equal((await writePolicy(browser, hostId, replace, { origin: browser.headers.origin })).status, 401);
+    assert.equal((await writePolicy(native, hostId, replace, {})).status, 401);
+    assert.equal((await writePolicy(browser, hostId, replace, {
+      ...browser.headers, origin: 'http://127.0.0.1',
+    })).status, 403);
+    for (const [channel, wrongOwner] of [[browser, foreign.browser], [native, foreign.native]]) {
+      assert.equal((await writePolicy(wrongOwner, hostId, replace)).status, 404);
+      for (const invalid of [{}, { connectionPolicy: 'Replace' }, { connectionPolicy: 1 }, {
+        connectionPolicy: 'replace', extra: true,
+      }]) {
+        assert.equal((await writePolicy(channel, hostId, invalid)).status, 400);
+      }
+      await assertHostPolicy(channel, hostId, 'protect');
+    }
+    await setPolicy(browser, hostId, 'replace');
+    await assertHostPolicy(native, hostId, 'replace');
+    await assertHostPolicy(native, otherHostId, 'protect');
+    await setPolicy(native, hostId, 'takeover');
+    await assertHostPolicy(browser, hostId, 'takeover');
+    await assertHostPolicy(native, hostId, 'takeover');
+    await assertHostPolicy(browser, otherHostId, 'protect');
+    await setPolicy(native, hostId, 'protect');
+    await assertHostPolicy(browser, hostId, 'protect');
+  });
+
+test('replacement revokes an unused invitation and reuses the authenticated host',
+  { timeout: 20_000 }, async (t) => {
+    const fixture = seedConnectionPolicyFixture();
+    const { hostId } = fixture;
+    const { browser, native } = await policyChannels(fixture.owner);
+    const host = await policyHost(t, fixture);
+    const first = await inviteSession(await policyInvite(browser, hostId));
+    assert.equal((await policyInvite(native, hostId)).status, 409); // Default protects the unused invite.
+    const hostNotices = countReplacementNotices(host);
+    await setPolicy(browser, hostId, 'replace');
+    const second = await inviteSession(await policyInvite(native, hostId));
+    assert.ok(first !== second, 'Replacement must issue a new invitation');
+    await assertSignalDenied(t, 'client', first, 'invite-not-found');
+    const client = await registerPolicySocket(t, connect('client', second));
+    await assertPolicyRelay(client, host, 'new invite to original host');
+    await assertPolicyRelay(host, client, 'original host to new invite');
+    // The later relay reached the same ordered socket: no replacement notice preceded it.
+    assert.equal(hostNotices(), 0);
+  });
+
+test('manual replacement closes active peers, queues a successor and ignores the retired client close',
+  { timeout: 25_000 }, async (t) => {
+    const fixture = seedConnectionPolicyFixture();
+    const { hostId } = fixture;
+    const { browser, native } = await policyChannels(fixture.owner);
+    const oldHost = await policyHost(t, fixture);
+    const first = await inviteSession(await policyInvite(native, hostId));
+    const oldClient = await registerPolicySocket(t, connect('client', first));
+    assert.equal((await policyInvite(browser, hostId)).status, 409); // Default protects a live peer.
+    await setPolicy(native, hostId, 'replace');
+    assert.equal((await policyInvite(native, hostId, {
+      headers: { 'X-Remoe-Reconnect': '1' },
+    })).status, 409);
+    assert.equal((await policyInvite(browser, hostId, { query: '?reconnect=1' })).status, 409);
+    await assertPolicyRelay(oldClient, oldHost, 'setting change and auto-resume did not kick peers');
+    await assertPolicyRelay(oldHost, oldClient, 'active session is still attached');
+
+    const oldClientNotices = countReplacementNotices(oldClient);
+    const oldClientClosed = waitForSocketEvent(oldClient, 'close');
+    const oldHostClosed = waitForSocketEvent(oldHost, 'close');
+    const oldHostNotice = waitForSocketEvent(oldHost, 'message');
+    // Hold the retired client close handshake while the successor becomes fully usable.
+    oldClient.pause();
+    const second = await inviteSession(await policyInvite(browser, hostId));
+    assert.ok(first !== second, 'Replacement must issue a new invitation');
+    const [notice, noticeBinary] = await oldHostNotice;
+    assert.equal(noticeBinary, false);
+    assert.equal(notice.toString(), 'session:replaced');
+    await assertReplaced(oldHostClosed);
+    await assertSignalDenied(t, 'client', first, 'invite-not-found');
+    await assertSignalDenied(t, 'host', second); // The invitation cannot substitute for host credentials.
+    // Still in replace mode, but automatic recovery must not consume the waiting invitation.
+    assert.equal((await policyInvite(native, hostId, {
+      headers: { 'X-Remoe-Reconnect': '1' },
+    })).status, 409);
+    const client = await registerPolicySocket(t, connect('client', second));
+    const queued = Buffer.from('queued before the authenticated host reconnects');
+    const pong = waitForSocketEvent(client, 'pong');
+    client.send(queued);
+    client.ping(); // WebSocket order makes the pong a barrier behind the binary frame.
+    await pong;
+    // Switch back while the host is absent, then challenge the same waiting session manually.
+    await setPolicy(browser, hostId, 'protect');
+    assert.equal((await policyInvite(native, hostId)).status, 409);
+    const host = await policyHost(t, fixture, queued);
+    await assertPolicyRelay(host, client, 'new host is attached before retired client close');
+    assert.equal(oldClient.readyState, WebSocket.OPEN);
+    oldClient.resume();
+    await assertReplaced(oldClientClosed);
+    assert.equal(oldClientNotices(), 0);
+
+    await assertPolicyRelay(client, host, 'successor survives retired client close');
+    assert.equal((await policyInvite(native, hostId)).status, 409);
+    await assertPolicyRelay(host, client, 'restored protection preserves the successor');
+  });
+
+test('ordinary client transport loss closes the managed host without a replacement notice',
+  { timeout: 20_000 }, async (t) => {
+    const fixture = seedConnectionPolicyFixture();
+    const { browser } = await policyChannels(fixture.owner);
+    await setPolicy(browser, fixture.hostId, 'replace');
+    const host = await policyHost(t, fixture);
+    const session = await inviteSession(await policyInvite(browser, fixture.hostId));
+    const client = await registerPolicySocket(t, connect('client', session));
+    await assertPolicyRelay(client, host, 'both peers are attached before transport loss');
+    const hostNotices = countReplacementNotices(host);
+    const hostClosed = waitForSocketEvent(host, 'close');
+    client.terminate();
+    const [code, reason] = await hostClosed;
+    assert.equal(code, 4001);
+    assert.equal(reason.toString(), 'Client disconnected');
+    assert.equal(hostNotices(), 0);
+  });
+
+test('takeover confirmation is scoped to the same host, account and specific web or native login',
+  { timeout: 25_000 }, async (t) => {
+    const fixture = seedConnectionPolicyFixture();
+    const { owner, sameOwnerNewLogin, otherAccount, hostId, otherHostId, otherHostToken } = fixture;
+    const { browser, native } = await policyChannels(owner);
+    const newLogin = await policyChannels(sameOwnerNewLogin);
+    const foreign = await policyChannels(otherAccount);
+    await setPolicy(browser, hostId, 'takeover');
+    await setPolicy(native, otherHostId, 'takeover');
+    const host = await policyHost(t, fixture);
+    const otherHost = await policyHost(t, { hostId: otherHostId, hostToken: otherHostToken });
+    const first = await inviteSession(await policyInvite(browser, hostId));
+    const client = await registerPolicySocket(t, connect('client', first));
+    const unrelated = await inviteSession(await policyInvite(native, otherHostId));
+    const unrelatedClient = await registerPolicySocket(t, connect('client', unrelated));
+    const hostNotices = countReplacementNotices(host);
+
+    for (const [channel, secondLogin, otherProtocol, wrongOwner] of [
+      [browser, newLogin.browser, native, foreign.browser],
+      [native, newLogin.native, browser, foreign.native],
+    ]) {
+      const takeoverId = await takeoverChallenge(channel, hostId);
+      const body = { takeoverId };
+      const expectDenied = async (target, destination, status, options) => {
+        await assertTakeoverDenied(await policyTakeover(target, destination, body, options), status, { takeoverId });
+      };
+      const anonymousHeaders = channel === browser ? { origin: browser.headers.origin } : {};
+      await expectDenied(channel, hostId, 401, { headers: anonymousHeaders });
+      await expectDenied(wrongOwner, hostId, 404);
+      await expectDenied(channel, otherHostId, 409); // Same owner, also busy and configured for confirmation.
+      await expectDenied(secondLogin, hostId, 409);
+      await expectDenied(otherProtocol, hostId, 409);
+      for (const invalid of [null, [], {}, { takeoverId: 7 }, { takeoverId: 'a'.repeat(31) },
+        { takeoverId: 'a'.repeat(33) }, { takeoverId: `${'a'.repeat(31)}!` }, { ...body, extra: true }]) {
+        await assertTakeoverDenied(await policyTakeover(channel, hostId, invalid), 400, { takeoverId });
+      }
+      await expectDenied(channel, hostId, 409, { query: '?reconnect=1' });
+      await expectDenied(channel, hostId, 409, { headers: { ...channel.headers, 'X-Remoe-Reconnect': '1' } });
+      await assertHostPolicy(channel, hostId, 'takeover');
+    }
+
+    // Both logout routes make the old credential unauthorized. A new login to the
+    // same account is authorized but cannot confirm the previous login's challenge.
+    const oldWebId = await takeoverChallenge(browser, hostId);
+    const oldNativeId = await takeoverChallenge(native, hostId);
+    assert.equal((await policyApi('/api/auth/logout', { headers: browser.headers, body: {} })).status, 200);
+    assert.equal((await policyApi('/api/client/logout', { body: { refreshToken: owner.refreshToken } })).status, 200);
+    for (const [original, renewed, takeoverId] of [
+      [browser, newLogin.browser, oldWebId], [native, newLogin.native, oldNativeId],
+    ]) {
+      const body = { takeoverId };
+      await assertTakeoverDenied(await policyTakeover(original, hostId, body), 401, { takeoverId });
+      await assertTakeoverDenied(await policyTakeover(renewed, hostId, body), 409, { takeoverId });
+    }
+
+    const takeoverId = await takeoverChallenge(newLogin.browser, hostId);
+    await setPolicy(newLogin.native, hostId, 'protect');
+    await assertTakeoverDenied(await policyTakeover(newLogin.browser, hostId, { takeoverId }), 409, { takeoverId });
+    await assertTakeoverDenied(await policyInvite(newLogin.browser, hostId), 409, { busy: true });
+    await assertPolicyRelay(client, host, 'denied confirmations and policy changes preserve the original client');
+    await assertPolicyRelay(otherHost, unrelatedClient, 'confirmation cannot affect the other busy host');
+    assert.equal(hostNotices(), 0);
+  });
+
+test('web confirmation replaces an active generation; native confirmation can replace its waiting successor',
+  { timeout: 25_000 }, async (t) => {
+    const fixture = seedConnectionPolicyFixture();
+    const { hostId } = fixture;
+    const { browser, native } = await policyChannels(fixture.owner);
+    await setPolicy(native, hostId, 'takeover');
+    const oldHost = await policyHost(t, fixture);
+    const first = await inviteSession(await policyInvite(native, hostId));
+    const oldClient = await registerPolicySocket(t, connect('client', first));
+    // Dismissing a prompt sends no confirmation. Creating another prompt does not replace the peers either.
+    await takeoverChallenge(browser, hostId);
+    await assertAutoReconnectDenied(browser, native, hostId);
+    await assertPolicyRelay(oldClient, oldHost, 'manual probe and automatic retries did not disconnect the client');
+    await assertPolicyRelay(oldHost, oldClient, 'manual probe and automatic retries did not disconnect the host');
+    const retiredGeneration = await takeoverChallenge(native, hostId);
+    const webId = await takeoverChallenge(browser, hostId);
+    const oldHostNotice = waitForSocketEvent(oldHost, 'message');
+    const oldHostClosed = waitForSocketEvent(oldHost, 'close');
+    const oldClientClosed = waitForSocketEvent(oldClient, 'close');
+    const second = await inviteSession(await policyTakeover(browser, hostId, { takeoverId: webId }), webId);
+    assert.ok(second !== first, 'Confirmed takeover must issue a new invitation');
+    const [notice, noticeBinary] = await oldHostNotice;
+    assert.equal(noticeBinary, false);
+    assert.equal(notice.toString(), 'session:replaced');
+    await assertReplaced(oldHostClosed);
+    await assertReplaced(oldClientClosed);
+    await assertSignalDenied(t, 'client', first, 'invite-not-found');
+
+    // The second invitation is awaiting the old host's authenticated re-registration.
+    // The native login is unchanged, so these failures distinguish generation and reconnect intent.
+    await assertTakeoverDenied(await policyTakeover(native, hostId, { takeoverId: retiredGeneration }),
+      409, { takeoverId: retiredGeneration });
+    await assertTakeoverDenied(await policyTakeover(browser, hostId, { takeoverId: webId }), 409, { takeoverId: webId });
+    await assertAutoReconnectDenied(browser, native, hostId);
+    const nativeId = await takeoverChallenge(native, hostId);
+    const third = await inviteSession(await policyTakeover(native, hostId, { takeoverId: nativeId }), nativeId);
+    assert.ok(third !== second, 'Confirmed takeover must revoke the waiting invitation');
+    await assertSignalDenied(t, 'client', second, 'invite-not-found');
+    const client = await registerPolicySocket(t, connect('client', third));
+    const host = await policyHost(t, fixture);
+    await assertPolicyRelay(client, host, 'new client connects through the original host identity');
+    await assertPolicyRelay(host, client, 'newly registered host is attached to the confirmed generation');
+  });
+
+test('native takeover of an unused invite reuses the host and allows only one confirmation',
+  { timeout: 20_000 }, async (t) => {
+    const fixture = seedConnectionPolicyFixture();
+    const { owner, hostId } = fixture;
+    const { browser, native } = await policyChannels(owner);
+    await setPolicy(browser, hostId, 'takeover');
+    const host = await policyHost(t, fixture);
+    const first = await inviteSession(await policyInvite(browser, hostId));
+    const hostNotices = countReplacementNotices(host);
+    // Takeover still requires consent for the unused invitation after the protect-mode reclaim grace.
+    await delay(testStaleConnectGraceMs + 50);
+    const takeoverId = await takeoverChallenge(native, hostId);
+    await assertAutoReconnectDenied(browser, native, hostId);
+    const body = { takeoverId };
+    // Issue the challenge while the old access token is still valid. Refresh invalidates it,
+    // but the same login must still be able to complete the pending confirmation exactly once.
+    const refreshedNative = (await policyChannels(owner)).native;
+    await assertTakeoverDenied(await policyTakeover(native, hostId, body), 401, { takeoverId });
+    const responses = await Promise.all([
+      policyTakeover(refreshedNative, hostId, body),
+      policyTakeover(refreshedNative, hostId, body),
+    ]);
+    assert.deepEqual(responses.map((response) => response.status).sort(), [200, 409]);
+    const second = await inviteSession(responses.find((response) => response.status === 200), takeoverId);
+    await assertTakeoverDenied(responses.find((response) => response.status === 409), 409, { takeoverId });
+    assert.ok(second !== first, 'Confirmed takeover must revoke the unused invitation');
+    await assertSignalDenied(t, 'client', first, 'invite-not-found');
+    const client = await registerPolicySocket(t, connect('client', second));
+    await assertPolicyRelay(client, host, 'confirmed client reaches original authenticated host');
+    await assertPolicyRelay(host, client, 'original host was not closed for an unused invite');
+    assert.equal(hostNotices(), 0);
+  });
+
+test('persists each host connection policy across a signaling server restart',
+  { timeout: 25_000 }, async () => {
+    const { owner, hostId, otherHostId } = seedConnectionPolicyFixture();
+    const { browser } = await policyChannels(owner);
+    await setPolicy(browser, hostId, 'takeover');
+    await setPolicy(browser, otherHostId, 'replace');
+    await stopTestServer();
+    await startTestServer();
+    const afterRestart = await policyChannels(owner);
+    await assertHostPolicy(afterRestart.browser, hostId, 'takeover');
+    await assertHostPolicy(afterRestart.native, hostId, 'takeover');
+    await assertHostPolicy(afterRestart.native, otherHostId, 'replace');
+  });
+
+test('an expired confirmation cannot take over a still-active generation',
+  { timeout: 50_000 }, async (t) => {
+    const fixture = seedConnectionPolicyFixture();
+    const { hostId } = fixture;
+    const { browser } = await policyChannels(fixture.owner);
+    await setPolicy(browser, hostId, 'takeover');
+    const host = await policyHost(t, fixture);
+    const first = await inviteSession(await policyInvite(browser, hostId));
+    const client = await registerPolicySocket(t, connect('client', first));
+    const takeoverId = await takeoverChallenge(browser, hostId);
+    // Exercise the shipped 30-second confirmation lifetime without changing the server's configuration.
+    await delay(30_050);
+    await assertTakeoverDenied(await policyTakeover(browser, hostId, { takeoverId }), 409, { takeoverId });
+    await assertPolicyRelay(host, client, 'confirmation expiry did not disconnect the active client');
+    assert.ok((await takeoverChallenge(browser, hostId)) !== takeoverId, 'A new manual attempt issues a fresh confirmation');
+  });

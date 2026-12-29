@@ -27,6 +27,18 @@ struct CloseHandleOnExit {
     void operator()(void* handle) const noexcept { CloseHandle(handle); }
 };
 using Handle = std::unique_ptr<void, CloseHandleOnExit>;
+
+// A foreground Host can be elevated for input, but a clipboard path is not
+// permission to read as administrator. Use only the same user’s filtered token.
+inline bool needs_user_reader() noexcept {
+    HANDLE raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) return true;
+    Handle token(raw);
+    TOKEN_ELEVATION elevation{};
+    DWORD size = 0;
+    return !GetTokenInformation(raw, TokenElevation, &elevation, sizeof(elevation), &size) ||
+           elevation.TokenIsElevated != 0;
+}
 struct Reply {
     DWORD sequence = 0;
     DWORD count = 0;
@@ -100,6 +112,19 @@ inline std::optional<Capture> capture(DWORD session, DWORD sequence, const FileC
             OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &raw_token)))
         return fail("user_capture_token_failed", GetLastError());
     Handle token(raw_token);
+    TOKEN_ELEVATION elevation{};
+    DWORD info_size = 0;
+    if (!GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof(elevation), &info_size))
+        return fail("user_capture_identity_unknown", GetLastError());
+    const bool restricted_child = elevation.TokenIsElevated != 0;
+    if (restricted_child) {
+        TOKEN_LINKED_TOKEN filtered{};
+        if (!GetTokenInformation(token.get(), TokenLinkedToken, &filtered, sizeof(filtered), &info_size))
+            return fail("user_capture_no_limited_token", GetLastError());
+        token.reset(filtered.LinkedToken);
+        if (!GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof(elevation), &info_size) ||
+            elevation.TokenIsElevated) return fail("user_capture_elevated", ERROR_ACCESS_DENIED);
+    }
     // Explicit application path; no shell or user-selected input in the command line.
     std::wstring exe(32768, L'\0');
     const DWORD chars = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
@@ -145,7 +170,7 @@ inline std::optional<Capture> capture(DWORD session, DWORD sequence, const FileC
         return fail("picker_environment_failed", GetLastError());
     const DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW |
                         (pick ? NORMAL_PRIORITY_CLASS : IDLE_PRIORITY_CLASS);
-    const BOOL started = service
+    const BOOL started = service || restricted_child
         ? CreateProcessAsUserW(token.get(), exe.c_str(), command.data(), nullptr, nullptr, TRUE, flags,
                                pick ? user_env : env.data(), system, &startup.StartupInfo, &process)
         : CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE, flags,

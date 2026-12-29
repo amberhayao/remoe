@@ -1,5 +1,4 @@
 #include "adaptive_stream_controller.h"
-#include "session_extension.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -8,7 +7,14 @@ int main() {
     try {
         using Controller = remoe::AdaptiveStreamController;
         using namespace std::chrono_literals;
-        Controller controller(20'000'000, 60);
+        Controller classic(20'000'000, 60);
+        Controller::NetworkFeedback heavy;
+        heavy.loss_fraction = 0.30;
+        classic.observe_network(heavy, Controller::Clock::time_point{});
+        const auto stable = classic.take_decision();
+        if (!stable || stable->media_bitrate_bps != 17'000'000 || stable->capture_fps != 60)
+            throw std::runtime_error("default connection lost classic rate policy");
+        Controller controller(20'000'000, 60, Controller::Policy::WeakNetwork);
         const auto initial = controller.initial_decision();
         if (initial.media_bitrate_bps != 20'000'000 ||
             initial.pacing_bitrate_bps != 40'000'000 ||
@@ -33,7 +39,7 @@ int main() {
             throw std::runtime_error("high bitrate incorrectly selected a 5 ms burst interval");
         }
 
-        Controller overflow_controller(20'000'000, 60);
+        Controller overflow_controller(20'000'000, 60, Controller::Policy::WeakNetwork);
         local.dropped_batches = 1;
         overflow_controller.observe_local(local);
         auto overflow = overflow_controller.take_decision();
@@ -46,7 +52,7 @@ int main() {
             throw std::runtime_error("repeated feedback bypassed the bitrate cooldown");
         }
 
-        Controller low_rate_controller(6'000'000, 60);
+        Controller low_rate_controller(6'000'000, 60, Controller::Policy::WeakNetwork);
         remoe::AdaptiveStreamController::LocalFeedback late_scheduler;
         late_scheduler.scheduler_lateness_ms = 4.5;
         low_rate_controller.observe_local(late_scheduler);
@@ -56,7 +62,7 @@ int main() {
         }
 
         const Controller::Clock::time_point start{};
-        Controller delay(20'000'000, 60);
+        Controller delay(20'000'000, 60, Controller::Policy::WeakNetwork);
         Controller::NetworkFeedback delivery;
         delivery.delivered_bps = 16'000'000;
         delay.observe_network(delivery, start);
@@ -66,53 +72,25 @@ int main() {
         const auto early = delay.take_decision();
         if (!early || early->media_bitrate_bps != 13'600'000)
             throw std::runtime_error("delay estimate ignored before loss");
-        using Policy = Controller::Policy;
-        for (const bool queue : {false, true}) {
-            Controller weak(20'000'000, 60, Policy::WeakNetwork);
-            weak.observe_network(delivery, start);
-            if (weak.take_decision()) throw std::runtime_error("weak mode used the delivery estimate");
-            auto loss = delivery;
-            loss.loss_fraction = 0.08;
-            weak.observe_network(loss, start);
-            const auto decision = weak.take_decision();
-            if (!decision || decision->media_bitrate_bps != 17'000'000)
-                throw std::runtime_error("weak mode did not use receiver loss");
-            Controller::NetworkFeedback clean;
-            clean.receiver_report = true;
-            weak.observe_network(clean, start + 4s);
-            weak.observe_network(clean, start + 5s);
-            if (queue) {
-                Controller::LocalFeedback queued;
-                queued.queue_delay_ms = 40.0;
-                weak.observe_local(queued, start + 5s + 50ms);
-                weak.observe_local({}, start + 5s + 100ms);
-            } else {
-                Controller::NetworkFeedback nack;
-                nack.nack_packets = 1;
-                weak.observe_network(nack, start + 5s + 50ms);
-            }
-            weak.observe_network(clean, start + 6s);
-            weak.observe_network(clean, start + 7s);
-            if (weak.take_decision()) throw std::runtime_error("weak mode restored rate across recent pressure");
-            weak.observe_network(clean, start + 8s);
-            if (const auto recovered = weak.take_decision(); !recovered || recovered->media_bitrate_bps <= 17'000'000)
-                throw std::runtime_error("weak mode did not recover after three new clean reports");
-        }
+        classic.observe_network(delivery, start + 2s);
+        if (classic.take_decision()) throw std::runtime_error("classic path consumed repair feedback");
 
-        using Extension = remoe::SessionExtension;
-        constexpr Extension handlers[]{Extension::WeakNetwork, Extension::AdaptiveResolution};
-        const std::string weak_offer[]{"x-remoe-weak-network:1"};
-        const std::string resize_offer[]{"x-remoe-adaptive-resolution:1"};
-        const std::string both[]{weak_offer[0], resize_offer[0]};
-        const std::string conflict[]{weak_offer[0], "x-remoe-weak-network:2", resize_offer[0]};
-        if (remoe::accepted_control_extensions(weak_offer, handlers) != static_cast<unsigned>(Extension::WeakNetwork) ||
-            remoe::accepted_control_extensions(resize_offer, handlers) != static_cast<unsigned>(Extension::AdaptiveResolution) ||
-            remoe::accepted_control_extensions(both, handlers) != (16u | 32u) ||
-            remoe::accepted_control_extensions(conflict, handlers) != static_cast<unsigned>(Extension::AdaptiveResolution) ||
-            remoe::accepted_control_extensions({}, handlers) || remoe::accepted_control_extensions(both, {}))
-            throw std::runtime_error("video adaptation options were not negotiated independently");
+        // A sender with no traffic cannot infer a link speed from its idle desktop.
+        Controller held(20'000'000, 30, Controller::Policy::WeakNetwork);
+        held.observe_network(severe, start);
+        auto current = held.take_decision();
+        if (!current || current->capture_fps != 30) throw std::runtime_error("session FPS cap ignored");
+        Controller::NetworkFeedback clean;
+        clean.receiver_report = true;
+        held.observe_network(clean, start + 3s);
+        for (int i = 6; i < 16; ++i) held.observe_local({}, start + i * 1s);
+        if (held.take_decision()) throw std::runtime_error("an idle desktop raised the target");
+        held.observe_network(clean, start + 16s);
+        if (held.take_decision()) throw std::runtime_error("two clean reports triggered probing");
+        held.observe_network(clean, start + 17s);
+        if (!held.take_decision()) throw std::runtime_error("three clean reports did not resume probing");
 
-        Controller jitter(20'000'000, 60);
+        Controller jitter(20'000'000, 60, Controller::Policy::WeakNetwork);
         Controller::NetworkFeedback sample;
         sample.round_trip_time = 20ms;
         jitter.observe_network(sample, start);
@@ -122,7 +100,7 @@ int main() {
         jitter.observe_network(sample, start + 500ms);
         if (!jitter.take_decision()) throw std::runtime_error("sustained RTT ignored");
 
-        Controller burst(20'000'000, 60);
+        Controller burst(20'000'000, 60, Controller::Policy::WeakNetwork);
         sample = {};
         sample.nack_packets = 4;
         burst.observe_network(sample, start);
@@ -131,7 +109,7 @@ int main() {
         burst.observe_network(sample, start + 320ms);
         if (!burst.take_decision()) throw std::runtime_error("split NACK burst ignored");
 
-        Controller mild(20'000'000, 60);
+        Controller mild(20'000'000, 60, Controller::Policy::WeakNetwork);
         sample = {};
         sample.receiver_report = true;
         sample.loss_fraction = 0.025;
@@ -141,7 +119,7 @@ int main() {
             if (!d || d->capture_fps != 60) throw std::runtime_error("mild loss halved capture FPS");
         }
 
-        Controller path(20'000'000, 60);
+        Controller path(20'000'000, 60, Controller::Policy::WeakNetwork);
         sample = {};
         sample.receiver_report = true;
         sample.loss_fraction = 0.30;
@@ -172,7 +150,7 @@ int main() {
 
         // Idealized one-second link model. Feed back the fraction exceeding a
         // 4 Mbps bottleneck, then remove the limit and check convergence.
-        Controller link(20'000'000, 60);
+        Controller link(20'000'000, 60, Controller::Policy::WeakNetwork);
         auto target = link.initial_decision();
         for (int t = 0; t < 60; ++t) {
             const auto capacity = t < 30 ? 4'000'000.0 : 20'000'000.0;
@@ -186,11 +164,11 @@ int main() {
         if (target.media_bitrate_bps != 20'000'000 || target.capture_fps != 60)
             throw std::runtime_error("simulated link did not recover");
 
-        Controller slow(1'000'000, 8);
+        Controller slow(1'000'000, 8, Controller::Policy::WeakNetwork);
         slow.observe_network(severe, start);
         slow.observe_network(severe, start + 1s);
         if (slow.take_decision()) throw std::runtime_error("low user cap exceeded");
-        Controller merged(6'000'000, 60);
+        Controller merged(6'000'000, 60, Controller::Policy::WeakNetwork);
         merged.observe_local(local, start);
         merged.observe_local({}, start + 50ms);
         const auto recovery = merged.take_decision();

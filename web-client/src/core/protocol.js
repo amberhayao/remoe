@@ -1,6 +1,4 @@
-export const PROTOCOL_VERSION = 12;
-const STREAM_STATUS_V12 = PROTOCOL_VERSION;
-const STREAM_STATUS_ATTRIBUTE = `a=x-remoe-stream-status:${STREAM_STATUS_V12}`;
+export const PROTOCOL_VERSION = 11;
 
 export const MAGIC = Object.freeze({
   clientConfig: 0x46434d52,
@@ -82,7 +80,7 @@ export class SignalFrameBuffer {
       if (view.getUint32(0, true) !== MAGIC.signal ||
           view.getUint16(4, true) !== PROTOCOL_VERSION ||
           view.getUint16(6, true) !== 20 || view.getUint16(10, true) !== 0) {
-        throw new Error('信令服务器转发了无效的 protocol v12 bootstrap 帧');
+        throw new Error('信令服务器转发了无效的 protocol v11 bootstrap 帧');
       }
       const type = view.getUint16(8, true);
       const valueSize = view.getUint32(12, true);
@@ -113,7 +111,10 @@ export function encodeClientConfig({
   scalePercent = 100,
   rateControl = 'cbr',
   quality = 28,
-} = {}) {
+} = {}, { version = PROTOCOL_VERSION, flags = 0x0f } = {}) {
+  const knownFlags = version === PROTOCOL_VERSION ? 0x3f : version === 12 ? 0x1ff : -1;
+  if (knownFlags < 0 || !Number.isInteger(flags) || flags < 0 || flags > knownFlags ||
+      (flags & ~knownFlags) !== 0) throw new RangeError('配置版本或能力位无效');
   const fixedQuality = rateControl === 'fixed-quality';
   if (!Number.isInteger(fps) || fps < 1 || fps > 240 ||
       !Number.isFinite(bitrateMbps) || bitrateMbps < 1 || bitrateMbps > 1000 ||
@@ -123,18 +124,18 @@ export function encodeClientConfig({
     throw new RangeError('无效的视频请求参数');
   }
   const bitrate = Math.round(bitrateMbps * 1_000_000);
-  if (bitrate > 1_000_000_000) throw new RangeError('码率超过 protocol v12 上限');
+  if (bitrate > 1_000_000_000) throw new RangeError('码率超过 protocol v11 上限');
   const bytes = new Uint8Array(36);
   const view = new DataView(bytes.buffer);
   view.setUint32(0, MAGIC.clientConfig, true);
-  view.setUint16(4, PROTOCOL_VERSION, true);
+  view.setUint16(4, version, true);
   view.setUint16(6, 36, true);
   view.setUint32(8, fps, true);
   view.setUint32(12, 1, true);
   view.setUint32(16, bitrate, true);
   view.setUint32(20, scalePercent, true);
   // Supports clipboard, Host telemetry, low-latency video, and cursor feedback.
-  view.setUint32(24, 47, true); // includes single-file clipboard capability
+  view.setUint32(24, flags, true);
   view.setUint32(28, fixedQuality ? RATE_CONTROL.fixedQuality : RATE_CONTROL.cbr, true);
   view.setUint32(32, fixedQuality ? quality : 0, true);
   return bytes;
@@ -175,26 +176,9 @@ export function decodeStreamHeader(value) {
   return result;
 }
 
-// Advertise in the signaled SDP only, preserving local WebRTC media and Opus negotiation.
-export function withStreamStatusV12(sdp) {
-  const media = sdp.search(/^m=/m);
-  if (media === -1 || hasStreamStatusV12(sdp)) return sdp;
-  const eol = sdp.includes("\r\n") ? "\r\n" : "\n";
-  return sdp.slice(0, media) + STREAM_STATUS_ATTRIBUTE + eol + sdp.slice(media);
-}
-
-export function hasStreamStatusV12(sdp) {
-  for (const line of sdp.split(/\r?\n/)) {
-    if (line.startsWith("m=")) return false;
-    if (line === STREAM_STATUS_ATTRIBUTE) return true;
-  }
-  return false;
-}
-
-export function decodeStreamStatus(value, v12Agreed = false) {
+export function decodeStreamStatus(value) {
   const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
-  const extended = bytes.byteLength === 24;
-  if (!extended && bytes.byteLength !== 20) throw new Error('Host 返回的 StreamStatus 长度错误');
+  if (bytes.byteLength !== 20 && bytes.byteLength !== 24) throw new Error('Host 返回的 StreamStatus 长度错误');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const pacingBitrate = view.getBigUint64(12, true);
   const result = {
@@ -203,12 +187,10 @@ export function decodeStreamStatus(value, v12Agreed = false) {
     headerSize: view.getUint16(6, true),
     mediaBitrateBps: view.getUint32(8, true),
     pacingBitrateBps: Number(pacingBitrate),
-    // Zero means no sample.
-    encodeTimeUs: extended ? view.getUint32(20, true) || null : null,
+    ...(bytes.byteLength === 24 ? { encodeTimeUs: view.getUint32(20, true) } : {}),
   };
-  if (result.magic !== MAGIC.streamStatus || result.headerSize !== bytes.byteLength ||
-      result.version !== PROTOCOL_VERSION || (extended && !v12Agreed) ||
-      result.mediaBitrateBps > 1_000_000_000 ||
+  if (result.magic !== MAGIC.streamStatus || result.version !== PROTOCOL_VERSION ||
+      result.headerSize !== bytes.byteLength || result.mediaBitrateBps > 1_000_000_000 ||
       pacingBitrate > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new Error('Host 返回了无效或不受支持的 StreamStatus');
   }
@@ -291,6 +273,10 @@ export function encodeInputEvent({ type, flags = 0, value1 = 0, value2 = 0, sequ
       !Number.isInteger(value1) || !Number.isInteger(value2)) {
     throw new RangeError('无效的键鼠输入事件');
   }
+  return inputFrame(type, flags, value1, value2, sequence);
+}
+
+function inputFrame(type, flags, value1, value2, sequence) {
   const bytes = new Uint8Array(24);
   const view = new DataView(bytes.buffer);
   view.setUint32(0, MAGIC.input, true);
@@ -302,6 +288,11 @@ export function encodeInputEvent({ type, flags = 0, value1 = 0, value2 = 0, sequ
   view.setInt32(16, value2, true);
   view.setUint32(20, sequence >>> 0, true);
   return bytes;
+}
+
+// SetTelemetry (16) is a negotiated extension, never a generic keyboard/mouse event.
+export function encodeTelemetryRequest(enabled, sequence) {
+  return inputFrame(16, 0, enabled ? 1 : 0, 0, sequence);
 }
 
 export function encodeKeyFrameRequest(sequence) {

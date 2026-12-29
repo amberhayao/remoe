@@ -1,113 +1,121 @@
+// Covers ClipboardHistory, the retention rules behind the clipboard-history panel.
+//
+// The panel promises "the last 50 text clips, at most 10 MB". Those numbers are only
+// meaningful if the edge cases hold:
+//
+//   * copying the same text twice must not produce two identical rows;
+//   * dropping old items must not leave byte_size_ lying (it decides the next trim);
+//   * a single huge clip must survive alone - dropping it would show "nothing copied".
+//
+// Pure logic, no desktop and no file I/O, so it runs on any machine.
+
 #include "clipboard_history.h"
 
-#include <cstdlib>
-#include <iostream>
+#include <cstdio>
 #include <string>
-#include <vector>
 
 namespace {
 
-void check(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << message << '\n';
-        std::exit(1);
+int g_failures = 0;
+
+void expect(bool condition, const std::string& what) {
+    if (condition) {
+        std::printf("  ok   %s\n", what.c_str());
+        return;
     }
+    std::printf("  FAIL %s\n", what.c_str());
+    ++g_failures;
 }
 
-std::string hex(std::span<const std::uint8_t> bytes) {
-    constexpr std::string_view digits = "0123456789abcdef";
-    std::string result;
-    for (const auto byte : bytes) {
-        result += digits[byte >> 4];
-        result += digits[byte & 15];
-    }
-    return result;
+using remoe::ClipboardHistory;
+
+void test_newest_first() {
+    ClipboardHistory history;
+    history.record("one", 1);
+    history.record("two", 2);
+    history.record("three", 3);
+    expect(history.size() == 3, "three distinct clips are kept");
+    expect(history.entries()[0].text == "three", "the newest clip is first");
+    expect(history.entries()[2].text == "one", "the oldest clip is last");
+    expect(history.entries()[0].timestamp_ms == 3, "the stored timestamp is the recorded one");
+}
+
+void test_empty_is_not_an_entry() {
+    ClipboardHistory history;
+    expect(!history.record("", 1), "empty text does not change the history");
+    expect(history.size() == 0, "clearing the clipboard does not add an empty row");
+}
+
+void test_duplicate_moves_to_front() {
+    ClipboardHistory history;
+    history.record("a", 1);
+    history.record("b", 2);
+    history.record("a", 3);
+    expect(history.size() == 2, "a duplicate is collapsed, not appended");
+    expect(history.entries()[0].text == "a", "the duplicate moves to the front");
+    expect(history.entries()[0].timestamp_ms == 3, "the duplicate refreshes its timestamp");
+    expect(history.entries()[1].text == "b", "the other entry keeps its position");
+}
+
+void test_capacity_is_newest_wins() {
+    ClipboardHistory history(3, ClipboardHistory::kDefaultByteBudget);
+    for (int i = 0; i < 5; ++i) history.record("item" + std::to_string(i), i);
+    expect(history.size() == 3, "capacity limits the number of entries");
+    expect(history.entries()[0].text == "item4", "the newest survives a capacity trim");
+    expect(history.entries()[2].text == "item2", "the oldest beyond capacity is dropped");
+}
+
+void test_byte_budget_keeps_the_newest_alone() {
+    ClipboardHistory history(50, 10);
+    history.record("12345", 1);
+    history.record("67890", 2);
+    expect(history.size() == 2, "two clips fit in the budget");
+    expect(history.byte_size() == 10, "byte_size tracks the stored bytes");
+    history.record("abcdef", 3);
+    // 16 > 10 after the new clip, so the oldest 5-byte clip goes first - but 11 is still over
+    // budget, so the next oldest goes too. The budget is a hard total, not "drop exactly one".
+    expect(history.size() == 1, "old clips are dropped until the total fits the byte budget");
+    expect(history.entries()[0].text == "abcdef", "the new clip is first and survives");
+    expect(history.byte_size() == 6, "byte_size tracks the trimmed total");
+}
+
+void test_single_oversized_clip_survives() {
+    ClipboardHistory history(50, 4);
+    history.record("123456789", 1);
+    expect(history.size() == 1, "an oversized clip is still kept, alone");
+    expect(history.byte_size() == 9, "its bytes are counted even though over budget");
+}
+
+void test_clear_and_limits() {
+    ClipboardHistory history(50, 100);
+    history.record("a", 1);
+    history.record("b", 2);
+    history.clear();
+    expect(history.size() == 0, "clear removes every entry");
+    expect(history.byte_size() == 0, "clear resets the byte count");
+
+    history.record("a", 3);
+    history.record("b", 4);
+    history.set_limits(1, 0);
+    expect(history.size() == 1, "set_limits trims immediately");
+    expect(history.entries()[0].text == "b", "trimming keeps the newest");
 }
 
 } // namespace
 
 int main() {
-    using namespace remoe;
-    ClipboardHistory history;
-    check(history.record("first", 1), "first text not saved");
-    check(history.record("中文😀", 0x0102030405060708), "UTF-8 text not saved");
-    check(!history.record("", 0), "empty text was saved");
-    check(!history.record(std::string_view("x\0y", 3), 0), "NUL text was saved");
-    check(!history.record("\xed\xa0\x80", 0), "invalid UTF-8 was saved");
-    const auto payload = encode_clipboard_history_payload(&history);
-    const auto packet = encode_clipboard_history_chunk(1, payload, 0);
-    // The Android test decodes this same fixed cross-language sample.
-    check(hex(packet) == "434c5048010000002f0000000000000000000000020000000a0000000807060504030201e4b8ade69687f09f98800500000001000000000000006669727374",
-        "wire sample mismatch");
-    const auto decoded = decode_clipboard_history_payload(payload);
-    check(decoded && decoded->entries().size() == 2 && decoded->entries()[0].text == "中文😀", "snapshot round trip");
-    check(!decode_clipboard_history_payload(std::span(payload).first(payload.size() - 1)), "truncated payload accepted");
-    auto modified = payload;
-    modified.push_back(0);
-    check(!decode_clipboard_history_payload(modified), "trailing bytes accepted");
-    modified = payload;
-    modified[4] = 99;
-    check(!decode_clipboard_history_payload(modified), "overlarge count accepted");
-    check(history.record("first", 9) && history.entries().size() == 2 &&
-        history.entries().front().timestamp_ms == 9 && history.entries().front().text == "first", "duplicate move failed");
-
-    std::vector<std::uint8_t> request{0x43, 0x4c, 0x48, 0x51, 1, 0, 0, 0, 1, 0, 0, 0};
-    auto subscription = decode_clipboard_history_request(request);
-    check(subscription && subscription->id == 1 && subscription->subscribe, "subscribe not decoded");
-    request[8] = 0;
-    subscription = decode_clipboard_history_request(request);
-    check(subscription && !subscription->subscribe, "unsubscribe not decoded");
-    request[8] = 2;
-    check(!decode_clipboard_history_request(request), "unknown subscription action accepted");
-    request[8] = 1;
-    request[4] = 0;
-    check(!decode_clipboard_history_request(request), "zero subscription id accepted");
-
-    ClipboardHistory count_limited;
-    for (int i = 0; i < 51; ++i) count_limited.record(std::to_string(i), i);
-    check(count_limited.entries().size() == 50 && count_limited.entries().back().text == "1", "count limit");
-    ClipboardHistory bytes_limited;
-    const auto limit = kClipboardHistoryMaxBytes / 10;
-    for (int i = 0; i < 11; ++i) bytes_limited.record(std::string(limit, static_cast<char>('a' + i)), i);
-    check(bytes_limited.entries().size() == 10 && bytes_limited.entries().back().text.front() == 'b', "byte limit");
-    check(!bytes_limited.record(std::string(limit + 1, 'x'), 0), "oversized entry accepted");
-
-    ClipboardHistoryTransfer transfer;
-    std::size_t buffered = 0;
-    std::size_t chunks = 0;
-    std::size_t snapshots = 0;
-    std::uint32_t wanted = 4;
-    const auto large = encode_clipboard_history_payload(&bytes_limited);
-    const auto pump = [&] {
-        transfer.pump_batch([&](auto& revision) -> std::optional<std::vector<std::uint8_t>> {
-            if (revision) return std::nullopt;
-            revision = 1;
-            ++snapshots;
-            return large;
-        }, [&](auto chunk) {
-            check(chunk.size() <= kClipboardHistoryMaxMessage, "message exceeds control-channel limit");
-            buffered += chunk.size();
-            ++chunks;
-            return true;
-        }, [&] { return buffered; }, [&](auto id) { return id == wanted; });
-    };
-    pump();
-    check(!chunks && !snapshots, "unsolicited data sent");
-    transfer.set_subscription(wanted);
-    buffered = 64 * 1024;
-    pump();
-    check(!chunks && !snapshots, "snapshot allocated under backpressure");
-    buffered = 0;
-    pump();
-    check(chunks == 4 && snapshots == 1 && buffered <= 64 * 1024, "incorrect bounded batch");
-    wanted = 0;
-    buffered = 0;
-    pump();
-    check(chunks == 4, "transfer continued once unsubscribed");
-    transfer.set_subscription(0);
-    wanted = 5;
-    transfer.set_subscription(wanted);
-    pump();
-    check(chunks == 8 && snapshots == 2, "fresh subscription did not start a snapshot");
-    std::cout << "Clipboard history protocol, bounds and transfer checks passed\n";
+    std::printf("clipboard history\n");
+    test_newest_first();
+    test_empty_is_not_an_entry();
+    test_duplicate_moves_to_front();
+    test_capacity_is_newest_wins();
+    test_byte_budget_keeps_the_newest_alone();
+    test_single_oversized_clip_survives();
+    test_clear_and_limits();
+    if (g_failures != 0) {
+        std::printf("%d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("all clipboard-history checks passed\n");
+    return 0;
 }

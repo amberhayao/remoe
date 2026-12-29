@@ -7,7 +7,6 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
-import java.util.concurrent.atomic.AtomicBoolean
 
 class SignalWebSocket(
     private val client: OkHttpClient,
@@ -18,7 +17,8 @@ class SignalWebSocket(
         fun onRegistered()
         fun onBinaryMessage(bytes: ByteArray)
         fun onFailure(message: String, cause: Throwable? = null)
-        fun onClosed(code: Int, reason: String)
+        fun onClosed(reason: String)
+        fun onReplaced()
     }
 
     @Volatile
@@ -27,7 +27,6 @@ class SignalWebSocket(
     private var registered = false
     @Volatile
     private var closedByClient = false
-    private val closeReported = AtomicBoolean(false)
 
     fun connect() {
         check(socket == null) { "signal WebSocket already started" }
@@ -44,7 +43,6 @@ class SignalWebSocket(
 
     private inner class SocketListener : WebSocketListener() {
         override fun onMessage(webSocket: WebSocket, text: String) {
-            if (closedByClient) return
             if (text == "registered" && !registered) {
                 registered = true
                 listener.onRegistered()
@@ -60,7 +58,6 @@ class SignalWebSocket(
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-            if (closedByClient) return
             if (!registered) {
                 listener.onFailure("信令服务器未先确认邀请注册")
                 return
@@ -73,16 +70,16 @@ class SignalWebSocket(
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            // Acknowledge without waiting for the peer to finish its close handshake.
-            webSocket.close(1000, null)
-            reportClose(code, reason)
+            if (!closedByClient && isManagedConnectionReplacement(code, reason)) {
+                // Handle the server close frame now: OkHttp onClosed requires our close reply first.
+                listener.onReplaced()
+                webSocket.close(code, null)
+            }
         }
 
-        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = reportClose(code, reason)
-
-        private fun reportClose(code: Int, reason: String) {
-            if (!closedByClient && closeReported.compareAndSet(false, true)) {
-                listener.onClosed(code, reason.ifBlank { "WSS 已关闭" })
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (!closedByClient && !isManagedConnectionReplacement(code, reason)) {
+                listener.onClosed(reason.ifBlank { "WSS 已关闭" })
             }
         }
     }

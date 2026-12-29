@@ -6,8 +6,8 @@
 namespace remoe {
 
 [[nodiscard]] bool is_running_as_local_system();
-void initialize_service_worker_log();
-void initialize_service_broker_log();
+// Read-only service check. Missing is OK; unknown or active is not.
+[[nodiscard]] bool foreground_host_allowed();
 
 // Installs an automatically started LocalSystem broker. The broker launches the
 // actual Host worker in the active interactive Windows session.

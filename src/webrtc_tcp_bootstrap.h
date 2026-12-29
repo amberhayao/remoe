@@ -28,7 +28,10 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_tcp(
     WebRtcTransport::Callbacks callbacks,
     std::chrono::milliseconds timeout = std::chrono::seconds(15),
     std::vector<std::string> ice_servers = {},
-    std::optional<VideoCodecs> video_codec = std::nullopt,
-    std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate);
+    // The codecs this side will use, in preference order (empty = no video track). For an answerer
+    // these are capabilities and the peer's offer picks among them; for an offerer the first entry
+    // is the codec it declares. See `Configuration::video_codecs`.
+    std::vector<WebRtcTransport::VideoCodec> video_codecs = {},
+    std::optional<std::string> bind_address = std::nullopt);
 
 } // namespace remoe

@@ -9,8 +9,8 @@
 
 namespace remoe {
 namespace {
-constexpr std::uint32_t kMagic = 0x31515652; // RVQ1
-constexpr std::uint32_t kVersion = 2;
+constexpr std::uint32_t kMagic = 0x31565052; // RPV1
+constexpr std::uint32_t kVersion = 1;
 using Record = std::array<unsigned char, 36>;
 std::atomic_uint64_t temporary_sequence{0};
 struct File {
@@ -25,9 +25,9 @@ std::uint32_t read_u32(const Record& bytes, std::size_t offset) {
     for(int i=0;i<4;++i) value |= std::uint32_t(bytes[offset+i])<<(8*i);
     return value;
 }
-std::uint32_t checksum(const Record& bytes, std::size_t length = 32) {
+std::uint32_t checksum(const Record& bytes) {
     std::uint32_t hash=2166136261u;
-    for(std::size_t i=0;i<length;++i) { hash ^= bytes[i]; hash *= 16777619u; }
+    for(std::size_t i=0;i<32;++i) { hash ^= bytes[i]; hash *= 16777619u; }
     return hash;
 }
 }
@@ -41,7 +41,7 @@ std::filesystem::path video_preferences_path() {
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw))) {
         throw std::runtime_error("Could not locate video preferences directory");
     }
-    const std::filesystem::path result=std::filesystem::path(raw)/L"remoe"/L"client-video-settings.bin";
+    const std::filesystem::path result=std::filesystem::path(raw)/L"remoe-paired"/L"client-video-settings.bin";
     CoTaskMemFree(raw);
     return result;
 }
@@ -51,16 +51,15 @@ VideoPreferences load_video_preferences(const std::filesystem::path& path) noexc
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
         if (file.handle==INVALID_HANDLE_VALUE) return {};
         LARGE_INTEGER length{};
-        if (!GetFileSizeEx(file.handle,&length) || (length.QuadPart!=32 && length.QuadPart!=sizeof(Record))) return {};
-        const auto size = static_cast<DWORD>(length.QuadPart);
+        if (!GetFileSizeEx(file.handle,&length) || length.QuadPart!=sizeof(Record)) return {};
         Record bytes{};
+        constexpr auto size = static_cast<DWORD>(sizeof(Record));
         DWORD read=0;
         if (!ReadFile(file.handle,bytes.data(),size,&read,nullptr) || read!=size) return {};
-        const bool legacy = size == 32 && read_u32(bytes,4) == 1;
-        if (read_u32(bytes,0)!=kMagic || (!legacy && (size!=36 || read_u32(bytes,4)!=kVersion)) ||
-            read_u32(bytes,size-4)!=checksum(bytes,size-4) || read_u32(bytes,20)>1) return {};
+        if (read_u32(bytes,0)!=kMagic || read_u32(bytes,4)!=kVersion ||
+            read_u32(bytes,32)!=checksum(bytes) || read_u32(bytes,20)>1) return {};
         VideoPreferences result{read_u32(bytes,8),read_u32(bytes,12),read_u32(bytes,16),
-                                read_u32(bytes,20)!=0,read_u32(bytes,24),legacy ? 96u : read_u32(bytes,28)};
+                                read_u32(bytes,20)!=0,read_u32(bytes,24),read_u32(bytes,28)};
         return valid_video_preferences(result) ? result : VideoPreferences{};
     } catch (...) { return {}; }
 }

@@ -12,7 +12,7 @@
         android:name=".RemoeApplication"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="@string/app_name"
+        android:label="${pairedAppLabel}"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/RemoeTheme"
@@ -30,7 +30,11 @@
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize"
             android:exported="true"
-            android:screenOrientation="unspecified">
+            android:screenOrientation="unspecified"
+            android:windowSoftInputMode="adjustResize">
+            <!-- adjustResize: the type-in panel sits at the bottom of the root, so without this the
+                 soft keyboard simply covers it and the user cannot see what they are typing. Making
+                 the root shrink pushes the panel above the keyboard instead. -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

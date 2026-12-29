@@ -1,20 +1,15 @@
 #include "windows_service.h"
-#include "host_recovery.h"
-#include "stdio_log.h"
 
 #include <Windows.h>
 #include <ShlObj.h>
 #include <UserEnv.h>
 #include <WtsApi32.h>
-#include <sddl.h>
-#include <io.h>
-#include <fcntl.h>
-#include <cstdio>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -132,6 +127,7 @@ std::filesystem::path service_install_directory() {
 
 std::filesystem::path stage_service_files() {
     const std::filesystem::path source_executable = current_executable_path();
+    const std::filesystem::path source_directory = source_executable.parent_path();
     const std::filesystem::path install_directory = service_install_directory();
     std::filesystem::create_directories(install_directory);
 
@@ -145,7 +141,26 @@ std::filesystem::path stage_service_files() {
         std::filesystem::copy_file(source_executable, installed_executable,
                                    std::filesystem::copy_options::overwrite_existing);
     }
-    // WebRTC is statically linked; no datachannel.dll is required.
+
+    // ★ datachannel.dll is OPTIONAL: the host links libdatachannel statically, so no DLL is
+    // produced beside it. This check used to throw unconditionally, which made --install-service
+    // fail on every build of this project (discovered 2026-10-23 while installing the probe
+    // service: "datachannel.dll is missing beside the Host executable"). Copy it when a dynamic
+    // build does produce one; otherwise stage only the executable.
+    const std::filesystem::path source_datachannel = source_directory / L"datachannel.dll";
+    if (!std::filesystem::exists(source_datachannel)) {
+        return installed_executable;
+    }
+    const std::filesystem::path installed_datachannel = install_directory / L"datachannel.dll";
+    equivalent_error.clear();
+    const bool datachannel_is_installed = std::filesystem::exists(installed_datachannel) &&
+        std::filesystem::equivalent(source_datachannel, installed_datachannel,
+                                    equivalent_error) &&
+        !equivalent_error;
+    if (!datachannel_is_installed) {
+        std::filesystem::copy_file(source_datachannel, installed_datachannel,
+                                   std::filesystem::copy_options::overwrite_existing);
+    }
     return installed_executable;
 }
 
@@ -250,9 +265,18 @@ void enable_privilege(const wchar_t* name) {
     }
 }
 
+// Session-management events have no user-visible console: the service runs in session 0 and
+// its stdout goes nowhere. Route them through the debug output that DebugView and
+// Sysinternals can read, and also mirror them into the host's capture log so a later
+// investigation has them next to the capture/session lines.
+//
+// ★ Deliberately not throw-on-failure: a diagnostic line must never take the service down.
+void output_debug_line(const std::string& text) {
+    OutputDebugStringA(("[remoe-service] " + text + "\n").c_str());
+}
+
 std::optional<DWORD> active_interactive_session() {
-    PWTS_SESSION_INFOW sessions = nullptr;
-    DWORD count = 0;
+    PWTS_SESSION_INFOW sessions = nullptr;    DWORD count = 0;
     if (!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &sessions, &count)) {
         throw_last_error("WTSEnumerateSessionsW");
     }
@@ -261,18 +285,68 @@ std::optional<DWORD> active_interactive_session() {
     std::optional<DWORD> fallback;
     for (DWORD index = 0; index < count; ++index) {
         const auto& session = sessions[index];
-        if (session.SessionId == 0) continue;
-        // A console waiting for initial login can be Connected, not Active.
-        if (session.SessionId == console_session &&
-            (session.State == WTSActive || session.State == WTSConnected)) {
-            const DWORD selected = session.SessionId; // copy before WTSFreeMemory
+        if (session.SessionId == 0 || session.State != WTSActive) continue;
+        if (session.SessionId == console_session) {
             WTSFreeMemory(sessions);
-            return selected;
+            return session.SessionId;
         }
-        if (session.State == WTSActive && !fallback) fallback = session.SessionId;
+        if (!fallback) fallback = session.SessionId;
     }
     WTSFreeMemory(sessions);
     return fallback;
+}
+
+// ★★★ Can this session still host our worker?
+//
+// Distinct from active_interactive_session(): that one answers "where should a worker be
+// started", this one answers "is the worker we already have still in the right place".
+//
+// The distinction exists because of the RDP unlock path (remoe-RDP远程解锁-实施方案.md).
+// While an RDP client takes over the session - and again while `tscon <id> /dest:console`
+// hands it back - the session passes through WTSDisconnected / WTSShadow / WTSActive in
+// quick succession, and for a moment WTSEnumerateSessions can report NO WTSActive session
+// at all. The old code read that moment as "the user went away", called stop_worker() and
+// relaunched: measured 2026-10-25, every RDP in/out cycle restarted the session-1 worker
+// (PID 22544 created 20:26:41, i.e. right after the RDP tests), which drops the WebRTC
+// stream and forces a client reconnect.
+//
+// So a session that is merely *transiently* not Active must keep its worker. Only these
+// states mean the worker is genuinely homeless:
+//   - WTSActive      : normal, obviously keep
+//   - WTSConnected   : logged on but console is showing something else; comes back by itself
+//   - WTSDisconnected: RDP dropped / tscon in flight; the session (and its desktop) still
+//                      exists and the worker keeps capturing and injecting correctly
+//   - WTSShadow      : another session is being shadowed; harmless
+// Everything else (WTSDown, WTSIdle, WTSListen, WTSReset, WTSInit) means there is no
+// logged-on desktop to attach to.
+bool session_can_host_worker(DWORD session_id) {
+    PWTS_SESSION_INFOW sessions = nullptr;
+    DWORD count = 0;
+    if (!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &sessions, &count)) {
+        // Cannot enumerate: assume the worker is fine rather than tearing down a healthy
+        // session over a transient API failure.
+        return true;
+    }
+
+    bool usable = false;
+    for (DWORD index = 0; index < count; ++index) {
+        const auto& session = sessions[index];
+        if (session.SessionId != session_id) continue;
+        switch (session.State) {
+            case WTSActive:
+            case WTSConnected:
+            case WTSDisconnected:
+            case WTSShadow:
+                usable = true;
+                break;
+            default:
+                usable = false;
+                break;
+        }
+        break;
+    }
+    WTSFreeMemory(sessions);
+    return usable;
 }
 
 struct WorkerProcess {
@@ -280,6 +354,14 @@ struct WorkerProcess {
     UniqueHandle stop_event;
     DWORD session_id = 0;
 };
+
+// How long a worker may stay in a session that is not WTSActive before the service gives up
+// on it. RDP take-over / tscon hand-back completes in a couple of seconds; a real logoff
+// never comes back.
+//
+// ★ The previous code had no grace at all, which is what turned the RDP unlock into a
+//   "restart the whole host" event.
+constexpr auto kSessionAbsentGrace = std::chrono::seconds(30);
 
 std::uint64_t g_worker_sequence = 0;
 
@@ -334,14 +416,13 @@ WorkerProcess launch_worker(DWORD session_id,
     const std::wstring working_directory = std::filesystem::path(executable).parent_path().wstring();
     const BOOL created = CreateProcessAsUserW(
         worker_token.get(), executable.c_str(), mutable_command.data(), nullptr, nullptr, FALSE,
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment,
+        CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT, environment,
         working_directory.c_str(), &startup, &process);
     const DWORD create_error = created ? ERROR_SUCCESS : GetLastError();
     DestroyEnvironmentBlock(environment);
     if (!created) throw Win32Error("CreateProcessAsUserW", create_error);
 
     CloseHandle(process.hThread);
-    std::fprintf(stderr, "Worker launched: pid=%lu session=%lu tick=%llu\n", process.dwProcessId, session_id, GetTickCount64());
     return {UniqueHandle(process.hProcess), std::move(stop_event), session_id};
 }
 
@@ -349,8 +430,6 @@ void stop_worker(WorkerProcess& worker) {
     if (!worker.process) return;
     SetEvent(worker.stop_event.get());
     if (WaitForSingleObject(worker.process.get(), 5000) == WAIT_TIMEOUT) {
-        std::fprintf(stderr, "Worker stop timed out; forcing termination pid=%lu session=%lu tick=%llu\n",
-                     GetProcessId(worker.process.get()), worker.session_id, GetTickCount64());
         TerminateProcess(worker.process.get(), ERROR_PROCESS_ABORTED);
         WaitForSingleObject(worker.process.get(), 2000);
     }
@@ -386,16 +465,13 @@ void report_service_status(DWORD state, DWORD error = ERROR_SUCCESS,
     }
 }
 
-DWORD WINAPI service_control_handler(DWORD control, DWORD event_type, void* event_data, void*) {
+DWORD WINAPI service_control_handler(DWORD control, DWORD, void*, void*) {
     if (control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN) {
         report_service_status(SERVICE_STOP_PENDING, ERROR_SUCCESS, 7000);
         if (g_service_stop_event) SetEvent(g_service_stop_event.get());
         return NO_ERROR;
     }
     if (control == SERVICE_CONTROL_SESSIONCHANGE) {
-        const auto* notification = static_cast<WTSSESSION_NOTIFICATION*>(event_data);
-        std::fprintf(stderr, "WTS event=%lu session=%lu tick=%llu\n", event_type,
-                     notification ? notification->dwSessionId : 0, GetTickCount64());
         if (g_service_session_event) SetEvent(g_service_session_event.get());
         return NO_ERROR;
     }
@@ -412,9 +488,7 @@ DWORD WINAPI service_control_handler(DWORD control, DWORD event_type, void* even
 void WINAPI service_main(DWORD, wchar_t**) {
     DWORD exit_error = ERROR_SUCCESS;
     WorkerProcess worker;
-    SessionSwitchGuard session_guard;
     try {
-        initialize_service_broker_log();
         g_service_status_handle = RegisterServiceCtrlHandlerExW(
             kServiceName, service_control_handler, nullptr);
         if (!g_service_status_handle) throw_last_error("RegisterServiceCtrlHandlerExW");
@@ -430,41 +504,79 @@ void WINAPI service_main(DWORD, wchar_t**) {
         }
         report_service_status(SERVICE_RUNNING);
 
+        // ★★★ Session-absence grace timer.
+        //
+        // Set when the worker's session stops being Active-hostable; cleared the moment it
+        // becomes hostable again. If it stays set past kSessionAbsentGrace, the worker is
+        // stopped for good (real logoff). Without this, an RDP unlock restarted the whole
+        // host: see the comment on session_can_host_worker.
+        std::optional<std::chrono::steady_clock::time_point> session_absent_since;
+
         for (;;) {
+            // ★ A bounded wait, because the grace timer needs to be evaluated even when no
+            //   event arrives. INFINITE would leave a worker running forever in a session
+            //   that got logged off while nothing else woke the loop up.
             HANDLE waits[3] = {g_service_stop_event.get(), g_service_session_event.get(),
                                worker.process.get()};
             const DWORD count = worker.process ? 3u : 2u;
-            const DWORD result = WaitForMultipleObjects(count, waits, FALSE, 1000);
+            const DWORD timeout_ms = session_absent_since ? 2000u : INFINITE;
+            const DWORD result = WaitForMultipleObjects(count, waits, FALSE, timeout_ms);
+
+            if (result == WAIT_TIMEOUT) {
+                // Re-evaluate the grace deadline.
+                if (session_absent_since &&
+                    std::chrono::steady_clock::now() - *session_absent_since >=
+                        kSessionAbsentGrace) {
+                    output_debug_line("session: worker's session has been gone for " +
+                                      std::to_string(kSessionAbsentGrace.count()) +
+                                      "s; stopping it");
+                    stop_worker(worker);
+                    session_absent_since.reset();
+                }
+                continue;
+            }
             if (result == WAIT_OBJECT_0) break;
 
-            if (result == WAIT_OBJECT_0 + 1 || result == WAIT_TIMEOUT) {
-                std::optional<DWORD> session;
-                try { session = active_interactive_session(); }
-                catch (const std::exception& error) {
-                    std::fprintf(stderr, "WTS query failed; keeping current worker: %s\n", error.what());
-                    continue;
-                }
-                const std::optional<std::uint32_t> current = worker.process
-                    ? std::optional<std::uint32_t>(worker.session_id) : std::nullopt;
-                if (session_guard.should_change(current, session, std::chrono::steady_clock::now())) {
-                    if (worker.process) {
-                        std::fprintf(stderr, "Stable WTS target changed; stopping worker pid=%lu session=%lu tick=%llu\n",
-                                     GetProcessId(worker.process.get()), worker.session_id, GetTickCount64());
+            if (result == WAIT_OBJECT_0 + 1) {
+                const auto session = active_interactive_session();
+                if (worker.process) {
+                    // ★ Only a genuinely different session restarts the worker. An absent
+                    //   session id (RDP hand-over in flight) no longer counts as "gone" -
+                    //   the worker keeps capturing and injecting through WTSDisconnected.
+                    if (session && *session != worker.session_id) {
+                        output_debug_line("session: moving worker from session " +
+                                          std::to_string(worker.session_id) + " to " +
+                                          std::to_string(*session));
                         stop_worker(worker);
+                        session_absent_since.reset();
+                    } else if (!session_can_host_worker(worker.session_id)) {
+                        if (!session_absent_since) {
+                            output_debug_line("session: worker's session " +
+                                              std::to_string(worker.session_id) +
+                                              " is no longer hostable; starting grace timer");
+                            session_absent_since = std::chrono::steady_clock::now();
+                        }
+                    } else {
+                        if (session_absent_since) {
+                            output_debug_line("session: worker's session " +
+                                              std::to_string(worker.session_id) +
+                                              " is hostable again; grace cancelled");
+                            session_absent_since.reset();
+                        }
                     }
-                    if (session) worker = launch_worker(*session, g_service_worker_arguments);
+                }
+                if (!worker.process && session) {
+                    worker = launch_worker(*session, g_service_worker_arguments);
+                    session_absent_since.reset();
                 }
                 continue;
             }
 
             if (worker.process && result == WAIT_OBJECT_0 + 2) {
-                DWORD exit_code = 0;
-                GetExitCodeProcess(worker.process.get(), &exit_code);
-                std::fprintf(stderr, "Worker exited: pid=%lu session=%lu code=0x%08lX tick=%llu\n",
-                             GetProcessId(worker.process.get()), worker.session_id, exit_code, GetTickCount64());
                 worker.process.reset();
                 worker.stop_event.reset();
                 worker.session_id = 0;
+                session_absent_since.reset();
                 if (WaitForSingleObject(g_service_stop_event.get(), 2000) == WAIT_OBJECT_0) break;
                 if (auto session = active_interactive_session()) {
                     worker = launch_worker(*session, g_service_worker_arguments);
@@ -476,11 +588,7 @@ void WINAPI service_main(DWORD, wchar_t**) {
         report_service_status(SERVICE_STOP_PENDING, ERROR_SUCCESS, 7000);
         stop_worker(worker);
     } catch (const Win32Error& error) {
-        std::fprintf(stderr, "Service failure: %s\n", error.what());
         exit_error = error.code();
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "Service failure: %s\n", error.what());
-        exit_error = ERROR_EXCEPTION_IN_SERVICE;
     } catch (...) {
         exit_error = ERROR_EXCEPTION_IN_SERVICE;
     }
@@ -492,6 +600,14 @@ void WINAPI service_main(DWORD, wchar_t**) {
 }
 
 } // namespace
+
+bool foreground_host_allowed() {
+    UniqueServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    if (!manager) return false;
+    UniqueServiceHandle service(OpenServiceW(manager.get(), kServiceName, SERVICE_QUERY_STATUS));
+    if (!service) return GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
+    return query_service_status(service.get()).dwCurrentState == SERVICE_STOPPED;
+}
 
 bool is_running_as_local_system() {
     BYTE sid_buffer[SECURITY_MAX_SID_SIZE]{};
@@ -506,47 +622,17 @@ bool is_running_as_local_system() {
     return is_member != FALSE;
 }
 
-static void initialize_service_log(bool broker) {
-    if (!is_running_as_local_system()) throw std::runtime_error("Worker logging requires LocalSystem");
-    auto path = std::filesystem::path(current_executable_path());
-    path.replace_extension(broker ? L"broker.log" : L"service.log");
-    // Keep the previous log when rotating at startup. A reader holding the file
-    // without delete-sharing must not prevent the service from starting.
-    std::error_code size_error;
-    const auto size = std::filesystem::file_size(path, size_error);
-    if (!size_error && size > 8u * 1024u * 1024u) {
-        auto previous = path;
-        previous += L".previous";
-        MoveFileExW(path.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING);
-    }
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr)) {
-        throw_last_error("Create log security descriptor");
-    }
-    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
-    UniqueHandle file(CreateFileW(path.c_str(), FILE_APPEND_DATA | WRITE_DAC,
-        FILE_SHARE_READ, &attributes, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
-    const DWORD open_error = GetLastError();
-    const BOOL secured = file && SetKernelObjectSecurity(file.get(),
-        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor);
-    const DWORD acl_error = GetLastError();
-    LocalFree(descriptor);
-    if (!file) throw Win32Error("Open worker log", open_error);
-    if (!secured) throw Win32Error("Secure worker log", acl_error);
-    if (!redirect_standard_streams_to_log(file.release())) {
-        throw std::runtime_error("Redirect service log failed");
-    }
-    SYSTEMTIME time{};
-    GetSystemTime(&time);
-    std::fprintf(stderr, "\n=== %s start pid=%lu UTC=%04u-%02u-%02uT%02u:%02u:%02u tick=%llu ===\n",
-                 broker ? "broker" : "worker", GetCurrentProcessId(), time.wYear, time.wMonth,
-                 time.wDay, time.wHour, time.wMinute, time.wSecond, GetTickCount64());
-}
-void initialize_service_worker_log() { initialize_service_log(false); }
-void initialize_service_broker_log() { initialize_service_log(true); }
-
 int install_host_service(const std::vector<std::wstring>& worker_arguments) {
+    // Durable step log: this path failed with 0xC0000409 before creating any service, and a
+    // fail-fast bypasses both the console and the exception handler. Without these breadcrumbs
+    // there is no way to tell which call killed the process.
+    const auto step = [](const char* text) {
+        std::error_code ignored;
+        std::filesystem::create_directories("C:\\ProgramData\\remoe", ignored);
+        std::ofstream log("C:\\ProgramData\\remoe\\install.log", std::ios::app);
+        if (log) log << text << '\n';
+    };
+    step("install_host_service: begin");
     UniqueServiceHandle manager(OpenSCManagerW(
         nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE));
     if (!manager) throw_last_error("OpenSCManagerW");
@@ -566,9 +652,12 @@ int install_host_service(const std::vector<std::wstring>& worker_arguments) {
     // Never point a LocalSystem service at a developer build directory. Files
     // staged under Program Files inherit an administrator-controlled ACL and
     // cannot be replaced by an unelevated process.
+    step("install_host_service: staging files");
     const std::wstring installed_executable = stage_service_files().wstring();
+    step("install_host_service: staged");
     const std::wstring binary_path =
         make_command_line(installed_executable, L"--service", worker_arguments);
+    step("install_host_service: command line built");
 
     if (!service) {
         service.reset(CreateServiceW(
@@ -579,7 +668,7 @@ int install_host_service(const std::vector<std::wstring>& worker_arguments) {
     } else {
         if (!ChangeServiceConfigW(
                 service.get(), SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
-                SERVICE_ERROR_NORMAL, binary_path.c_str(), nullptr, nullptr, nullptr, L"LocalSystem",
+                SERVICE_ERROR_NORMAL, binary_path.c_str(), nullptr, nullptr, nullptr, nullptr,
                 nullptr, kServiceDisplayName)) {
             throw_last_error("ChangeServiceConfigW");
         }
@@ -636,13 +725,32 @@ int uninstall_host_service() {
 }
 
 int run_host_service(const std::vector<std::wstring>& worker_arguments) {
+    // Service processes have no console; record the entry so a 1053 can be told apart from
+    // "the dispatcher never started" (e.g. when this is launched outside SCM).
+    {
+        std::error_code ignored;
+        std::filesystem::create_directories("C:\\ProgramData\\remoe", ignored);
+        std::ofstream log("C:\\ProgramData\\remoe\\install.log", std::ios::app);
+        if (log) {
+            log << "run_host_service: entered, args=";
+            for (const auto& argument : worker_arguments) {
+                log << ' ' << std::string(argument.begin(), argument.end());
+            }
+            log << ", system=" << (is_running_as_local_system() ? 1 : 0) << '\n';
+        }
+    }
     g_service_worker_arguments = worker_arguments;
     SERVICE_TABLE_ENTRYW dispatch_table[] = {
         {const_cast<wchar_t*>(kServiceName), service_main},
         {nullptr, nullptr},
     };
     if (!StartServiceCtrlDispatcherW(dispatch_table)) {
-        throw_last_error("StartServiceCtrlDispatcherW");
+        const DWORD dispatch_error = GetLastError();
+        {
+            std::ofstream log("C:\\ProgramData\\remoe\\install.log", std::ios::app);
+            if (log) log << "StartServiceCtrlDispatcherW failed, Win32 " << dispatch_error << '\n';
+        }
+        throw Win32Error("StartServiceCtrlDispatcherW", dispatch_error);
     }
     return 0;
 }

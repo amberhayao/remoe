@@ -13,16 +13,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
-import java.net.URI
 import java.security.SecureRandom
-import top.ozaoza.remoe.auth.NativeAccess
-import top.ozaoza.remoe.auth.NativeBindingAttempt
-import top.ozaoza.remoe.auth.NativeRefresh
-import top.ozaoza.remoe.auth.NativeSessionScope
-import top.ozaoza.remoe.auth.NativeSessionStore
 import top.ozaoza.remoe.auth.NativeTokens
-import top.ozaoza.remoe.signaling.ConnectionInvite
-import top.ozaoza.remoe.signaling.InviteParser
 
 data class BindingState(
     val bindingId: String,
@@ -31,76 +23,60 @@ data class BindingState(
     val comparisonCode: String?,
 )
 
-internal class ActiveBinding(
-    val attempt: NativeBindingAttempt,
+data class ActiveBinding(
+    val server: HttpUrl,
     val bindingId: String,
     val clientSecret: String,
-) {
-    val server: HttpUrl get() = attempt.server
-}
+)
 
 data class DeviceChallenge(val ceremonyId: String, val challenge: String)
 data class AccessGrant(val accessToken: String, val expiresIn: Int)
-data class HostSummary(val id: String, val name: String, val online: Boolean)
-internal data class ManagedHostInvite(val invite: ConnectionInvite, val connectionId: String?)
-internal sealed class ManagedHostRequest(val path: String, val expectedConnectionId: String?) {
-    data object Connect : ManagedHostRequest("connect", null)
-    class Resume(connectionId: String) : ManagedHostRequest("resume", connectionId)
-    class Takeover(connectionId: String) : ManagedHostRequest("takeover", connectionId)
-}
-internal class BindingHttpFailure(
-    message: String,
-    val status: Int,
-    val code: String? = null,
-    val takeoverAllowed: Boolean = false,
-    val connectionId: String? = null,
-) : IOException(message) {
-    fun takeoverTarget(operation: ManagedHostRequest): String? = connectionId?.takeIf {
-        operation is ManagedHostRequest.Connect && status == 409 && code == "host-in-use" &&
-            takeoverAllowed && it.isNotBlank()
-    }
-}
+data class HostSummary(
+    val id: String,
+    val name: String,
+    val online: Boolean,
+    val connectionPolicy: HostConnectionPolicy? = null,
+    val supportsTakeoverConfirmation: Boolean = false,
+)
 
-internal fun bindingTransport(client: OkHttpClient): OkHttpClient = client.newBuilder()
-    .followRedirects(false)
-    .followSslRedirects(false)
-    .build()
-
-internal class AndroidBindingClient(
-    httpClient: OkHttpClient,
-    private val sessions: NativeSessionStore,
+class AndroidBindingClient(
+    private val httpClient: OkHttpClient,
+    private val serverStore: ServerSettingsStore,
 ) {
-    private val httpClient = bindingTransport(httpClient)
-    val managedSignalTransport: OkHttpClient get() = httpClient
     private val jsonType = "application/json; charset=utf-8".toMediaType()
-    private val conditionalClient by lazy {
-        managedSignalTransport.newBuilder().retryOnConnectionFailure(false).build()
-    }
+    private val oneShotHostClient = httpClient.newBuilder()
+        .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build()
 
-    fun claim(
-        attempt: NativeBindingAttempt,
-        token: String,
-        callback: (Result<Pair<ActiveBinding, BindingState>>) -> Unit,
-    ) {
-        if (!sessions.isPending(attempt)) return stale(callback)
+    /**
+     * 本次该用的信令服务器。
+     *
+     * 绑定时扫码得到的地址在有效认领回调中存进 [serverStore]，之后请求都跟着它走 ——
+     * 换服务器只要扫新二维码，不必重新出包。
+     * 只有「尚未绑定过任何服务器」时，才回退到 [DEFAULT_SERVER]。
+     */
+    internal val server: HttpUrl
+        get() = ServerSelection.resolve(serverStore.current(), DEFAULT_SERVER)
+
+    internal fun selectServer(server: HttpUrl) = serverStore.save(server)
+
+    fun claim(invite: BindInvite, callback: (Result<Pair<ActiveBinding, BindingState>>) -> Unit) {
         val secret = createSecret()
         val body = JSONObject()
-            .put("token", token)
+            .put("token", invite.token)
             .put("clientSecret", secret)
             .put("deviceName", Build.DEVICE.ifBlank { "Android device" })
             .put("deviceModel", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
         val request = Request.Builder()
-            .url(attempt.server.newBuilder().addPathSegments("api/android/bind/claim").build())
+            .url(invite.server.newBuilder().addPathSegments("api/android/bind/claim").build())
             .post(body.toString().toRequestBody(jsonType))
             .build()
         httpClient.newCall(request).enqueue(jsonCallback(callback) { json ->
             val state = parseState(json)
-            ActiveBinding(attempt, state.bindingId, secret) to state
+            ActiveBinding(invite.server, state.bindingId, secret) to state
         })
     }
 
     fun status(binding: ActiveBinding, callback: (Result<BindingState>) -> Unit) {
-        if (!sessions.isPending(binding.attempt)) return stale(callback)
         val url = binding.server.newBuilder()
             .addPathSegments("api/android/bind/status")
             .addQueryParameter("id", binding.bindingId)
@@ -116,7 +92,6 @@ internal class AndroidBindingClient(
         binding: ActiveBinding,
         callback: (Result<DeviceChallenge>) -> Unit,
     ) {
-        if (!sessions.isPending(binding.attempt)) return stale(callback)
         val body = JSONObject().put("bindingId", binding.bindingId)
         postJson(
             binding.server, "api/android/device/register/options", body,
@@ -132,7 +107,6 @@ internal class AndroidBindingClient(
         signature: String,
         callback: (Result<NativeTokens>) -> Unit,
     ) {
-        if (!sessions.isPending(binding.attempt)) return stale(callback)
         val body = JSONObject()
             .put("bindingId", binding.bindingId)
             .put("ceremonyId", ceremonyId)
@@ -145,10 +119,9 @@ internal class AndroidBindingClient(
         )
     }
 
-    fun loginOptions(scope: NativeSessionScope, deviceId: String, callback: (Result<DeviceChallenge>) -> Unit) {
-        if (!sessions.isCurrent(scope)) return stale(callback)
+    fun loginOptions(deviceId: String, targetServer: HttpUrl = server, callback: (Result<DeviceChallenge>) -> Unit) {
         postJson(
-            scope.server,
+            targetServer,
             "api/android/device/login/options",
             JSONObject().put("deviceId", deviceId),
             null,
@@ -159,107 +132,128 @@ internal class AndroidBindingClient(
     }
 
     fun verifyLogin(
-        scope: NativeSessionScope,
         ceremonyId: String,
         deviceId: String,
         signature: String,
+        targetServer: HttpUrl = server,
         callback: (Result<NativeTokens>) -> Unit,
     ) {
-        if (!sessions.isCurrent(scope)) return stale(callback)
         val body = JSONObject()
             .put("ceremonyId", ceremonyId)
             .put("deviceId", deviceId)
             .put("signature", signature)
         postJson(
-            scope.server, "api/android/device/login/verify", body, null, callback, ::parseTokens,
+            targetServer, "api/android/device/login/verify", body, null, callback, ::parseTokens,
         )
     }
 
-    fun refresh(credential: NativeRefresh, callback: (Result<AccessGrant>) -> Unit) {
-        if (!sessions.isCurrent(credential.scope)) return stale(callback)
+    fun refresh(refreshToken: String, targetServer: HttpUrl = server, callback: (Result<AccessGrant>) -> Unit) {
         postJson(
-            credential.scope.server,
+            targetServer,
             "api/client/token/refresh",
-            JSONObject().put("refreshToken", credential.token),
+            JSONObject().put("refreshToken", refreshToken),
             null,
             callback,
-        ) { json ->
-            AccessGrant(json.getString("accessToken"), json.getInt("expiresIn")).also {
-                require(it.accessToken.isNotBlank() && it.expiresIn > 0) { "服务器返回的访问令牌无效" }
-            }
-        }
+        ) { json -> AccessGrant(json.getString("accessToken"), json.getInt("expiresIn")) }
     }
 
-    fun hosts(credential: NativeAccess, callback: (Result<List<HostSummary>>) -> Unit) {
-        if (!sessions.isCurrent(credential.scope)) return stale(callback)
+    fun hosts(accessToken: String, targetServer: HttpUrl = server, callback: (Result<List<HostSummary>>) -> Unit) {
         val request = Request.Builder()
-            .url(credential.scope.server.newBuilder().addPathSegments("api/client/hosts").build())
-            .header("Authorization", "Bearer ${credential.token}")
+            .url(targetServer.newBuilder().addPathSegments("api/client/hosts").build())
+            .header("Authorization", "Bearer $accessToken")
             .get()
             .build()
         httpClient.newCall(request).enqueue(jsonCallback(callback) { json ->
             val hosts = json.getJSONArray("hosts")
             List(hosts.length()) { index ->
                 val host = hosts.getJSONObject(index)
-                HostSummary(host.getString("id"), host.getString("name"), host.getBoolean("online"))
+                HostSummary(
+                    host.getString("id"), host.getString("name"), host.getBoolean("online"),
+                    HostConnectionPolicy.fromWire(host.opt("connectionPolicy")),
+                    supportsManagedTakeover(host.opt("supportsTakeoverConfirmation")),
+                )
+            }
+        })
+    }
+
+    internal class PolicyWriteFailure(val status: Int) : IOException("连接策略未获服务器确认")
+
+    fun setHostConnectionPolicy(
+        hostId: String,
+        accessToken: String,
+        policy: HostConnectionPolicy,
+        targetServer: HttpUrl = server,
+        callback: (Result<HostConnectionPolicy>) -> Unit,
+    ) {
+        val request = managedHostPolicyRequest(targetServer, hostId, accessToken, policy)
+        httpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) = callback(Result.failure(e))
+
+            override fun onResponse(call: Call, response: Response) {
+                val result = runCatching {
+                    response.use {
+                        if (it.code != 200) throw PolicyWriteFailure(it.code)
+                        policy.confirmedBy(JSONObject(it.body.string()).opt("connectionPolicy"))
+                    }
+                }
+                callback(result)
             }
         })
     }
 
     internal fun connectHost(
         hostId: String,
-        credential: NativeAccess,
-        operation: ManagedHostRequest,
-        callback: (Result<ManagedHostInvite>) -> Unit,
-    ): Call? {
-        if (!sessions.isCurrent(credential.scope)) {
-            stale(callback)
-            return null
-        }
-        val server = credential.scope.server
-        val url = server.newBuilder()
-            .addPathSegments("api/client/hosts")
-            .addPathSegment(hostId)
-            .addPathSegment(operation.path)
-            .apply {
-                operation.expectedConnectionId?.let { addQueryParameter("expectedConnectionId", it) }
+        accessToken: String,
+        reconnect: Boolean,
+        targetServer: HttpUrl = server,
+        callback: (Result<ManagedHostConnectResult>) -> Unit,
+    ) {
+        val request = managedHostConnectRequest(targetServer, hostId, accessToken, reconnect)
+        val client = if (reconnect) httpClient else oneShotHostClient
+        client.newCall(request).enqueue(managedHostCallback(callback) { response ->
+            if (response.code == 409) {
+                val json = managedResponseJson(response)
+                val error = json?.opt("error")
+                ManagedHostConnectResult.Confirmation.fromConflict(
+                    response.code, reconnect, error, json?.opt("takeoverId"),
+                    targetServer, hostId, accessToken,
+                ) ?: throw IOException(MANAGED_HOST_BUSY)
+            } else {
+                ManagedHostConnectResult.Invite(managedInvite(response))
             }
-            .build()
-        val request = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer ${credential.token}")
-            .post(JSONObject().toString().toRequestBody(jsonType))
-            .build()
-        val client = if (operation is ManagedHostRequest.Connect) httpClient else conditionalClient
-        val respond: (Result<ManagedHostInvite>) -> Unit = {
-            if (sessions.isCurrent(credential.scope)) callback(it) else stale(callback)
-        }
-        return client.newCall(request).also { call ->
-            call.enqueue(jsonCallback(respond) {
-                val invite = InviteParser.parse(it.getString("invite"))
-                val signal = URI(invite.websocketUrl)
-                val origin = "https://${signal.rawAuthority}".toHttpUrl()
-                require(signal.scheme == "wss" && origin.host == server.host && origin.port == server.port) {
-                    "Host 邀请与当前服务器不同源"
-                }
-                ManagedHostInvite(invite, it.opt("connectionId") as? String)
-            })
+        })
+    }
+
+    internal fun confirmHostTakeover(request: Request, callback: (Result<String>) -> Unit): Call =
+        oneShotHostClient.newCall(request).also { it.enqueue(managedHostCallback(callback, ::managedInvite)) }
+
+    private fun managedInvite(response: Response): String {
+        if (response.code != 200) throw IOException("主机连接请求失败 (${response.code})")
+        return (managedResponseJson(response)?.opt("invite") as? String)?.takeIf { it.isNotBlank() }
+            ?: throw IOException("服务器未返回有效邀请")
+    }
+
+    // Never surface this response body or JSON parser errors in a toast or diagnostics.
+    private fun managedResponseJson(response: Response): JSONObject? =
+        runCatching { JSONObject(response.body.string()) }.getOrNull()
+
+    private fun <T> managedHostCallback(callback: (Result<T>) -> Unit, parse: (Response) -> T) = object : Callback {
+        override fun onFailure(call: Call, e: IOException) = callback(Result.failure(IOException("无法请求主机连接")))
+
+        override fun onResponse(call: Call, response: Response) {
+            callback(runCatching { response.use(parse) })
         }
     }
 
-    fun logout(credential: NativeRefresh, callback: (Result<Unit>) -> Unit) {
-        // Local logout may already have invalidated the scope. Revoke only at its original issuer.
+    fun logout(refreshToken: String, targetServer: HttpUrl = server, callback: (Result<Unit>) -> Unit) {
         postJson(
-            credential.scope.server,
+            targetServer,
             "api/client/logout",
-            JSONObject().put("refreshToken", credential.token),
+            JSONObject().put("refreshToken", refreshToken),
             null,
             callback,
         ) { Unit }
     }
-
-    private fun <T> stale(callback: (Result<T>) -> Unit) =
-        callback(Result.failure(IllegalStateException("账号会话或绑定已变更")))
 
     private fun <T> postJson(
         server: HttpUrl,
@@ -284,24 +278,15 @@ internal class AndroidBindingClient(
         override fun onFailure(call: Call, error: IOException) = callback(Result.failure(error))
 
         override fun onResponse(call: Call, response: Response) {
-            val result = runCatching {
-                response.use {
-                    if (it.code in 300..399) throw BindingHttpFailure("服务器返回重定向，已拒绝", it.code)
-                    val content = it.body.string()
-                    if (!it.isSuccessful) {
-                        val json = runCatching { JSONObject(content) }.getOrNull()
-                        throw BindingHttpFailure(
-                            message = json?.optString("error")?.takeIf(String::isNotBlank) ?: "请求失败 (${it.code})",
-                            status = it.code,
-                            code = json?.opt("code") as? String,
-                            takeoverAllowed = json?.opt("takeoverAllowed") == true,
-                            connectionId = json?.opt("connectionId") as? String,
-                        )
-                    }
-                    transform(JSONObject(content))
+            response.use {
+                try {
+                    val json = JSONObject(it.body.string())
+                    if (!it.isSuccessful) throw IOException(json.optString("error", "请求失败 (${it.code})"))
+                    callback(Result.success(transform(json)))
+                } catch (error: Exception) {
+                    callback(Result.failure(error))
                 }
             }
-            callback(result)
         }
     }
 
@@ -324,6 +309,11 @@ internal class AndroidBindingClient(
     }
 
     companion object {
+        /**
+         * 兜底地址：只在**尚未绑定过任何服务器**时使用。
+         * 绑定之后一律跟着 [ServerSettingsStore] 里记录的地址走（见 [server]）——
+         * 所以换服务器不必改这里、也不必重新出包。
+         */
         val DEFAULT_SERVER: HttpUrl = "https://remoe.oza-oza.top/".toHttpUrl()
     }
 }
