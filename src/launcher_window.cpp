@@ -1,12 +1,12 @@
 #include "launcher_window.h"
 
 #include "account_client.h"
+#include "client_decoder_probe.h"
 #include "client_identity.h"
 #include "client_session_error.h"
 #include "resource.h"
 #include "video_decoder.h"
 #include "video_preferences.h"
-#include "video_window.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -170,6 +171,15 @@ public:
         }
         ShowWindow(window_, SW_SHOW);
         UpdateWindow(window_);
+        // Paint first. The worker never accesses the launcher or its HWNDs.
+        try {
+            codec_probe_ = std::async(std::launch::async, [stop = probe_stop_.get_token()] {
+                return std::span<const DecoderSupport>(client_decoder_support(stop));
+            });
+        } catch (...) {
+            // If the worker cannot start, automatic sessions can still probe on demand.
+            populate_codecs(codec_choice_index(initial_codec_), false);
+        }
         MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
             TranslateMessage(&message);
@@ -177,6 +187,7 @@ public:
         }
         if (task_.valid()) task_.wait();
         if (session_task_.valid()) session_task_.wait();
+        if (codec_probe_.valid()) codec_probe_.wait();
     }
 
 private:
@@ -192,36 +203,38 @@ private:
         return 0; // auto, and anything unrecognised
     }
 
-    // ── This machine's decoding capability ───────────────────────────────────────────────
-    //
-    // Same entry point and same criterion as client_main.cpp's --list-decoders: a codec counts
-    // as available only when a decoder was actually CONSTRUCTED for it, never because a
-    // capability flag said so. It lives in the launcher so that "this machine cannot decode it"
-    // is visible at the moment the choice is made.
-    //
-    // Before this, picking a codec this machine had no decoder for produced a session that
-    // failed part-way through building the decoder: the user saw "the connection closed" and
-    // had no way to tell that their own choice caused it — while "automatic" always worked,
-    // because its mask comes from exactly this probe. That asymmetry is the tell.
-    //
-    // If the probe cannot run (no D3D11 device), local_codecs_ stays empty: nothing is
-    // annotated and nothing is blocked. Saying nothing beats asserting "cannot decode" wrongly.
-    void probe_local_codecs() {
-        // ★★ This runs while the window is still being created (WM_CREATE), so it must not be
-        // able to take the window down with it. probe_video_decoders() already catches
-        // std::exception per backend; this outer guard covers everything else. A probe that
-        // cannot run simply leaves the picker unannotated — which is a far better outcome than
-        // a client that starts and immediately disappears.
-        //
-        // That is not hypothetical: on 2026-09-29 an exception escaping the NVIDIA backend took
-        // the whole process with it, and the visible symptom was exactly "double-click, a
-        // process appears for a moment, then nothing".
+    void populate_codecs(int selection, bool detecting) {
+        // Keep the indices in sync with read_stream_selection, including unsupported choices.
+        const wchar_t* labels[] = {detecting ? L"自动（正在检测解码能力…）" : L"自动（主机选最优）",
+                                   L"AV1", L"H265 (HEVC)", L"H264"};
+        const VideoCodec codecs[] = {VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264};
+        SendMessageW(codec_, CB_RESETCONTENT, 0, 0);
+        for (int index = 0; index < 4; ++index) {
+            std::wstring label = labels[index];
+            if (!local_codecs_.empty()) {
+                if (index == 0) label = L"自动（本机可解 " + widen(local_decodable_list()) + L"）";
+                else label += local_can_decode(codecs[index - 1]) ? L" · 本机可解" : L" · 未检测到解码器";
+            }
+            SendMessageW(codec_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        }
+        SendMessageW(codec_, CB_SETCURSEL, selection, 0);
+    }
+
+    void poll_codec_probe() {
+        if (!codec_probe_.valid() ||
+            codec_probe_.wait_for(std::chrono::seconds(0)) != std::future_status::ready ||
+            SendMessageW(codec_, CB_GETDROPPEDSTATE, 0, 0)) return;
         try {
-            const auto device = VideoWindow::create_render_device();
-            local_codecs_ = probe_video_decoders(device.Get());
+            local_codecs_ = codec_probe_.get();
         } catch (...) {
-            // Leave local_codecs_ empty: nothing is annotated and nothing is blocked.
-            local_codecs_.clear();
+            // An incomplete probe cannot tell us a particular codec is unsupported.
+            local_codecs_ = {};
+        }
+        const auto selected = SendMessageW(codec_, CB_GETCURSEL, 0, 0);
+        populate_codecs(selected == CB_ERR ? 0 : static_cast<int>(selected), false);
+        if (std::exchange(connect_after_probe_, false)) {
+            update_controls();
+            begin_connect();
         }
     }
 
@@ -391,27 +404,7 @@ private:
         add_control(L"STATIC", L"编解码", SS_LEFT, margin, codec_y + 6, 68, kControlHeight - 8);
         codec_ = add_control(L"COMBOBOX", L"", WS_BORDER | CBS_DROPDOWNLIST | WS_VSCROLL,
                              margin + 68, codec_y, 300, 180, kCodecCombo);
-        // ★ Probe once, here, so every entry can say whether THIS machine can decode it.
-        // "Not supported has to be visible" — the same principle as the Android picker, which
-        // keeps the unusable rows in the list and writes the reason next to them instead of
-        // removing them. An unavailable entry stays SELECTABLE on purpose: the picker warns at
-        // connect time and offers the alternatives, rather than silently refusing the choice.
-        probe_local_codecs();
-        {
-            // ★ Index order must stay {auto, AV1, H265, H264} — codec_names[] and codec_values[]
-            // in begin_connect() are indexed by it.
-            const wchar_t* const labels[] = {L"自动（主机选最优）", L"AV1", L"H265 (HEVC)", L"H264"};
-            const VideoCodec codecs[] = {VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264};
-            for (int index = 0; index < 4; ++index) {
-                std::wstring label = labels[index];
-                if (!local_codecs_.empty()) {
-                    if (index == 0) label = L"自动（本机可解 " + widen(local_decodable_list()) + L"）";
-                    else label += local_can_decode(codecs[index - 1]) ? L" · 本机可解" : L" · 未检测到解码器";
-                }
-                SendMessageW(codec_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-            }
-        }
-        SendMessageW(codec_, CB_SETCURSEL, codec_choice_index(initial_codec_), 0);
+        populate_codecs(codec_choice_index(initial_codec_), true);
         // The dropdown shows the annotated labels, so it needs to be wide enough for them.
         SendMessageW(codec_, CB_SETDROPPEDWIDTH, static_cast<WPARAM>(scale(300)), 0);
         add_control(L"STATIC", L"（改完下次连接生效）", SS_LEFT, margin + 376, codec_y + 6, 216,
@@ -586,7 +579,10 @@ private:
     }
 
     void update_controls() {
-        const BOOL idle = task_kind_ == TaskKind::None && !session_running_;
+        const BOOL idle = task_kind_ == TaskKind::None && !session_running_ && !connect_after_probe_;
+        for (HWND control : {hosts_list_, fps_, scale_, fixed_quality_, codec_}) {
+            EnableWindow(control, !connect_after_probe_);
+        }
 #if REMOE_ENABLE_PAIRED_DIRECT
         const bool account_idle = idle && !direct_mode_;
         EnableWindow(direct_mode_check_, idle);
@@ -835,7 +831,14 @@ private:
 #endif
 
     void begin_connect() {
-        if (task_kind_ != TaskKind::None || session_running_) return;
+        if (task_kind_ != TaskKind::None || session_running_ || connect_after_probe_) return;
+        // Preserve the user's click and run the usual forced-codec checks on the UI thread.
+        if (codec_probe_.valid()) {
+            connect_after_probe_ = true;
+            update_controls();
+            set_status("正在检测本机解码能力，完成后将自动连接…");
+            return;
+        }
 #if REMOE_ENABLE_PAIRED_DIRECT
         if (direct_mode_) {
             begin_direct_connect();
@@ -1110,13 +1113,14 @@ private:
             return DefWindowProcW(window_, message, wparam, lparam);
         }
         case WM_TIMER:
+            poll_codec_probe();
             if (task_kind_ != TaskKind::None && task_.valid() &&
                 task_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 finish_task();
             } else if (session_running_ && session_task_.valid() &&
                        session_task_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 finish_remote_session();
-            } else if (task_kind_ == TaskKind::None && authorization_ &&
+            } else if (task_kind_ == TaskKind::None && !connect_after_probe_ && authorization_ &&
 #if REMOE_ENABLE_PAIRED_DIRECT
                         !direct_mode_ &&
 #endif
@@ -1157,6 +1161,8 @@ private:
             }
             return 0;
         case WM_CLOSE:
+            probe_stop_.request_stop();
+            connect_after_probe_ = false;
             try { remember_video_settings(read_video_controls(false)); } catch (...) {}
 #if REMOE_ENABLE_PAIRED_DIRECT
             clear_direct_key_control();
@@ -1220,10 +1226,10 @@ private:
     std::array<HWND, 4> direct_labels_{};
     bool direct_mode_ = false;
 #endif
-    // ★ This machine's decodable codecs, probed once when the launcher opens. Empty means the
-    // probe could not run at all — then nothing is annotated and nothing is blocked, because
-    // "available" is the safe default (see probe_local_codecs).
-    std::vector<DecoderSupport> local_codecs_;
+    std::stop_source probe_stop_;
+    std::future<std::span<const DecoderSupport>> codec_probe_;
+    std::span<const DecoderSupport> local_codecs_;
+    bool connect_after_probe_ = false;
     HFONT font_ = nullptr;
     HFONT title_font_ = nullptr;
     bool font_owned_ = false;

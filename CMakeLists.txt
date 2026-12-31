@@ -649,6 +649,7 @@ if(BUILD_TESTING)
         set_tests_properties(${name} PROPERTIES TIMEOUT 40)
     endfunction()
     paired_ui_test(client_video_mode_test client_video_mode_test)
+    paired_ui_test(client_decoder_probe_test client_decoder_probe_test)
     # Independent upstream regression models that remain usable across both paths.
     paired_ui_test(video_yuv420 video_yuv420_test)
     paired_ui_test(stdio_log stdio_log_test)

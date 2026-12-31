@@ -119,7 +119,7 @@ std::unique_ptr<VideoDecoder> create_video_decoder(VideoCodec codec, ID3D11Devic
                              " decoder is available on this machine — " + reasons);
 }
 
-std::vector<DecoderSupport> probe_video_decoders(ID3D11Device* device) {
+std::vector<DecoderSupport> probe_video_decoders(ID3D11Device* device, std::stop_token stop) {
     std::vector<DecoderSupport> support;
     support.reserve(3);
     for (const VideoCodec codec : {VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264}) {
@@ -132,6 +132,7 @@ std::vector<DecoderSupport> probe_video_decoders(ID3D11Device* device) {
         }
         std::string failures;
         for (const Backend& backend : kBackends) {
+            if (stop.stop_requested()) throw std::runtime_error("decoder probe cancelled");
             try {
                 // Probing has no stream dimensions to offer: it answers "can this machine build
                 // a decoder for this codec at all", not "will this exact stream decode".

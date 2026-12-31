@@ -23,6 +23,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -66,7 +67,8 @@ struct DecoderSupport {
 };
 
 // Every codec, in preference order, each verified by constructing a decoder for it.
-std::vector<DecoderSupport> probe_video_decoders(ID3D11Device* device);
+// Cancellation throws between backends so a partial list is never cached.
+std::vector<DecoderSupport> probe_video_decoders(ID3D11Device* device, std::stop_token stop = {});
 
 // First backend that works for `codec`, in preference order. Throws, naming the codec and
 // every backend's reason, when none does — a missing decoder must be a readable error, not

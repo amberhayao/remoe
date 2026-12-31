@@ -1,4 +1,5 @@
 #include "adaptive_resolution.h"
+#include "client_decoder_probe.h"
 #include "client_input_sender.h"
 #include "client_options.h"
 #include "client_session_error.h"
@@ -924,46 +925,12 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
     // died on the first frame with "no AV1 decoder is available". Advertising everything the
     // code supports is not "automatic" — the OFFER is what decides the codec (rule 72), so it
     // must name only what this machine can actually decode.
-    //
-    // ★ Probe ONCE per process, and only for "automatic":
-    //  1. The host makes the same kind of choice for its own encoder probe.
-    //  2. Probing per session leaks: it builds real decoder sessions for three codecs, and a
-    //     constructor that throws never runs its destructor, so a failing backend's runtime
-    //     stays loaded. That is the shape of "first connection fine, second one broken".
-    // An explicit choice skips the probe entirely — the offer already carries that decision.
-    const bool automatic = options.codec.empty() || options.codec == "auto";
-    std::uint32_t probed_mask = 0;
-    if (automatic) {
-        static const std::uint32_t cached_probe_mask = [] {
-            std::uint32_t mask = 0;
-            Microsoft::WRL::ComPtr<ID3D11Device> probe_device;
-            try {
-                probe_device = remoe::VideoWindow::create_render_device();
-            } catch (const std::runtime_error&) {
-                throw ClientSessionError(ClientSessionError::Graphics);
-            }
-            for (const auto& support : remoe::probe_video_decoders(probe_device.Get())) {
-                if (!support.available()) continue;
-                mask |= remoe::protocol::codec_bit(remoe::codec_wire_value(support.codec));
-            }
-            return mask;
-        }();
-        probed_mask = cached_probe_mask;
-    }
-
     std::vector<VideoCodec> decodable_video_codecs;
     const std::string& forced_codec = options.codec;
-    if (forced_codec.empty() || forced_codec == "auto") {
-        // ★ Only what the probe reported as decodable, in preference order (AV1 > H265 > H264).
-        // Deliberately no "all three" fallback here: if the probe found nothing, offering codecs
-        // this machine cannot decode only moves the failure later (first frame instead of first
-        // connect). The hard guard below still keeps the list non-empty, because an empty list
-        // means "no video m-line at all".
-        for (const auto codec : {VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264}) {
-            if ((probed_mask & remoe::protocol::codec_bit(remoe::codec_wire_value(codec))) != 0) {
-                decodable_video_codecs.push_back(codec);
-            }
-        }
+    const bool automatic = forced_codec.empty() || forced_codec == "auto";
+    if (automatic) {
+        // The launcher warms this cache. Command-line sessions populate it on demand.
+        decodable_video_codecs = remoe::automatic_video_codecs();
     } else if (forced_codec == "av1") {
         decodable_video_codecs = {VideoCodec::Av1};
     } else if (forced_codec == "h265" || forced_codec == "hevc") {
