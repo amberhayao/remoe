@@ -183,6 +183,7 @@ class RtcSession(
     )
     @Volatile
     private var stopped = false
+    internal val replacementKey = Any()
     @Volatile
     var wasReplaced: Boolean = false
         private set
@@ -987,7 +988,7 @@ class RtcSession(
         }
 
         override fun onReplaced() {
-            if (stopped) return
+            // Only the UI knows whether recovery from this transport is still pending.
             wasReplaced = true
             observer.onConnectionReplaced(this@RtcSession)
         }

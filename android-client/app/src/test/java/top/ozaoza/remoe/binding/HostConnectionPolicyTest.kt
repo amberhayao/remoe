@@ -6,9 +6,53 @@ import okio.Buffer
 import org.junit.Assert.*
 import org.junit.Test
 import top.ozaoza.remoe.signaling.isManagedConnectionReplacement
+import top.ozaoza.remoe.signaling.ReplacementOwner
 
 class HostConnectionPolicyTest {
     private val site = "https://policy.invalid/tenant/".toHttpUrl()
+
+    @Test fun serverPolicyOnlyLabelsTheActionAndUnknownHostsStayUsable() {
+        assertEquals(HostConnectionPolicy.PROTECT, HostConnectionPolicy.fromWire("protect"))
+        assertEquals(HostConnectionPolicy.REPLACE, HostConnectionPolicy.fromWire("replace"))
+        assertEquals(HostConnectionPolicy.TAKEOVER, HostConnectionPolicy.fromWire("takeover"))
+        for (invalid in listOf(null, 1, "TAKEOVER", "replace ")) {
+            assertEquals(HostConnectionPolicy.UNKNOWN, HostConnectionPolicy.fromWire(invalid))
+        }
+    }
+
+    @Test fun lateReplacementOnlyStopsRecoveryForItsOwnSession() {
+        val owner = ReplacementOwner()
+        val original = Any()
+        val next = Any()
+        owner.bind(original)
+        assertTrue(owner.matches(original)) // persists while the media session is torn down
+        owner.clear() // disconnect or a fresh manual connection
+        assertFalse(owner.matches(original))
+        owner.bind(original)
+        owner.bind(next) // recovery already established a different session
+        assertFalse(owner.matches(original))
+        assertTrue(owner.matches(next))
+    }
+
+    @Test fun recoveryNeverTakesOverOrChangesTheFullProbeSchedule() {
+        for ((automatic, switched) in listOf(true to true, true to false, false to false)) {
+            val retry = InviteRetryWindow(automatic, switched)
+            val probes = when {
+                switched -> List(4) { 650L } + List(4) { 2000L }
+                automatic -> List(8) { 2000L }
+                else -> emptyList()
+            }
+            val expected = probes + listOf(4000L, 8000L, 12000L, 16000L) + List(7) { 20000L }
+            for (attempt in 1..expected.size + 1) {
+                val reconnect = managedHostReconnect(automatic, attempt)
+                val req = managedHostConnectRequest(site, "pc", "synthetic", reconnect)
+                val flag = if (automatic || attempt > 1) "1" else null
+                assertEquals(flag, req.header("X-Remoe-Reconnect"))
+                assertEquals(flag, req.url.queryParameter("reconnect"))
+                assertEquals(expected.getOrNull(attempt - 1), retry.delayMs(attempt, HostInviteConflict(MANAGED_HOST_BUSY)))
+            }
+        }
+    }
 
     @Test fun onlyHandoverGetsFourShortProbesWithoutChangingAuthorizationOrBudget() {
         val fast = InviteRetryWindow(automatic = true, handover = true)

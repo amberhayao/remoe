@@ -61,6 +61,9 @@ import top.ozaoza.remoe.binding.AndroidBindingClient
 import top.ozaoza.remoe.binding.BindInviteParser
 import top.ozaoza.remoe.binding.BindingState
 import top.ozaoza.remoe.binding.HostSummary
+import top.ozaoza.remoe.binding.HostConnectionPolicy
+import top.ozaoza.remoe.binding.HostInviteConflict
+import top.ozaoza.remoe.signaling.ReplacementOwner
 import top.ozaoza.remoe.binding.ManagedHostConnectResult
 import top.ozaoza.remoe.binding.managedHostReconnect
 import top.ozaoza.remoe.binding.InviteRetryWindow
@@ -165,6 +168,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private var hostListEpoch = 0L
     private var hostRows = emptyList<HostSummary>()
     private var takeoverUiEpoch = 0L
+    private val replacementOwner = ReplacementOwner()
+    private var manualInvitePending = false
     private var takeoverDialog: AlertDialog? = null
     private var takeoverConfirmation: ManagedHostConnectResult.Confirmation? = null
     private var takeoverCall: okhttp3.Call? = null
@@ -1912,7 +1917,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             })
         }
         hostRows.forEach { host ->
-            hostListView.addView(secondaryButton("${if (host.online) "●" else "○"} ${host.name}").apply {
+            val label = if (host.online) "● ${host.name}  ·  ${host.policy.action}" else "○ ${host.name}"
+            hostListView.addView(secondaryButton(label).apply {
                 isEnabled = host.online && session == null
                 setOnClickListener {
                     if (scope.isCurrent() && epoch == hostListEpoch) {
@@ -1920,6 +1926,11 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                     }
                 }
             }, matchWrap(top = 4))
+            if (host.policy != HostConnectionPolicy.UNKNOWN) {
+                hostListView.addView(textView(13f, Color.rgb(164, 182, 199)).apply {
+                    text = "连接策略：${host.policy.label}"
+                }, matchWrap(top = 2))
+            }
         }
     }
 
@@ -1928,7 +1939,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      *
      * ★★ 两条路共用：**用户手动点连接** 与 **回前台自动恢复**。
      *
-     * 手动与自动都可能遇到主机离线或被占用，但仅自动恢复在收到明确冲突后加快探测。
+     * 只有手动首请求能申请接管。普通占用仍按原计划重试，用户可随时重新点选电脑。
+     * 仅自动恢复在收到明确冲突后加快探测。
      * 那个占用标记要等**服务端察觉上一个客户端已经走了**才释放（客户端不干净地消失时，
      * 靠心跳发现，约 30–60 秒），所以"试一次就放弃"必然踩在这个窗口里。
      *
@@ -1950,9 +1962,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         val scope = nativeAuthScope()
         val confirmationEpoch = takeoverUiEpoch
         val reconnect = managedHostReconnect(automatic = manualHost == null, attempt = attempt)
+        if (!reconnect) manualInvitePending = true
         app.diagnosticLog.append(
             "lifecycle",
-            "$tag: requesting a fresh invite ($attempt)",
+            "$tag: requesting a fresh invite ($attempt), reconnect=$reconnect, policy=${manualHost?.policy}",
         )
         withAccess(
             scope = scope,
@@ -1961,6 +1974,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                     app.diagnosticLog.append("lifecycle", "$tag: stale token failure ignored")
                     return@withAccess
                 }
+                if (!reconnect) manualInvitePending = false
                 onInviteUnavailable(scope, hostId, attempt, tag, onInvite, error, retry)
             },
         ) { accessToken ->
@@ -1986,6 +2000,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                         return@postUi
                     }
                     if (manualHost == null && (takeoverDialog != null || takeoverCall != null)) return@postUi
+                    if (!reconnect) manualInvitePending = false
                     result.onSuccess { response ->
                         when (response) {
                             is ManagedHostConnectResult.Invite -> {
@@ -1994,6 +2009,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                             }
                             is ManagedHostConnectResult.Confirmation -> {
                                 if (manualHost != null && !reconnect) {
+                                    app.diagnosticLog.append("lifecycle", "connect: confirmation offered")
                                     showManagedTakeover(manualHost, scope, generation, confirmationEpoch, response, onInvite)
                                 } else {
                                     response.discard()
@@ -2117,7 +2133,9 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             if (attempt == 1) {
                 // 远程会话里 `showStatus` 挂在 GONE 的 `controlPanel` 上（铁律 58）；只有 Toast 一定看得见。
                 toast(
-                    if (message.contains("already in use", ignoreCase = true)) {
+                    if (tag == TAG_MANUAL && error is HostInviteConflict && error.occupied) {
+                        "电脑正在使用，将继续重试。可重新点选电脑申请连接。".also { bindingStatusView.text = it }
+                    } else if (message.contains("already in use", ignoreCase = true)) {
                         "主机仍被上一次会话占用，正在等待释放…"
                     } else {
                         "暂时拿不到连接，正在重试…"
@@ -2145,7 +2163,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     }
 
     private fun connectManagedHost(host: HostSummary, audioBitrateKbps: Int?) {
-        if (session != null || connectionPreparing || takeoverCall != null) return
+        if (session != null || connectionPreparing || takeoverCall != null || takeoverDialog != null) return
+        if (manualInvitePending) return toast("正在申请连接，请稍候…")
         cancelPendingResumeRetries()
         bindingStatusView.text = "正在请求 Host 连接…"
         requestInviteWithRetry(host.id, attempt = 1, tag = TAG_MANUAL, manualHost = host) { managedInvite ->
@@ -2357,6 +2376,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                             foregroundWifi = { appInForeground && routes?.wifi == true },
                         )
                         session = readySession
+                        replacementOwner.bind(readySession.replacementKey)
                         routes?.newSession()
                         displays = readyDisplays
                         connectionPreparing = false
@@ -2975,7 +2995,11 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     }
 
     override fun onConnectionReplaced(reporter: RtcSession) = postUi {
-        if (session === reporter) stopReplacedSession()
+        // A media failure can detach the old session before the WSS close reaches the UI.
+        if (session === reporter || (userWantsConnected && replacementOwner.matches(reporter.replacementKey))) {
+            app.diagnosticLog.append("lifecycle", "takeover: stopped current session or pending recovery")
+            stopReplacedSession()
+        }
     }
 
     private fun stopReplacedSession() {
@@ -5569,6 +5593,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      */
     private fun cancelPendingResumeRetries() {
         resumeRetryGeneration.incrementAndGet()
+        manualInvitePending = false
+        replacementOwner.clear()
         cancelManagedTakeover()
     }
 

@@ -35,6 +35,7 @@ data class HostSummary(
     val id: String,
     val name: String,
     val online: Boolean,
+    val policy: HostConnectionPolicy = HostConnectionPolicy.UNKNOWN,
 )
 
 class AndroidBindingClient(
@@ -167,6 +168,7 @@ class AndroidBindingClient(
                 val host = hosts.getJSONObject(index)
                 HostSummary(
                     host.getString("id"), host.getString("name"), host.getBoolean("online"),
+                    HostConnectionPolicy.fromWire(host.opt("connectionPolicy")),
                 )
             }
         })
