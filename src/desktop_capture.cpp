@@ -255,6 +255,7 @@ bool DesktopCapture::acquire(ID3D11Texture2D* destination, std::uint32_t content
                              std::uint32_t content_height,
                              std::chrono::milliseconds timeout, bool& no_frame) {
     refresh_geometry();
+    last_fault_ = {};
     no_frame = false;
     if (!duplication_) {
         const HRESULT recreate = try_create_duplication();
@@ -271,6 +272,7 @@ bool DesktopCapture::acquire(ID3D11Texture2D* destination, std::uint32_t content
             //
             // no_frame stays false: this IS a failure, and the loop's retry and
             // rebuild logic is exactly what a broken duplication needs.
+            last_fault_ = {"DuplicateOutput", recreate};
             return false;
         }
     }
@@ -293,13 +295,16 @@ bool DesktopCapture::acquire(ID3D11Texture2D* destination, std::uint32_t content
         // switches the visible input desktop to Winsta0\Winlogon; an ordinary
         // user process resumes once Windows returns to Default.
         duplication_.Reset();
+        last_fault_ = {"AcquireNextFrame", hr};
         return false;
     }
 
     DuplicationFrameRelease guard{duplication_};
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> source;
-    if (FAILED(resource.As(&source))) {
+    const HRESULT texture_hr = resource.As(&source);
+    if (FAILED(texture_hr)) {
+        last_fault_ = {"QueryTexture", texture_hr};
         duplication_.Reset();
         return false;
     }
@@ -331,6 +336,7 @@ bool DesktopCapture::acquire(ID3D11Texture2D* destination, std::uint32_t content
         scaler_destination_height_ = 0;
         scaler_source_format_ = DXGI_FORMAT_UNKNOWN;
         scaler_destination_format_ = DXGI_FORMAT_UNKNOWN;
+        last_fault_ = {"ScaleTexture", E_FAIL};
         return false;
     }
 

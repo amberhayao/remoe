@@ -10,6 +10,37 @@ import okio.BufferedSink
 private val managedJson = "application/json; charset=utf-8".toMediaType()
 internal const val MANAGED_HOST_BUSY = "Host is already in use"
 
+/** Only expose known protocol errors, never arbitrary server text or a takeover ID. */
+internal class HostInviteConflict(error: Any?) : java.io.IOException(
+    when (error) {
+        MANAGED_HOST_BUSY -> MANAGED_HOST_BUSY
+        "Host is offline" -> "主机离线"
+        else -> "主机连接请求冲突 (409)"
+    },
+) {
+    val waitingForHost = error == MANAGED_HOST_BUSY || error == "Host is offline"
+}
+
+/** Per invite chain, called serially on the main thread. Fast probes do not spend
+ * the normal long-tail budget while the previous Host is still being released. */
+internal class InviteRetryWindow(
+    private val automatic: Boolean,
+    private val handover: Boolean = false,
+) {
+    private var probes = 0
+
+    fun delayMs(attempt: Int, error: Throwable): Long? {
+        if (automatic && error is HostInviteConflict && error.waitingForHost && probes < 8) {
+            probes++
+            if (handover && probes <= 4) return 650L
+            return 2_000L
+        }
+        val normalAttempt = attempt - probes
+        if (normalAttempt >= 12) return null
+        return minOf(4_000L * normalAttempt, 20_000L)
+    }
+}
+
 internal sealed interface ManagedHostConnectResult {
     class Invite(val value: String) : ManagedHostConnectResult
 

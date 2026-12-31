@@ -188,7 +188,7 @@ class AndroidBindingClient(
                 ManagedHostConnectResult.Confirmation.fromConflict(
                     response.code, reconnect, error, json?.opt("takeoverId"),
                     targetServer, hostId, accessToken,
-                ) ?: throw IOException(MANAGED_HOST_BUSY)
+                ) ?: throw HostInviteConflict(error)
             } else {
                 ManagedHostConnectResult.Invite(managedInvite(response))
             }

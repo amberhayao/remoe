@@ -63,6 +63,7 @@ import top.ozaoza.remoe.binding.BindingState
 import top.ozaoza.remoe.binding.HostSummary
 import top.ozaoza.remoe.binding.ManagedHostConnectResult
 import top.ozaoza.remoe.binding.managedHostReconnect
+import top.ozaoza.remoe.binding.InviteRetryWindow
 import top.ozaoza.remoe.binding.QrScannerActivity
 import top.ozaoza.remoe.binding.ServerSettingsStore
 import top.ozaoza.remoe.input.AndroidKeyMapper
@@ -99,6 +100,7 @@ import top.ozaoza.remoe.rtc.OpusSdp
 import top.ozaoza.remoe.rtc.RtcSession
 import top.ozaoza.remoe.rtc.SessionDisplays
 import top.ozaoza.remoe.rtc.SessionResumePolicy
+import top.ozaoza.remoe.rtc.StreamRouteMonitor
 import top.ozaoza.remoe.rtc.TextureViewVideoRenderer
 import top.ozaoza.remoe.signaling.ConnectionInvite
 import top.ozaoza.remoe.signaling.InviteParser
@@ -169,6 +171,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private lateinit var controlPanel: ScrollView
     private lateinit var remoteToolbar: RemoteActionBar
     private lateinit var performanceButton: RemoteActionButton
+    private lateinit var soundButton: RemoteActionButton
     private lateinit var scrollStepButton: RemoteActionButton
     /** 触屏/旋转 carry a mode, and their labels hide themselves — the highlight is the only cue. */
     private lateinit var touchModeButton: RemoteActionButton
@@ -529,6 +532,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         val invite: ConnectionInvite,
         val config: ClientConfig,
         val audioBitrateKbps: Int?,
+        val muted: Boolean = false,
     )
 
     private var lastConnection: ConnectionRequest? = null
@@ -537,7 +541,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private var userWantsConnected = false
 
     /** Activity 是否在前台。决定"会话死了"是当场报错还是留到回前台再恢复。 */
-    private var appInForeground = true
+    @Volatile private var appInForeground = true
+    @Volatile private var routes: StreamRouteMonitor? = null
 
     /** 回前台时恢复挂起或意外断开的会话。 */
     private var resumePending = false
@@ -714,6 +719,11 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         super.onCreate(savedInstanceState)
         volumeControlStream = AudioManager.STREAM_MUSIC
         app = application as RemoeApplication
+        routes = runCatching {
+            getSystemService(android.net.ConnectivityManager::class.java)?.let { manager ->
+                StreamRouteMonitor(manager).also { it.start(bindingHandler) }
+            }
+        }.getOrNull()
         // ★ 服务器地址跟着绑定二维码走：扫码认领后由 client 存进 ServerSettingsStore，
         //   之后的 refresh/hosts/connect/login 都用它。见 AndroidBindingClient.server（2026-10-08）。
         bindingClient = AndroidBindingClient(app.httpClient, ServerSettingsStore(this))
@@ -786,6 +796,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         // 「编解码」和上面三个并列，但它改的是**下一次连接**：格式进了 SDP 与之后的每一个包，
         // 中途换需要重新协商，所以面板里明确写"重连生效"而不是假装当前会话会变。
         remoteToolbar.add("codec", RemoteActionIcon.CODEC, "编解码") { showCodecPicker() }
+        soundButton = remoteToolbar.add("sound", RemoteActionIcon.MUTED, "声音") { toggleRemoteSound() }
+        updateSoundButton()
         remoteToolbar.add("typing", RemoteActionIcon.TYPING, "打字") { openSystemInput() }
         // 剪贴板历史（host 0.8.15+）。放在「打字」旁边：两者都是"把文字搬来搬去"。
         remoteToolbar.add("clipboard", RemoteActionIcon.CLIPBOARD, "剪贴板") {
@@ -1916,7 +1928,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      *
      * ★★ 两条路共用：**用户手动点连接** 与 **回前台自动恢复**。
      *
-     * 共用的理由：它们遇到的拒绝就是同一件事 —— 服务端 `Host is already in use`。
+     * 手动与自动都可能遇到主机离线或被占用，但仅自动恢复在收到明确冲突后加快探测。
      * 那个占用标记要等**服务端察觉上一个客户端已经走了**才释放（客户端不干净地消失时，
      * 靠心跳发现，约 30–60 秒），所以"试一次就放弃"必然踩在这个窗口里。
      *
@@ -1930,6 +1942,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         attempt: Int,
         tag: String,
         manualHost: HostSummary? = null,
+        retry: InviteRetryWindow = InviteRetryWindow(automatic = tag == TAG_RESUME),
         onInvite: (String) -> Unit,
     ) {
         if (manualHost == null && (takeoverDialog != null || takeoverCall != null)) return
@@ -1939,7 +1952,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         val reconnect = managedHostReconnect(automatic = manualHost == null, attempt = attempt)
         app.diagnosticLog.append(
             "lifecycle",
-            "$tag: requesting a fresh invite ($attempt/$MAX_RESUME_INVITE_ATTEMPTS)",
+            "$tag: requesting a fresh invite ($attempt)",
         )
         withAccess(
             scope = scope,
@@ -1948,7 +1961,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                     app.diagnosticLog.append("lifecycle", "$tag: stale token failure ignored")
                     return@withAccess
                 }
-                onInviteUnavailable(scope, hostId, attempt, tag, onInvite, error)
+                onInviteUnavailable(scope, hostId, attempt, tag, onInvite, error, retry)
             },
         ) { accessToken ->
             if (resumeRetryGeneration.get() != generation) return@withAccess
@@ -1988,7 +2001,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                             }
                         }
                     }.onFailure { error ->
-                        onInviteUnavailable(scope, hostId, attempt, tag, onInvite, error)
+                        onInviteUnavailable(scope, hostId, attempt, tag, onInvite, error, retry)
                     }
                 }
             }
@@ -2079,7 +2092,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     /**
      * 拿不到新邀请（多半是"主机仍被占用"，也可能只是网络没醒）⇒ **隔一会儿再试**，试完才放弃。
      *
-     * ★ 与服务端释放窗口对齐：12 次 × 最多 20 秒 ≈ 2.5 分钟。
+     * 短探测结束后仍保留原本的长退避预算。
      * ★ 与"会话失败"的重试预算**分开**：那是"连上了又断"，这是"还没连上"，节奏不同。
      */
     private fun onInviteUnavailable(
@@ -2089,18 +2102,16 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         tag: String,
         onInvite: (String) -> Unit,
         error: Throwable,
+        retry: InviteRetryWindow,
     ) {
         val message = error.message ?: error.javaClass.simpleName
         app.diagnosticLog.append(
             "lifecycle",
-            "$tag: invite unavailable ($attempt/$MAX_RESUME_INVITE_ATTEMPTS): $message",
+            "$tag: invite unavailable ($attempt): $message",
         )
         val stillWanted = if (tag == TAG_RESUME) userWantsConnected && lastConnection != null else true
-        if (attempt < MAX_RESUME_INVITE_ATTEMPTS && stillWanted) {
-            val delay = minOf(
-                RESUME_INVITE_RETRY_DELAY_MS * attempt,
-                RESUME_INVITE_RETRY_MAX_DELAY_MS,
-            )
+        val delay = if (stillWanted) retry.delayMs(attempt, error) else null
+        if (delay != null) {
             val generation = resumeRetryGeneration.get()
             app.diagnosticLog.append("lifecycle", "$tag: retrying in ${delay}ms")
             if (attempt == 1) {
@@ -2116,7 +2127,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             bindingHandler.postDelayed(
                 {
                     if (scope.isCurrent() && resumeRetryGeneration.get() == generation) {
-                        requestInviteWithRetry(hostId, attempt + 1, tag, onInvite = onInvite)
+                        requestInviteWithRetry(hostId, attempt + 1, tag, retry = retry, onInvite = onInvite)
                     } else {
                         app.diagnosticLog.append("lifecycle", "$tag: retry cancelled")
                     }
@@ -2162,6 +2173,48 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                 }
             }
         }
+    }
+
+    private fun updateSoundButton() {
+        val playing = session?.audioPlaying == true
+        soundButton.active = playing
+        soundButton.setIcon(if (playing) RemoteActionIcon.SOUND else RemoteActionIcon.MUTED)
+        soundButton.contentDescription = if (playing) "声音已开启，点按静音" else "声音已关闭，点按开启"
+    }
+
+    private fun toggleRemoteSound() {
+        val active = session ?: return toast("正在连接，请稍后再试")
+        val request = lastConnection ?: return
+        if (connectionPreparing || active.isClosed || active.wasReplaced) return
+        if (request.audioBitrateKbps == null) {
+            if (request.hostId == null) {
+                infoDialog("声音", "请在连接前勾选「接收电脑声音」，再使用新邀请连接。")
+                return
+            }
+            val bitrate = enteredAudioBitrate() ?: OpusSdp.DEFAULT_BITRATE_KBPS
+            AlertDialog.Builder(this)
+                .setTitle("开启电脑声音")
+                .setMessage("本次连接没有请求音频。开启后将短暂重连，不改变下次手动连接的设置。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("开启并重连") { _, _ ->
+                    if (session === active && lastConnection === request && userWantsConnected &&
+                        !active.wasReplaced && !active.isClosed && appInForeground &&
+                        takeoverDialog == null && takeoverCall == null) {
+                        lastConnection = request.copy(audioBitrateKbps = bitrate, muted = false)
+                        resumeConnectionNow("开启电脑声音")
+                    }
+                }.show()
+            return
+        }
+        if (!active.audioAvailable) {
+            toast(if (firstFrameDrawn.get()) "本次连接没有可用音轨，请检查主机声音设置" else "正在连接音频…")
+            return
+        }
+        val play = !active.audioPlaying
+        if (!active.setPlaybackEnabled(play)) return toast("声音切换失败，请重试")
+        lastConnection = request.copy(muted = !play)
+        updateSoundButton()
+        toast(if (play) "电脑声音已开启" else "电脑声音已静音")
     }
 
     private fun enteredAudioBitrate(): Int? =
@@ -2248,6 +2301,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      * 否则自动恢复会走一条和手动连接不同的路径，而那条路径平时没人会去测。
      */
     private fun startSession(invite: ConnectionInvite, config: ClientConfig, audioBitrateKbps: Int? = null) {
+        updateSoundButton()
         // ★ 新会话从"还没收到过帧"开始。留着上一会话的时间戳，它会在第一帧到达之前就被
         //   `onStart` 判成"好久没帧了"，于是刚回来又重连一次 —— 变成来回重连。
         lastFrameAtMs.set(0)
@@ -2297,10 +2351,13 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                             codecMask = videoSettingsStore.loadCodecMask(),
                             receiveAudio = audioBitrateKbps != null,
                             audioBitrateKbps = audioBitrateKbps ?: OpusSdp.DEFAULT_BITRATE_KBPS,
+                            initiallyMuted = lastConnection?.muted == true,
                             weakNetwork = videoSettingsStore.weakNetwork,
                             dynamicResolution = videoSettingsStore.dynamicResolution,
+                            foregroundWifi = { appInForeground && routes?.wifi == true },
                         )
                         session = readySession
+                        routes?.newSession()
                         displays = readyDisplays
                         connectionPreparing = false
                         // 准备阶段结束了 —— 撤掉兜底看门狗（后面交给 firstFrameWatchdog）。
@@ -2674,6 +2731,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         // The stream is up, so a subscription can now actually be delivered. The panel may well have
         // been left open across a reconnect, and this is what restores the "编码耗时" readout then.
         syncHostTelemetrySubscription()
+        updateSoundButton()
         // Keep the desktop size for the geometry readout — see `lastStreamHeader`.
         lastStreamHeader = header
         val rate = if (header.rateControl == VideoRateControl.FIXED_QUALITY) {
@@ -2927,6 +2985,20 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         if (appInForeground) toast(message)
     }
 
+    override fun onLinkCheck(reporter: RtcSession) {
+        // Check the route only on a quiet link, and recheck ownership and traffic on the UI thread.
+        if (!reporter.linkQuiet(lastFrameAtMs.get())) return
+        postUi {
+            if (session !== reporter || !userWantsConnected || lastConnection?.hostId == null ||
+                !appInForeground || takeoverDialog != null || takeoverCall != null) return@postUi
+            val switched = routes?.switchTime()
+            if (!reporter.linkSilent(lastFrameAtMs.get(), switched)) return@postUi
+            app.diagnosticLog.append("network", "Silent direct path; validated handover=${switched != null}")
+            resumePending = false
+            resumeConnectionNow("原有直连没有响应，正在重新连接", handover = switched != null)
+        }
+    }
+
     override fun onError(message: String) {
         // ★★ 有两件事必须在**跳回主线程之前**就定下来，否则判断全错。
         //
@@ -2983,7 +3055,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      *   ② **重试预算**。`autoResumeAttempts` 只在这个函数里递增 —— 预算只有一个来源，
      *      才不会出现"A 处加了 B 处忘了"这种漏算。
      */
-    private fun resumeConnectionNow(reason: String) {
+    private fun resumeConnectionNow(reason: String, handover: Boolean = false) {
         if (takeoverDialog != null || takeoverCall != null) return
         if (session?.wasReplaced == true) {
             stopReplacedSession()
@@ -3026,7 +3098,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             // 那里天然排在"旧会话已释放"之后，顺序不用再手工保证）。
             postUi {
                 if (generation == resumeRetryGeneration.get() && takeoverDialog == null && takeoverCall == null) {
-                    startResumeWithFreshInvite(request)
+                    startResumeWithFreshInvite(request, handover)
                 }
             }
         }
@@ -3059,7 +3131,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      *   而恢复的第一件事就是**用 HTTP 去申请新邀请**，这一步当时必然失败。
      *   失败一次就放弃，等于"用户一开屏就恢复 ⇒ 必然失败"。
      */
-    private fun startResumeWithFreshInvite(request: ConnectionRequest, attempt: Int = 1) {
+    private fun startResumeWithFreshInvite(request: ConnectionRequest, handover: Boolean) {
         // 重试是"一次性闭包"，可能落在用户已经手动连上之后 —— 那时必须丢掉，
         // 否则会再建一个会话，和现有那个打架。
         if (session != null || !userWantsConnected || lastConnection !== request) {
@@ -3073,7 +3145,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             startSession(request.invite, request.config, request.audioBitrateKbps)
             return
         }
-        requestInviteWithRetry(hostId, attempt, TAG_RESUME) { freshInvite ->
+        val retry = InviteRetryWindow(automatic = true, handover = handover)
+        requestInviteWithRetry(hostId, 1, TAG_RESUME, retry = retry) { freshInvite ->
             val parsed = runCatching { InviteParser.parse(freshInvite) }.getOrNull()
             if (parsed == null) {
                 // 服务器给了东西但解不开：不是"等一等"能解决的，重试没有意义。
@@ -3271,7 +3344,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             now - lastFrame > STALE_FRAME_AFTER_MS
         val neverDrewAnything = session != null && lastFrame == 0L && !firstFrameDrawn.get() &&
             sessionAge > FIRST_FRAME_GRACE_MS
-        val sessionLooksStale = framesStopped || neverDrewAnything
+        // Returning from Wi-Fi settings must not tear down an ICE handover in progress.
+        val sessionLooksStale = neverDrewAnything || (framesStopped && session?.isMigratingNetwork != true)
         if (session != null) {
             app.diagnosticLog.append(
                 "lifecycle",
@@ -3297,6 +3371,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     }
 
     override fun onDestroy() {
+        runCatching { routes?.stop() }
+        routes = null
         connectionPreparing = false
         releaseSessionKeyboard()
         session?.close("界面已销毁，连接已断开")
@@ -5606,35 +5682,12 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
          */
         const val PORTRAIT_ACTION_LIST_FRACTION = 0.5f
 
-        /**
-         * 恢复时"申请新邀请"允许试几次、每次等多久。
-         *
-         * ★★ 这个节奏是被**服务端**决定的，不是随手定的：
-         *
-         * `POST /api/client/hosts/{id}/connect` 在 `socket.managedSession` 非空时直接回
-         * **409 `Host is already in use`**。而那个标记挂在 **host 的 WebSocket** 上，
-         * 只在**信号会话被移除**时才清 —— 移除的途径是：客户端 WS 的 `close` 事件、
-         * 服务端心跳（30s 一轮）踢掉不回的连接、或空闲清扫（`sessionIdleTimeoutMs = 2 分钟`，
-         * 每 30 秒扫一次）。
-         *
-         * ⇒ **客户端一旦"不干净地消失"**（App 被冻结/被杀，WS 没能发出 close 帧），
-         *   服务端最长要 **~2.5 分钟**才释放那个 host。
-         * ⇒ 这期间任何 connect 都是 409 ⇒ **拿不到邀请 ⇒ 黑屏 / 连不回来**。
-         * ⇒ 也解释了为什么"**杀掉 App 就能连回来**"：进程一死，操作系统立刻关掉 socket，
-         *   服务端马上释放。
-         *
-         * 所以：**这段等待只能用"等"跨过去。** 试一次就放弃，等于把用户丢在窗口里。
-         * 12 次 × 最多 20 秒 ≈ 2.5 分钟，刚好覆盖服务端的释放窗口。
-         */
-        const val MAX_RESUME_INVITE_ATTEMPTS = 12
+        // InviteRetryWindow owns the per-request backoff and the long release budget.
 
         /** 日志 / Toast 里区分"邀请是谁要的"。 */
         const val TAG_MANUAL = "connect"
         const val TAG_RESUME = "resume"
 
-        /** 申请邀请失败后的退避步长；第 n 次等 `min(n × 步长, 上限)`。 */
-        const val RESUME_INVITE_RETRY_DELAY_MS = 4_000L
-        const val RESUME_INVITE_RETRY_MAX_DELAY_MS = 20_000L
 
         /**
          * 连上之后多久还没收到第一帧，就判定"起不来"并重建整条管线。

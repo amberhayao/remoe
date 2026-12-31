@@ -58,6 +58,8 @@ public:
                  std::uint32_t content_height, std::chrono::milliseconds timeout,
                  bool& no_frame);
     [[nodiscard]] bool take_recovered() noexcept { return std::exchange(recovered_, false); }
+    struct Fault { const char* stage = nullptr; HRESULT status = S_OK; };
+    [[nodiscard]] Fault last_fault() const noexcept { return last_fault_; }
 
     // Drops the duplication this object holds on the output.
     //
@@ -149,6 +151,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
     bool recovered_ = false;
+    Fault last_fault_{};
     Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_device_;
     Microsoft::WRL::ComPtr<ID3D11VideoContext> video_context_;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> video_enumerator_;

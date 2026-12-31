@@ -1,5 +1,6 @@
 // Real local WebRTC control channel: old and new clients, one answerer implementation.
 #include "protocol.h"
+#include "paired_link_liveness.h"
 #include "webrtc_transport.h"
 #include <rtc/rtc.hpp>
 #include <array>
@@ -21,6 +22,8 @@ struct State {
     std::condition_variable changed;
     std::deque<Event> signals;
     bool failed = false, video = false, config = false, header = false, ready = false;
+    remoe::protocol::ClockSyncRequest probe{};
+    bool got_probe = false, got_echo = false;
     void post(Event e) {
         std::lock_guard guard(mutex);
         signals.push_back(std::move(e));
@@ -50,6 +53,18 @@ void run(std::uint16_t wire, bool files) {
     cb.on_video_open = [state] { state->mark(state->video); };
     cb.on_binary = [state, config](const auto& data) {
         using namespace remoe::protocol;
+        if (data.size() == sizeof(ClockSyncRequest) && config.version == 12) {
+            ClockSyncRequest request;
+            std::memcpy(&request, data.data(), sizeof(request));
+            if (request.magic == kClockSyncMagic && request.version == kVersion &&
+                request.header_size == sizeof(request) && request.reserved == 0) {
+                std::lock_guard guard(state->mutex);
+                state->probe = request;
+                state->got_probe = true;
+                state->changed.notify_one();
+                return;
+            }
+        }
         if (data.size() == sizeof(ClientConfig)) {
             auto expected = config;
             expected.version = kVersion;
@@ -75,6 +90,17 @@ void run(std::uint16_t wire, bool files) {
     auto control = peer.createDataChannel(serverConfig.data_channel_label);
     control->onMessage([state, stream, wire](rtc::message_variant message) {
         const auto* payload = std::get_if<rtc::binary>(&message);
+        if (payload && wire == 12 && payload->size() == sizeof(remoe::protocol::ClockSyncResponse)) {
+            remoe::protocol::ClockSyncResponse echo;
+            std::memcpy(&echo, payload->data(), sizeof(echo));
+            std::lock_guard guard(state->mutex);
+            state->got_echo = echo.magic == remoe::protocol::kClockSyncMagic && echo.version == wire &&
+                echo.header_size == sizeof(echo) && echo.reserved == 0 &&
+                echo.sequence == state->probe.sequence && echo.client_send_us == state->probe.client_send_us;
+            if (!state->got_echo) state->failed = true;
+            state->changed.notify_one();
+            return;
+        }
         auto expected = stream;
         expected.version = wire;
         if (payload && payload->size() == sizeof(expected) &&
@@ -120,6 +146,37 @@ void run(std::uint16_t wire, bool files) {
     ready.version = wire;
     control->send(reinterpret_cast<const rtc::byte*>(&ready), sizeof(ready));
     pump([&] { return state->ready; }, "ready never reached host");
+    if (wire == 12) {
+        using Link = remoe::PairedLinkLiveness;
+        Link link;
+        const auto start = Link::Clock::time_point{};
+        for (auto tag : {Link::hello, Link::arm}) {
+            remoe::protocol::ClockSyncRequest request;
+            request.version = wire;
+            request.sequence = tag;
+            request.client_send_us = tag == Link::hello ? 1000000 : 2000000;
+            {
+                std::lock_guard guard(state->mutex);
+                state->got_probe = state->got_echo = false;
+            }
+            control->send(reinterpret_cast<const rtc::byte*>(&request), sizeof(request));
+            pump([&] { return state->got_probe; }, "v12 CCLK probe not delivered");
+            remoe::protocol::ClockSyncResponse response;
+            {
+                std::lock_guard guard(state->mutex);
+                response.sequence = state->probe.sequence;
+                response.client_send_us = state->probe.client_send_us;
+            }
+            if (response.sequence != tag || response.client_send_us != request.client_send_us)
+                throw std::runtime_error("unexpected CCLK payload");
+            link.clock_request(response.sequence, response.client_send_us, start + (tag == Link::hello ? 1s : 2s));
+            if (!host.send_binary({reinterpret_cast<const std::uint8_t*>(&response), sizeof(response)}))
+                throw std::runtime_error("v12 CCLK response rejected");
+            pump([&] { return state->got_echo; }, "v12 CCLK response not delivered");
+        }
+        if (link.expired(start + 8s) || !link.expired(start + 8500ms))
+            throw std::runtime_error("paired probes did not arm session expiry");
+    }
     host.close();
     peer.close();
     std::cout << "Wire v" << wire << " files=" << files << " OK\n";

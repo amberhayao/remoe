@@ -2,6 +2,7 @@
 #include "gdi_capture.h"
 #else
 #include "desktop_capture.h"
+#include "capture_fast_retry.h"
 #endif
 #if defined(REMOE_X264_HOST)
 #include "x264_encoder.h"
@@ -11,6 +12,7 @@
 #include "video_encoder.h"
 #endif
 #include "adaptive_stream_controller.h"
+#include "paired_link_liveness.h"
 #include "paired_encoder_recovery.h"
 #include "paired_resolution.h"
 #include "paired_display_policy.h"
@@ -2822,6 +2824,7 @@ int run(const Options& options) {
     std::cout << "\nRegistering with signaling server...\n" << std::flush;
 
     const auto epoch = Clock::now();
+    std::optional<Clock::time_point> released_silent_peer;
     bool first_registration = true;
     bool invite_printed = false;
 
@@ -2879,6 +2882,7 @@ int run(const Options& options) {
 
         auto session_flag = std::make_shared<std::atomic_bool>(true);
         auto& session_running = *session_flag;
+        remoe::PairedLinkLiveness link_liveness;
         std::atomic_bool key_frame_requested{false};
         std::atomic_bool cursor_state_refresh_requested{false};
         std::atomic_bool clipboard_enabled{false};
@@ -3018,6 +3022,7 @@ int run(const Options& options) {
             key_frame_requested = true;
         };
         control_callbacks.on_video_feedback = [&](auto feedback) {
+            link_liveness.received(Clock::now());
             if (auto controller = current_adaptive_controller()) {
                 remoe::AdaptiveStreamController::NetworkFeedback observation;
                 observation.receiver_report = feedback.receiver_report;
@@ -3035,6 +3040,7 @@ int run(const Options& options) {
             const auto host_receive_us = static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - epoch).count());
             if (!session_running) return;
+            link_liveness.received(Clock::now());
             if (remoe::paired_wire::retired_unlock(message)) return;
             if (remoe::paired_wire::valid_file_header(message)) {
                 native_files.receive(message);
@@ -3050,6 +3056,9 @@ int run(const Options& options) {
                     request.version == remoe::protocol::kVersion &&
                     request.header_size == sizeof(request) && request.reserved == 0 &&
                     transport) {
+                    if (transport->paired_version() == remoe::paired_wire::kPairedVersion) {
+                        link_liveness.clock_request(request.sequence, request.client_send_us, Clock::now());
+                    }
                     remoe::protocol::ClockSyncResponse response;
                     response.sequence = request.sequence;
                     response.client_send_us = request.client_send_us;
@@ -3436,6 +3445,13 @@ int run(const Options& options) {
                     first_registration = false;
                 } else {
                     std::cout << "Signaling reconnected\n";
+                }
+                if (released_silent_peer) {
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        Clock::now() - *released_silent_peer).count();
+                    append_capture_log("[webrtc] host registered after silent peer release ms=" +
+                                       std::to_string(elapsed));
+                    released_silent_peer.reset();
                 }
                 std::cout << "Waiting for client (Ctrl+C to stop)\n" << std::flush;
             };
@@ -3908,6 +3924,9 @@ int run(const Options& options) {
         // the backoff and the "still failing" logging in the recovery block.
         // Declared for every back end: the capture-recovery guard is shared.
         unsigned capture_failures = 0;
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+        remoe::CaptureFastRetry fast_retry;
+#endif
         // When a frame was last captured successfully. Drives the
         // virtual-display starvation test: see kCaptureStarvedAfter. Seeded to
         // "now" so a session that has not yet produced a frame is not instantly
@@ -4056,6 +4075,11 @@ int run(const Options& options) {
         ensure_capture_target();
 
         while (g_running && session_running && control_channel->is_open()) {
+            if (link_liveness.expired(Clock::now())) {
+                released_silent_peer = Clock::now();
+                append_capture_log("[webrtc] confirmed paired heartbeat loss; releasing session");
+                break;
+            }
             if (encoder_recovery.pending()) {
                 if (!encoder_recovery.ready(Clock::now())) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -5002,6 +5026,9 @@ int run(const Options& options) {
             // frame, so the pacer cannot silently drop it on queue overflow.
             // Skip only capture: control/display work above still runs. The
             // WebCodecs path keeps its frame IDs and existing send/drop checks.
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+            remoe::DesktopCapture::Fault fault{};
+#endif
             if (encoder_recovery.needs_key_frame() && !low_latency_video &&
                 control_channel->video_pacing_statistics().queued_packets != 0) continue;
             try {
@@ -5011,6 +5038,7 @@ int run(const Options& options) {
                 capture_ready = capture->acquire(encoder->input_texture(), encoded_width,
                                                  encoded_height, std::chrono::milliseconds(100),
                                                  no_frame);
+                fault = capture->last_fault();
                 if (capture_ready && capture->take_recovered()) key_frame_requested = true;
 #endif
                 if (no_frame) {
@@ -5108,7 +5136,6 @@ int run(const Options& options) {
                     continue;
                 }
 #endif
-                ++capture_failures;
 #if !defined(REMOE_CPU_CAPTURE_HOST)
                 // Release the encoder's input texture back to its pool. The DD
                 // encoder owns the texture the capture renders into; leaving it
@@ -5116,7 +5143,21 @@ int run(const Options& options) {
                 // (The CPU encoder used by the GDI host has no such pool and no
                 // discard_input(); it is not a VideoEncoder subclass.)
                 encoder->discard_input();
+                const auto failure_time = Clock::now();
+                const bool same_output = capture->width() == encoded_source_width &&
+                    capture->height() == encoded_source_height && capture->left() == encoded_source_left &&
+                    capture->top() == encoded_source_top;
+                const bool quick = fast_retry.try_next_frame(failure_time, same_output,
+                    capture_failures != 0 || failure_time < capture_rebuild_hold_until,
+                    fault.stage != nullptr);
+                if (fault.stage && (capture_failures == 0 ||
+                    (capture_failures + 1) % kCaptureFailureLogEveryN == 0)) {
+                    append_capture_log(std::string("capture fault: ") + fault.stage +
+                        " hr=" + std::to_string(fault.status) + (quick ? " retry=next-frame" : " retry=full"));
+                }
+                if (quick) continue;  // next iteration still obeys frame_interval and pacing
 #endif
+                ++capture_failures;
                 // Exponential backoff, capped at kMaxCaptureBackoff. The loop
                 // keeps pacing itself so control-channel traffic (including the
                 // key-frame request that follows a successful rebuild) keeps

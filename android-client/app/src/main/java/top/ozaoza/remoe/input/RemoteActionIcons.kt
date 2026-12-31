@@ -47,6 +47,9 @@ enum class RemoteActionIcon {
     SCREEN,
     /** 编解码 — a chip with pins. */
     CODEC,
+    /** 声音 — one speaker, with waves or a mute cross. */
+    SOUND,
+    MUTED,
     /** 打字 — a capital T with a caret under it. */
     TYPING,
     /** 剪贴板 — a clipboard with a sheet of paper clipped to it. */
@@ -119,6 +122,19 @@ enum class RemoteActionIcon {
                     pen.line(at, 0.76f, at, 0.90f)
                     pen.line(0.10f, at, 0.24f, at)
                     pen.line(0.76f, at, 0.90f, at)
+                }
+            }
+            SOUND, MUTED -> {
+                pen.polygon(listOf(
+                    0.10f to 0.37f, 0.27f to 0.37f, 0.49f to 0.18f,
+                    0.49f to 0.82f, 0.27f to 0.63f, 0.10f to 0.63f,
+                ))
+                if (this == SOUND) {
+                    pen.arc(0.30f, 0.30f, 0.70f, 0.70f, -45f, 90f)
+                    pen.arc(0.13f, 0.13f, 0.87f, 0.87f, -45f, 90f)
+                } else {
+                    pen.line(0.65f, 0.39f, 0.87f, 0.61f)
+                    pen.line(0.65f, 0.61f, 0.87f, 0.39f)
                 }
             }
             TYPING -> {

@@ -10,6 +10,51 @@ import top.ozaoza.remoe.signaling.isManagedConnectionReplacement
 class HostConnectionPolicyTest {
     private val site = "https://policy.invalid/tenant/".toHttpUrl()
 
+    @Test fun onlyHandoverGetsFourShortProbesWithoutChangingAuthorizationOrBudget() {
+        val fast = InviteRetryWindow(automatic = true, handover = true)
+        val busy = HostInviteConflict(MANAGED_HOST_BUSY)
+        for (i in 1..4) assertEquals(650L, fast.delayMs(i, if (i == 1) busy else HostInviteConflict("Host is offline")))
+        assertEquals(2000L, fast.delayMs(5, busy))
+        assertEquals(4000L, InviteRetryWindow(false, true).delayMs(1, busy))
+        assertEquals(4000L, InviteRetryWindow(true, true).delayMs(1, HostInviteConflict("unknown")))
+    }
+
+    @Test fun rapidRetryOnlyForExplicitAutomaticHostConflicts() {
+        for (error in listOf(MANAGED_HOST_BUSY, "Host is offline")) {
+            val busy = HostInviteConflict(error)
+            val retry = InviteRetryWindow(automatic = true)
+            for (attempt in 1..8) assertEquals(2000L, retry.delayMs(attempt, busy))
+            assertEquals(4000L, retry.delayMs(9, busy))
+            assertEquals(20000L, retry.delayMs(19, busy))
+            assertNull(retry.delayMs(20, busy))
+            assertEquals(4000L, InviteRetryWindow(false).delayMs(1, busy))
+        }
+    }
+
+    @Test fun unknownConflictDoesNotEchoServerBodyOrAccelerateManualRetry() {
+        val hidden = HostInviteConflict("private server response")
+        assertFalse(hidden.message.orEmpty().contains("private"))
+        assertEquals("主机离线", HostInviteConflict("Host is offline").message)
+        for (automatic in listOf(true, false)) {
+            val retry = InviteRetryWindow(automatic)
+            assertEquals(4000L, retry.delayMs(1, hidden))
+            assertEquals(8000L, retry.delayMs(2, java.io.IOException(MANAGED_HOST_BUSY)))
+            assertNull(retry.delayMs(12, hidden))
+        }
+    }
+
+    @Test fun recoveryCatchesAReleasedHostWithoutWaitingForTwelveSecondBackoff() {
+        val retry = InviteRetryWindow(automatic = true)
+        var ms = 0L
+        var attempt = 1
+        while (ms < 14_100L) {
+            val request = managedHostConnectRequest(site, "id", "synthetic", managedHostReconnect(true, attempt))
+            assertEquals("1", request.header("X-Remoe-Reconnect"))
+            ms += requireNotNull(retry.delayMs(attempt++, HostInviteConflict(MANAGED_HOST_BUSY)))
+        }
+        assertTrue(ms - 14_100L <= 2_000L)
+    }
+
     @Test fun onlyFirstManualRequestMayReplaceAnExistingConnection() {
         for ((automatic, attempt) in listOf(false to 1, false to 2, true to 1, true to 3)) {
             val request = managedHostConnectRequest(site, "id", "synthetic", managedHostReconnect(automatic, attempt))

@@ -23,6 +23,7 @@ import top.ozaoza.remoe.clipboard.SessionClipboard
 import top.ozaoza.remoe.clipboard.clipboardUtf8Size
 import top.ozaoza.remoe.diagnostics.DiagnosticLog
 import top.ozaoza.remoe.protocol.ClientConfig
+import top.ozaoza.remoe.protocol.ClockSyncCodec
 import top.ozaoza.remoe.protocol.ClipboardCodec
 import top.ozaoza.remoe.protocol.ClipboardHistory
 import top.ozaoza.remoe.protocol.ClipboardHistoryCodec
@@ -79,6 +80,8 @@ class RtcSession(
     private val audioBitrateKbps: Int = OpusSdp.DEFAULT_BITRATE_KBPS,
     private val weakNetwork: Boolean = false,
     private val dynamicResolution: Boolean = false,
+    initiallyMuted: Boolean = false,
+    private val foregroundWifi: () -> Boolean = { false },
 ) {
     init {
         if (receiveAudio) OpusSdp.bitrateBps(audioBitrateKbps)
@@ -110,6 +113,7 @@ class RtcSession(
         fun onPerformanceStats(stats: RtcPerformanceStats)
         fun onDiagnostics(summary: String)
         fun onError(message: String)
+        fun onLinkCheck(reporter: RtcSession)
         fun onConnectionReplaced(reporter: RtcSession)
     }
 
@@ -119,6 +123,9 @@ class RtcSession(
     private val pendingCandidates = mutableListOf<IceCandidate>()
     private val remoteMidToMLineIndex = mutableMapOf<String, Int>()
     private val statsExecutor = Executors.newSingleThreadScheduledExecutor()
+    private val handover = IceHandover()
+    private val link = LinkLiveness()
+    private var handoverTimeout: ScheduledFuture<*>? = null
     private val signalSocket = SignalWebSocket(
         httpClient,
         invite.websocketUrl,
@@ -132,18 +139,26 @@ class RtcSession(
     private var opusOffered = false
     @Volatile
     private var opusPlayoutBitrate: Int? = null
+    private val playback = RemotePlayback(initiallyMuted)
+    val audioAvailable: Boolean get() = playback.available
+    val audioPlaying: Boolean get() = playback.enabled
+
+    @Synchronized
+    fun setPlaybackEnabled(enabled: Boolean): Boolean {
+        val connection = peer ?: return false
+        if (stopped || wasReplaced) return false
+        return playback.change(enabled) { connection.setAudioPlayout(it) }
+    }
     private var remoteDescriptionStarted = false
     private var remoteDescriptionSet = false
     private var pairedAnswer: PairedWire.Answer? = null
     // Set once the first RMCF was accepted by the reliable control channel.
     private var pairedWire: PairedWire? = null
-    private var controlOpen = false
+    private val bootstrap = IceBootstrap()
     private var textSequence = 0u
     private var clipboardSequence = 0u
     private var videoTrackReady = false
-    private var gatheringComplete = false
-    private var remoteReady = false
-    private var acknowledgementSent = false
+    @Volatile
     private var remoteAcknowledged = false
     @Volatile
     private var bootstrapComplete = false
@@ -160,9 +175,12 @@ class RtcSession(
     private var remoteSdpObserver: SdpObserver? = null
     private var inputSequence = 0u
     private val inputChoreographer = Choreographer.getInstance()
-    private val inputFrameCallback = Choreographer.FrameCallback { flushPendingMove() }
-    private var pendingMove: RemoteInputEvent? = null
-    private var inputFrameScheduled = false
+    private val inputFrameCallback = Choreographer.FrameCallback { onInputFrame() }
+    private val moves = PointerMoves(
+        congested = { (control?.bufferedAmount() ?: 0L) > MAX_BUFFERED_INPUT_BYTES },
+        postFrame = { inputChoreographer.postFrameCallback(inputFrameCallback) },
+        send = ::sendInputNow,
+    )
     @Volatile
     private var stopped = false
     @Volatile
@@ -242,18 +260,16 @@ class RtcSession(
     val isClosed: Boolean
         @Synchronized get() = stopped
 
+    val isMigratingNetwork: Boolean
+        get() = synchronized(handover) { !stopped && handover.pending(SystemClock.elapsedRealtime()) }
+
     @Synchronized
     fun sendInput(event: RemoteInputEvent): Boolean {
         if (event.type == InputType.REQUEST_REMOTE_UNLOCK) return false
         if (stopped || !bootstrapComplete || streamHeader == null) return false
-        if (event.type == InputType.MOUSE_MOVE) {
-            // Pointer moves are absolute, so only the newest unsent position matters.
-            pendingMove = event
-            schedulePendingMove()
-            return true
-        }
+        if (event.type == InputType.MOUSE_MOVE) return moves.offer(event)
         // Preserve ordering for button and wheel input, especially drag release.
-        if (!flushPendingMove(force = true)) return false
+        if (!moves.flush()) return false
         return sendInputNow(event)
     }
 
@@ -262,7 +278,7 @@ class RtcSession(
     fun sendTextInput(backspaces: Int, text: String): Boolean {
         if ((backspaces <= 0 && text.isEmpty()) || stopped) return backspaces <= 0 && text.isEmpty()
         if (!bootstrapComplete || streamHeader == null) return false
-        if (!flushPendingMove(force = true)) return false
+        if (!moves.flush()) return false
         return sendControl(TextInputCodec.encode(backspaces, text, textSequence++))
     }
 
@@ -291,7 +307,7 @@ class RtcSession(
     @Synchronized
     fun sendSelectDisplay(instanceId: String): Boolean {
         if (stopped || !bootstrapComplete || streamHeader == null) return false
-        if (!flushPendingMove(force = true)) return false
+        if (!moves.flush()) return false
         return sendControl(SelectDisplayCodec.encode(instanceId))
     }
 
@@ -445,12 +461,10 @@ class RtcSession(
     fun close(reason: String = "已断开") {
         if (stopped) return
         stopped = true
+        clearHandover()
         closeSessionClipboard()
-        pendingMove = null
-        if (inputFrameScheduled) {
-            inputChoreographer.removeFrameCallback(inputFrameCallback)
-            inputFrameScheduled = false
-        }
+        moves.clear()
+        inputChoreographer.removeFrameCallback(inputFrameCallback)
         statsTask?.cancel(false)
         statsTask = null
         statsExecutor.shutdownNow()
@@ -472,10 +486,11 @@ class RtcSession(
         val configuration = PeerConnection.RTCConfiguration(listOf(iceServer)).apply {
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             iceTransportsType = PeerConnection.IceTransportsType.ALL
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             enableIceGatheringOnAnyAddressPorts = true
         }
-        diagnostics.append("ice", "Any-address candidate gathering enabled")
+        diagnostics.append("ice", "Continual ICE gathering enabled")
         val created = runtime.peerConnectionFactory.createPeerConnection(configuration, PeerObserver())
             ?: return fail("无法创建 PeerConnection")
         peer = created
@@ -608,6 +623,33 @@ class RtcSession(
         override fun onCreateFailure(error: String) = fail("创建 SDP offer 失败：$error")
     }
 
+    private fun handleIcePath(state: PeerConnection.IceConnectionState): Unit = synchronized(handover) {
+        if (stopped || wasReplaced || !bootstrapComplete) return
+        when (state) {
+            PeerConnection.IceConnectionState.DISCONNECTED -> {
+                val ticket = handover.begin(SystemClock.elapsedRealtime()) ?: return
+                diagnostics.append("ice", "Direct path interrupted; trying alternate candidate pairs")
+                handoverTimeout = statsExecutor.schedule({
+                    // Never hold the callback lock while closing native WebRTC.
+                    val expired = synchronized(handover) { handover.expire(ticket) }
+                    if (expired) fail("网络切换后直连未恢复，正在重新连接")
+                }, IceHandover.GRACE_MS, TimeUnit.MILLISECONDS)
+            }
+            PeerConnection.IceConnectionState.CONNECTED,
+            PeerConnection.IceConnectionState.COMPLETED -> {
+                if (handoverTimeout != null) diagnostics.append("ice", "Direct path recovered in session")
+                clearHandover()
+            }
+            else -> Unit
+        }
+    }
+
+    private fun clearHandover() = synchronized(handover) {
+        handover.clear()
+        handoverTimeout?.cancel(false)
+        handoverTimeout = null
+    }
+
     private inner class PeerObserver : PeerConnection.Observer {
         override fun onSignalingChange(state: PeerConnection.SignalingState) {
             diagnostics.append("peer", "signaling=$state")
@@ -616,6 +658,7 @@ class RtcSession(
         override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
             diagnostics.append("ice", "connection=$state")
             observer.onDiagnostics("ICE: $state")
+            handleIcePath(state)
             if (state == PeerConnection.IceConnectionState.FAILED) {
                 fail("ICE 直连失败；当前没有 TURN 回退")
             }
@@ -635,13 +678,12 @@ class RtcSession(
 
         override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
             diagnostics.append("ice", "gathering=$state")
-            if (state == PeerConnection.IceGatheringState.COMPLETE) {
-                gatheringComplete = true
-                maybeAcknowledge()
-            }
         }
 
         override fun onIceCandidate(candidate: IceCandidate) {
+            // After ACK the Host may leave its signaling loop. WebRTC can still run
+            // connectivity checks on new interfaces against known Host candidates.
+            if (stopped || bootstrap.acknowledgementSent) return
             localCandidateCount += 1
             diagnostics.append(
                 "ice",
@@ -719,11 +761,7 @@ class RtcSession(
             val state = control?.state() ?: return
             diagnostics.append("data", "state=$state")
             when (state) {
-                DataChannel.State.OPEN -> {
-                    controlOpen = true
-                    sendSignal(SignalFrame(SignalType.READY))
-                    maybeAcknowledge()
-                }
+                DataChannel.State.OPEN -> onReady(local = true)
                 // A closing DataChannel cannot reopen, even if PeerConnection briefly recovers.
                 DataChannel.State.CLOSING -> if (!stopped) closeSessionClipboard()
                 DataChannel.State.CLOSED -> if (!stopped) fail("控制 DataChannel 已关闭")
@@ -748,6 +786,13 @@ class RtcSession(
         try {
             val wire = pairedWire ?: throw ProtocolException("control message before ClientConfig")
             val magic = wire.normalizeInboundControl(bytes)
+            if (magic == Protocol.CLOCK_SYNC_MAGIC) {
+                if (link.reply(ClockSyncCodec.decodeResponse(bytes), SystemClock.elapsedRealtime())) {
+                    diagnostics.append("network", "Paired CCLK heartbeat confirmed")
+                }
+                return
+            }
+            link.received(SystemClock.elapsedRealtime())
             if (magic == Protocol.CLIPBOARD_MAGIC) {
                 if (!clipboardTextEnabled || !clipboard.isAvailable()) return
                 val clip = ClipboardCodec.decode(bytes)
@@ -888,6 +933,10 @@ class RtcSession(
             // would re-run the bootstrap on the host side.
             if (isUpdate) return
             if (!sendControl(StreamReadyCodec.encode())) throw IllegalStateException("发送 StreamReady 失败")
+            if (wire.version == PairedWire.PAIRED_VERSION) {
+                // Dedicated to the stream; shutdownNow() cancels it even with stats off.
+                statsExecutor.scheduleWithFixedDelay(::probeLink, 0, 500, TimeUnit.MILLISECONDS)
+            }
             if (clipboardTextEnabled) {
                 clipboard.markStreamReady()
                 observer.onClipboardChanged()
@@ -1020,10 +1069,7 @@ class RtcSession(
                 }
                 if (addNow) addRemoteCandidate(candidate, "trickle")
             }
-            SignalType.READY -> {
-                remoteReady = true
-                maybeAcknowledge()
-            }
+            SignalType.READY -> onReady(local = false)
             SignalType.ACKNOWLEDGED -> {
                 remoteAcknowledged = true
                 maybeFinishBootstrap()
@@ -1046,9 +1092,9 @@ class RtcSession(
             if (bitrate == null) {
                 diagnostics.append("audio", "No compatible Opus answer; continuing without playback")
             } else {
-                runCatching { peer?.setAudioPlayout(true) }
-                    .onSuccess { diagnostics.append("audio", "Opus playback enabled; answer cap bps=$bitrate") }
-                    .onFailure { diagnostics.append("audio", "Cannot enable playback; video unaffected") }
+                // Playout was disabled before offering Opus, including on an automatic retry.
+                val ok = playback.negotiated { checkNotNull(peer).setAudioPlayout(it) }
+                diagnostics.append("audio", "Opus enabled=${playback.enabled} ok=$ok cap=$bitrate")
             }
         }
         maybeStartStream()
@@ -1061,18 +1107,24 @@ class RtcSession(
     }
 
     @Synchronized
-    private fun maybeAcknowledge() {
-        if (stopped || acknowledgementSent || !controlOpen || !gatheringComplete || !remoteReady) return
-        acknowledgementSent = true
+    private fun onReady(local: Boolean) {
+        if (stopped || bootstrap.acknowledgementSent) return
+        if (local) {
+            if (bootstrap.localReady) return
+            sendSignal(SignalFrame(SignalType.READY))
+            if (stopped) return
+            bootstrap.localReady = true
+        } else {
+            bootstrap.remoteReady = true
+        }
+        if (!bootstrap.takeAck()) return
         sendSignal(SignalFrame(SignalType.ACKNOWLEDGED))
         maybeFinishBootstrap()
     }
 
     @Synchronized
     private fun maybeFinishBootstrap() {
-        if (stopped || bootstrapComplete || !controlOpen || !acknowledgementSent ||
-            !remoteAcknowledged
-        ) return
+        if (stopped || bootstrapComplete || !bootstrap.acknowledgementSent || !remoteAcknowledged) return
         bootstrapComplete = true
         status("WebRTC 已连接，正在请求视频…")
         diagnostics.append("signal", "Bootstrap complete")
@@ -1122,7 +1174,7 @@ class RtcSession(
         if (stopped) return
         val sent = signalSocket.send(SignalFrameCodec.encode(frame))
         diagnostics.append("signal", "Sent type=${frame.type} accepted=$sent")
-        if (!sent) {
+        if (!sent && !(frame.type == SignalType.CANDIDATE && bootstrap.acknowledgementSent)) {
             fail("WSS 信令连接未打开")
         }
     }
@@ -1140,29 +1192,36 @@ class RtcSession(
     }
 
     @Synchronized
-    private fun flushPendingMove(force: Boolean = false): Boolean {
-        inputFrameScheduled = false
-        val event = pendingMove ?: return true
-        val channel = control
-        // Do not add replaceable input to an already congested reliable channel.
-        if (!force && channel != null && channel.bufferedAmount() > MAX_BUFFERED_INPUT_BYTES) {
-            schedulePendingMove()
-            return true
-        }
-        pendingMove = null
-        return sendInputNow(event)
-    }
-
-    private fun schedulePendingMove() {
-        if (inputFrameScheduled || stopped) return
-        inputFrameScheduled = true
-        inputChoreographer.postFrameCallback(inputFrameCallback)
+    private fun onInputFrame() {
+        if (!stopped) moves.onFrame()
     }
 
     private fun sendInputNow(event: RemoteInputEvent): Boolean {
         if (stopped || !bootstrapComplete || streamHeader == null) return false
         return sendControl(InputEventCodec.encode(event.copy(sequence = inputSequence++)))
     }
+
+    // The timer only reports loss. MainActivity verifies the exact session again before
+    // starting its normal close-off-main / fresh-invite flow. Never dispose from a callback.
+    private fun probeLink() {
+        val now = SystemClock.elapsedRealtime()
+        synchronized(this) {
+            if (stopped || wasReplaced) return
+            if (!link.due(now, foregroundWifi())) return
+            val probe = link.request(now)
+            if ((control?.bufferedAmount() ?: Long.MAX_VALUE) <= MAX_BUFFERED_INPUT_BYTES &&
+                sendControl(ClockSyncCodec.encodeRequest(probe))) {
+                link.sent(probe)
+            }
+        }
+        observer.onLinkCheck(this)
+    }
+
+    fun linkSilent(lastFrameMs: Long, switchedAt: Long? = null): Boolean = !stopped && !wasReplaced &&
+        link.silent(SystemClock.elapsedRealtime(), lastFrameMs, switchedAt)
+
+    fun linkQuiet(lastFrameMs: Long): Boolean = !stopped && !wasReplaced &&
+        link.quiet(SystemClock.elapsedRealtime(), lastFrameMs)
 
     private fun startStats() {
         if (statsTask != null) return
