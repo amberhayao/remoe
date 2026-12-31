@@ -22,9 +22,9 @@ std::uint32_t scaled_bitrate(std::uint32_t bitrate, double factor) {
 
 AdaptiveStreamController::AdaptiveStreamController(std::uint32_t maximum_bitrate_bps,
                                                    std::uint32_t maximum_fps, Policy policy)
-    : policy_(policy), maximum_bitrate_bps_(maximum_bitrate_bps), maximum_fps_(maximum_fps),
+    : policy_(policy), maximum_bitrate_bps_(maximum_bitrate_bps), maximum_fps_((std::max)(1u, maximum_fps)),
       minimum_bitrate_bps_((std::min)(maximum_bitrate_bps, kAbsoluteMinimumBitrate)),
-      current_bitrate_bps_(maximum_bitrate_bps), capture_fps_(maximum_fps) {}
+      current_bitrate_bps_(maximum_bitrate_bps), capture_fps_(maximum_fps_) {}
 
 AdaptiveStreamController::Decision AdaptiveStreamController::initial_decision() const {
     std::lock_guard lock(mutex_);
@@ -42,10 +42,11 @@ void AdaptiveStreamController::observe_network(const NetworkFeedback& feedback,
                                                 Clock::time_point now) {
     using namespace std::chrono_literals;
     std::lock_guard lock(mutex_);
+    if (policy_ == Policy::Classic) return observe_classic_network_locked(feedback, now);
+
     // Several small RTCP NACKs can describe the same burst as one large
     // compound report. Count in a short window, not per callback.
     if (feedback.nack_packets) {
-        if (policy_ == Policy::WeakNetwork) clean_reports_ = 0;
         if (!nack_packets_ || now - nack_window_start_ >= 250ms) {
             nack_window_start_ = now;
             nack_packets_ = 0;
@@ -66,7 +67,7 @@ void AdaptiveStreamController::observe_network(const NetworkFeedback& feedback,
         high_rtt_samples_ = inflated ? high_rtt_samples_ + 1 : 0;
     }
 
-    if (policy_ != Policy::WeakNetwork && feedback.delay_overuse && feedback.delivered_bps) {
+    if (feedback.delay_overuse && feedback.delivered_bps) {
         // Delay growth precedes loss. Use the delivery estimate only on
         // overuse: an idle desktop must not cap the next burst of motion.
         const double ratio = static_cast<double>(feedback.delivered_bps) / current_bitrate_bps_;
@@ -104,10 +105,10 @@ void AdaptiveStreamController::observe_network(const NetworkFeedback& feedback,
 void AdaptiveStreamController::observe_local(const LocalFeedback& feedback,
                                               Clock::time_point now) {
     std::lock_guard lock(mutex_);
+    if (policy_ == Policy::Classic) return observe_classic_local_locked(feedback, now);
     const auto previous_interval = pacing_interval_locked();
     queue_delay_ms_ = (std::max)(0.0, feedback.queue_delay_ms);
     scheduler_lateness_ms_ = (std::max)(0.0, feedback.scheduler_lateness_ms);
-    if (policy_ == Policy::WeakNetwork && queue_delay_ms_ >= 40.0) clean_reports_ = 0;
     if (feedback.dropped_batches > previous_dropped_batches_) {
         previous_dropped_batches_ = feedback.dropped_batches;
         reduce_locked(now, 0.85, true, "bounded pacer queue dropped a video frame");
@@ -125,6 +126,88 @@ AdaptiveStreamController::take_decision() {
     auto decision = std::move(pending_decision_);
     pending_decision_.reset();
     return decision;
+}
+
+void AdaptiveStreamController::observe_classic_local_locked(
+    const LocalFeedback& feedback, Clock::time_point now) {
+    const auto previous_interval = pacing_interval_locked();
+    queue_delay_ms_ = (std::max)(0.0, feedback.queue_delay_ms);
+    scheduler_lateness_ms_ = (std::max)(0.0, feedback.scheduler_lateness_ms);
+    if (feedback.dropped_batches > previous_dropped_batches_) {
+        previous_dropped_batches_ = feedback.dropped_batches;
+        clean_reports_ = 0;
+        if (decrease_allowed_locked(now)) {
+            last_decrease_ = now;
+            publish_locked((std::max)(minimum_bitrate_bps_,
+                                      scaled_bitrate(current_bitrate_bps_, 0.85)),
+                           true, "bounded pacer queue dropped a video frame");
+        }
+    } else if (queue_delay_ms_ >= 100.0 && decrease_allowed_locked(now)) {
+        clean_reports_ = 0;
+        last_decrease_ = now;
+        publish_locked((std::max)(minimum_bitrate_bps_,
+                                  scaled_bitrate(current_bitrate_bps_, 0.90)),
+                       false, "sustained host pacing delay");
+    } else if (pacing_interval_locked() != previous_interval) {
+        publish_locked(current_bitrate_bps_, false,
+                       "host scheduler selected a safer pacing interval");
+    }
+}
+
+void AdaptiveStreamController::observe_classic_network_locked(
+    const NetworkFeedback& feedback, Clock::time_point now) {
+    bool rtt_growth = false;
+    if (feedback.round_trip_time && previous_rtt_) {
+        const auto previous_ms = previous_rtt_->count();
+        const auto current_ms = feedback.round_trip_time->count();
+        rtt_growth = current_ms > previous_ms + 20 &&
+                     current_ms * 2 > previous_ms * 3;
+    }
+    if (feedback.round_trip_time) previous_rtt_ = feedback.round_trip_time;
+
+    const bool severe = feedback.loss_fraction >= 0.05;
+    const bool moderate = feedback.loss_fraction >= 0.02 ||
+                          feedback.nack_packets >= 8 ||
+                          rtt_growth;
+
+    if (severe) {
+        clean_reports_ = 0;
+        if (!decrease_allowed_locked(now)) return;
+        last_decrease_ = now;
+        const auto reduced = (std::max)(minimum_bitrate_bps_,
+                                        scaled_bitrate(current_bitrate_bps_, 0.85));
+        publish_locked(reduced, false, "severe receiver loss");
+        return;
+    }
+    if (moderate) {
+        clean_reports_ = 0;
+        if (!decrease_allowed_locked(now)) return;
+        last_decrease_ = now;
+        publish_locked((std::max)(minimum_bitrate_bps_,
+                                  scaled_bitrate(current_bitrate_bps_, 0.90)),
+                       false, "loss, NACK, RTT, or pacing delay increased");
+        return;
+    }
+
+    if (!feedback.receiver_report) return;
+
+    ++clean_reports_;
+    if (clean_reports_ < 3 || current_bitrate_bps_ >= maximum_bitrate_bps_ ||
+        (last_decrease_ &&
+         now - *last_decrease_ < std::chrono::seconds(3))) {
+        return;
+    }
+    clean_reports_ = 0;
+    const std::uint32_t additive = (std::max)(500'000u,
+        scaled_bitrate(current_bitrate_bps_, 0.05));
+    publish_locked((std::min)(maximum_bitrate_bps_, current_bitrate_bps_ + additive),
+                   false, "three clean receiver reports");
+}
+
+bool AdaptiveStreamController::decrease_allowed_locked(
+    std::chrono::steady_clock::time_point now) const {
+    return !last_decrease_ ||
+           now - *last_decrease_ >= kDecreaseCooldown;
 }
 
 void AdaptiveStreamController::reduce_locked(Clock::time_point now, double factor,

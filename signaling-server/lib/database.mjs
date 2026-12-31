@@ -129,7 +129,30 @@ export function openDatabase(filename) {
       database.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES(4, ?)').run(Date.now());
     })();
   }
+  if (version < 5) {
+    database.transaction(() => {
+      database.exec(`
+        ALTER TABLE hosts ADD COLUMN connection_policy TEXT NOT NULL DEFAULT 'protect'
+          CHECK (connection_policy IN ('protect', 'replace'));
+      `);
+      database.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES(5, ?)').run(Date.now());
+    })();
+  }
+  // Keep the v5 two-value CHECK intact: a confirmed takeover is a protected host
+  // unless the new server has checked an explicit one-shot confirmation.
+  if (version < 6) {
+    database.transaction(() => {
+      database.exec(`ALTER TABLE hosts ADD COLUMN confirm_takeover INTEGER NOT NULL DEFAULT 0
+                     CHECK (confirm_takeover IN (0, 1))`);
+      database.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES(6, ?)').run(Date.now());
+    })();
+  }
   return database;
+}
+
+function withPolicy(row) {
+  if (!row?.confirm_takeover) return row;
+  return { ...row, connection_policy: 'takeover' };
 }
 
 export function createStore(database) {
@@ -189,9 +212,10 @@ export function createStore(database) {
       VALUES(?, ?, ?, ?, ?, ?)
     `),
     rebindHost: database.prepare(`
-      UPDATE hosts SET user_id = ?, name = ?, device_token_hash = ?, last_seen_at = ? WHERE id = ?
+      UPDATE hosts SET user_id = ?, name = ?, device_token_hash = ?, last_seen_at = ?, connection_policy = 'protect', confirm_takeover = 0 WHERE id = ?
     `),
     touchHost: database.prepare('UPDATE hosts SET last_seen_at = ? WHERE id = ?'),
+    setConnectionPolicy: database.prepare('UPDATE hosts SET connection_policy = ?, confirm_takeover = ? WHERE id = ? AND user_id = ?'),
     renameHost: database.prepare('UPDATE hosts SET name = ? WHERE id = ? AND user_id = ?'),
     deleteHost: database.prepare('DELETE FROM hosts WHERE id = ? AND user_id = ?'),
     insertAndroidBinding: database.prepare(`
@@ -299,14 +323,17 @@ export function createStore(database) {
     touchNativeSession: (hash) => statements.touchNativeSession.run(Date.now(), hash),
     deleteNativeSession: (hash) => statements.deleteNativeSession.run(hash),
     deleteExpiredNativeSessions: () => statements.deleteExpiredNativeSessions.run(Date.now()),
-    hostsForUser: (userId) => statements.hostsForUser.all(userId),
-    hostForUser: (id, userId) => statements.hostForUser.get(id, userId),
-    hostById: (id) => statements.hostById.get(id),
+    hostsForUser: (userId) => statements.hostsForUser.all(userId).map(withPolicy),
+    hostForUser: (id, userId) => withPolicy(statements.hostForUser.get(id, userId)),
+    hostById: (id) => withPolicy(statements.hostById.get(id)),
     createHost: (id, userId, name, tokenHash) =>
       statements.insertHost.run(id, userId, name, tokenHash, Date.now(), Date.now()),
     rebindHost: (id, userId, name, tokenHash) =>
       statements.rebindHost.run(userId, name, tokenHash, Date.now(), id),
     touchHost: (id) => statements.touchHost.run(Date.now(), id),
+    setConnectionPolicy: (id, userId, policy) => statements.setConnectionPolicy.run(
+      policy === 'takeover' ? 'protect' : policy, policy === 'takeover' ? 1 : 0, id, userId,
+    ).changes === 1,
     renameHost: (id, userId, name) => statements.renameHost.run(name, id, userId).changes === 1,
     deleteHost: (id, userId) => statements.deleteHost.run(id, userId).changes === 1,
     createAndroidBinding(id, userId, qrTokenHash, expiresAt) {

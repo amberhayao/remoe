@@ -27,6 +27,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
+        manifestPlaceholders["pairedAppLabel"] = "@string/app_name"
         applicationId = "top.ozaoza.remoe"
         minSdk = 26
         targetSdk = 35
@@ -54,6 +55,14 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Keep the candidate separate from the installed client and the baseline.
+            if (providers.gradleProperty("pairedV12").orNull == "true") {
+                applicationIdSuffix = ".pairedv12"
+                versionNameSuffix = "-paired-v12"
+                manifestPlaceholders["pairedAppLabel"] = "remoe 配套 v12"
+            }
+        }
         release {
             signingConfig = signingConfigs.findByName("remoeRelease")
             isMinifyEnabled = true
@@ -65,6 +74,10 @@ android {
         }
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -72,10 +85,6 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
-    }
-
-    testOptions {
-        unitTests.isIncludeAndroidResources = true
     }
 }
 

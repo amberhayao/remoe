@@ -255,8 +255,7 @@ std::optional<std::filesystem::path> FileClipboardTransfer::receive(std::span<co
             log_file_clipboard(log_, "rx_begin", h);
             cancel_receive();
             const std::string name(reinterpret_cast<const char*>(payload.data()), payload.size());
-            if (h.offset || !safe_clipboard_filename(name) || received_files_ >= kMaxClipboardSessionFiles ||
-                received_bytes_ + h.size > kMaxClipboardSessionBytes) throw Failure{"rx_name_or_quota_rejected"};
+            if (h.offset || !safe_clipboard_filename(name) || received_files_ >= 256 || received_bytes_ + h.size > 256ull * 1024 * 1024) throw Failure{"rx_name_or_quota_rejected"};
             // GetTempFileName creates a unique entry, then reserve a private transfer directory.
             wchar_t temp[MAX_PATH], unique[MAX_PATH];
             if (!GetTempPathW(MAX_PATH, temp) || !GetTempFileNameW(temp, L"rmf", 0, unique)) throw Failure{"rx_temp_path_failed", GetLastError()};

@@ -18,22 +18,24 @@ int main() { try {
     std::atomic_bool stop{false};
     const std::string key(64, 'd');
     remoe::WebRtcTransport::Callbacks host_callbacks;
+    host_callbacks.allow_system_audio_send = true;
     auto future = std::async(std::launch::async, [&] {
-        return listener.accept(key, std::move(host_callbacks), [&] { return stop.load(); });
+        return listener.accept(key, std::move(host_callbacks), [&] { return stop.load(); }, {remoe::WebRtcTransport::VideoCodec::Av1});
     });
     remoe::WebRtcTransport::Callbacks callbacks;
+    callbacks.receive_audio_bitrate_bps = requested;
     callbacks.on_audio_frame = [&](auto packet, std::uint32_t timestamp) {
         std::lock_guard lock(mutex); received.push_back(std::move(packet)); timestamps.push_back(timestamp);
     };
-    auto client = remoe::connect_direct("127.0.0.1", port, key, std::move(callbacks), 10s, requested);
+    auto client = remoe::connect_direct("127.0.0.1", port, key, std::move(callbacks), 10s, {remoe::WebRtcTransport::VideoCodec::Av1});
     auto host = future.get();
     auto deadline = std::chrono::steady_clock::now() + 5s;
     while (!host->is_audio_open() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(5ms);
     require(host->is_audio_open(), "Opus track not opened by real bootstrap");
-    require(host->audio_bitrate_bps() == requested && client->audio_bitrate_bps() == requested, "SDP bitrate request/answer not honored");
+    require(host->audio_send_bitrate_bps() == requested && client->audio_receive_bitrate_bps() == requested, "SDP bitrate request/answer not honored");
     require(!host->send_audio_frame({}, 0), "Empty packet accepted");
     require(!host->send_audio_frame(std::vector<std::uint8_t>(1276), 0), "Oversize packet accepted");
-    remoe::OpusAudioEncoder encoder(host->audio_bitrate_bps()); remoe::OpusAudioDecoder decoder;
+    remoe::OpusAudioEncoder encoder(host->audio_send_bitrate_bps()); remoe::OpusAudioDecoder decoder;
     auto packet = encoder.encode(std::vector<float>(1920, 0.02f));
     // Cross the 32-bit 48 kHz RTP clock boundary and test exact 960-step increments.
     const std::uint64_t epoch = 89478480000ULL;

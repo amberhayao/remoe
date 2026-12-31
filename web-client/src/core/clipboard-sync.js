@@ -53,8 +53,14 @@ export class ClipboardSynchronizer {
     this.#timer = null;
   }
 
+  // After a file upload, treat the existing local text as a baseline; do not overwrite the remote file clipboard.
   async rememberLocalText() {
-    try { this.#lastText = await this.#clipboard?.readText(); } catch { /* permission denied */ }
+    if (this.#started || !this.#clipboard?.readText) return;
+    const lifecycle = this.#lifecycle;
+    try {
+      const text = await this.#clipboard.readText();
+      if (!this.#started && lifecycle === this.#lifecycle) this.#lastText = text;
+    } catch { /* clipboard permissions may be unavailable */ }
   }
 
   async syncLocal() {

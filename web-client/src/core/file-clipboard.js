@@ -34,7 +34,11 @@ export class FileClipboardReceiver {
   receive(bytes) {
     try {
       const h = decodeFileMessage(bytes);
-      if (h.kind === 4) { this.reset(); return null; }
+      if (h.kind === 4) {
+        if (h.payload.length) throw new Error('无效文件取消帧');
+        this.reset();
+        return null;
+      }
       if (h.kind === 1) {
         const name = decoder.decode(h.payload);
         if (h.offset || !safeFileName(name)) throw new Error('无效文件名');
@@ -57,6 +61,7 @@ export class FileClipboardReceiver {
 // Send bounded chunks and yield for input/video; reject on disconnect or a stalled queue.
 export async function sendClipboardFile(channel, file, id, onProgress = () => {}, active = () => true) {
   if (!safeFileName(file.name) || file.size > MAX_FILE_SIZE) throw new Error('仅支持安全文件名的单个文件，最大 64 MiB');
+  let began = false;
   const send = async (kind, offset, payload) => {
     const deadline = Date.now() + 30_000;
     while (channel.bufferedAmount > 256 * 1024) {
@@ -66,6 +71,7 @@ export async function sendClipboardFile(channel, file, id, onProgress = () => {}
     }
     if (!active() || channel.readyState !== 'open') throw new Error('文件传输已取消或断开');
     channel.send(encodeFileMessage({ kind, id, size: file.size, offset }, payload));
+    if (kind === 1) began = true;
   };
   try {
     await send(1, 0, encoder.encode(file.name));
@@ -90,7 +96,9 @@ export async function sendClipboardFile(channel, file, id, onProgress = () => {}
     }
     await send(3, file.size);
   } catch (error) {
-    if (channel.readyState === 'open') channel.send(encodeFileMessage({ kind: 4, id, size: file.size }));
+    if (began && active() && channel.readyState === 'open') {
+      try { channel.send(encodeFileMessage({ kind: 4, id, size: file.size })); } catch { /* keep the original error */ }
+    }
     throw error;
   }
 }

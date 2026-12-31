@@ -1,12 +1,12 @@
 #include "webrtc_transport.h"
-#include "av1_rtp_receiver.h"
+#if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER && REMOE_ENABLE_SYSTEM_AUDIO
+#include "paired_audio_receive.h"
+#endif
+#include "opus_bitrate.h"
+#include "paired_wire.h"
 #include "weak_video.h"
-#include "adaptive_resolution.h"
-#include "protocol.h"
 
 #include <rtc/rtc.hpp>
-#include <rtc/h265rtpdepacketizer.hpp>
-#include <rtc/h265rtppacketizer.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -29,6 +29,10 @@
 
 #ifndef REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
 #define REMOE_ENABLE_NATIVE_VIDEO_RECEIVER 0
+#endif
+
+#if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
+#include "av1_rtp_receiver.h"
 #endif
 
 #ifdef _WIN32
@@ -87,11 +91,12 @@ std::string upper_ascii(std::string value) {
     return value;
 }
 
-constexpr char kNativeVideoCodecsAttribute[] = "x-remoe-video-codecs:1";
-
 std::optional<std::uint8_t> find_payload_type(
     const rtc::Description::Media& media, WebRtcTransport::VideoCodec codec) {
-    const auto expected = video_codec_name(codec);
+    // ★ Unqualified `codec_name` deliberately resolves to `remoe::codec_name` from video_encoder.h.
+    // The transport used to carry its own copy, which is exactly how the two codec notions drifted
+    // apart; there is now one enum and one spelling of each name.
+    const std::string expected(codec_name(codec));
     for (const int payload_type : media.payloadTypes()) {
         const auto* map = media.rtpMap(payload_type);
         if (map && upper_ascii(map->format) == expected && payload_type >= 0 &&
@@ -102,61 +107,47 @@ std::optional<std::uint8_t> find_payload_type(
     return std::nullopt;
 }
 
-std::string_view fmtp_param(const rtc::Description::Media::RtpMap& map, std::string_view key) {
-    for (std::string_view line : map.fmtps) {
-        while (!line.empty()) {
-            const auto next = line.find(';');
-            const auto pair = line.substr(0, next);
-            const auto first = pair.find_first_not_of(" \t");
-            if (first != std::string_view::npos && pair.substr(first).starts_with(key)) {
-                const auto value = pair.substr(first + key.size());
-                return value.substr(0, value.find_last_not_of(" \t") + 1);
-            }
-            if (next == std::string_view::npos) break;
-            line.remove_prefix(next + 1);
-        }
-    }
-    return {};
-}
-
-bool compatible_native_payload(const rtc::Description::Media::RtpMap& map, VideoCodec codec) {
-    if (map.clockRate != 90000 || !map.encParams.empty() ||
-        upper_ascii(map.format) != video_codec_name(codec)) return false;
-    if (codec == VideoCodec::H264) {
-        // The native packetizer uses FU-A and sends constrained baseline.
-        const auto profile = upper_ascii(std::string(fmtp_param(map, "profile-level-id=")));
-        return fmtp_param(map, "packetization-mode=") == "1" && profile.size() == 6 &&
-            profile.find_first_not_of("0123456789ABCDEF") == std::string::npos &&
-            (profile.starts_with("42C") || profile.starts_with("42D") ||
-             profile.starts_with("42E") || profile.starts_with("42F"));
-    }
-    if (codec == VideoCodec::H265) {
-        const auto profile = fmtp_param(map, "profile-id=");
-        const auto don_diff = fmtp_param(map, "sprop-max-don-diff=");
-        const auto tx_mode = fmtp_param(map, "tx-mode=");
-        return (profile.empty() || profile == "1") && (don_diff.empty() || don_diff == "0") &&
-            (tx_mode.empty() || upper_ascii(std::string(tx_mode)) == "SRST");
-    }
-    const auto profile = fmtp_param(map, "profile=");
-    return profile.empty() || profile == "0";
-}
-
-struct VideoPayload {
-    VideoCodec codec;
-    std::uint8_t payload_type;
-};
-
-std::optional<VideoPayload> pick_native_video(const rtc::Description::Media& media,
-                                             const std::vector<VideoCodec>& codecs) {
-    for (const int pt : media.payloadTypes()) {
-        if (pt < 96 || pt > 127) continue;
-        const auto* map = media.rtpMap(pt);
-        for (const auto codec : codecs) {
-            if (map && compatible_native_payload(*map, codec))
-                return VideoPayload{codec, static_cast<std::uint8_t>(pt)};
-        }
+/**
+ * ★ The codec a session will use: the peer's offer decides, our preference order breaks ties.
+ *
+ * `offer` is the peer's description, so every codec listed in it is one the peer said it can decode
+ * — that is what an SDP offer means. `preference` is what *this* build can encode, in order (built
+ * from the encoder probe). Intersecting the two means the choice is simultaneously decodable over
+ * there and producible here, and no compile-time constant gets to overrule either side.
+ *
+ * Returns nullopt only when the sets do not overlap. That is a real negotiation failure, and it is
+ * reported as one rather than papered over with a codec nobody agreed on.
+ */
+std::optional<WebRtcTransport::VideoCodec> pick_video_codec(
+    const std::vector<WebRtcTransport::VideoCodec>& preference,
+    const rtc::Description::Media& offer) {
+    for (const auto codec : preference) {
+        if (find_payload_type(offer, codec)) return codec;
     }
     return std::nullopt;
+}
+
+/** The peer's offered codec names — so a failure can say what was actually on the table. */
+std::string offered_codec_summary(const rtc::Description::Media& offer) {
+    std::string summary;
+    for (const int payload_type : offer.payloadTypes()) {
+        const auto* map = offer.rtpMap(payload_type);
+        if (!map) continue;
+        if (!summary.empty()) summary += '|';
+        summary += map->format;
+    }
+    return summary.empty() ? std::string("(none)") : summary;
+}
+
+/** The other half of the failure message: what this build could have produced. */
+std::string codec_list_summary(const std::vector<WebRtcTransport::VideoCodec>& codecs) {
+    if (codecs.empty()) return "(none)";
+    std::string summary;
+    for (const auto codec : codecs) {
+        if (!summary.empty()) summary += '|';
+        summary += codec_name(codec);
+    }
+    return summary;
 }
 
 std::uint32_t random_ssrc() {
@@ -170,7 +161,7 @@ std::uint32_t random_ssrc() {
 }
 
 #if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
-bool annex_b_is_key_frame(VideoCodec codec, std::span<const std::uint8_t> frame) noexcept {
+bool h264_is_key_frame(std::span<const std::uint8_t> frame) noexcept {
     for (std::size_t index = 0; index + 4 < frame.size(); ++index) {
         std::size_t header = std::string_view::npos;
         if (frame[index] == 0 && frame[index + 1] == 0 && frame[index + 2] == 1) {
@@ -180,23 +171,53 @@ bool annex_b_is_key_frame(VideoCodec codec, std::span<const std::uint8_t> frame)
                    frame[index + 3] == 1) {
             header = index + 4;
         }
-        if (header == std::string_view::npos || header >= frame.size()) continue;
-        if (codec == VideoCodec::H264 && (frame[header] & 0x1fu) == 5) return true;
-        if (codec == VideoCodec::H265 && header + 1 < frame.size()) {
-            const auto type = (frame[header] >> 1) & 0x3fu;
-            if (type >= 16 && type <= 21) return true;
-        }
+        if (header != std::string_view::npos && header < frame.size() &&
+            (frame[header] & 0x1fu) == 5) return true;
     }
     return false;
 }
 
 bool av1_has_sequence_header(std::span<const std::uint8_t> frame) noexcept {
-    return !av1_sequence_header(frame).empty();
+    std::size_t offset = 0;
+    while (offset < frame.size()) {
+        const std::uint8_t header = frame[offset++];
+        if ((header & 0x81u) != 0) return false;
+        const std::uint8_t type = (header >> 3) & 0x0fu;
+        if ((header & 0x04u) != 0 && offset++ >= frame.size()) return false;
+        if ((header & 0x02u) == 0) return false;
+        std::size_t payload_size = 0;
+        unsigned shift = 0;
+        bool complete = false;
+        for (unsigned index = 0; index < 8 && offset < frame.size(); ++index) {
+            const std::uint8_t current = frame[offset++];
+            if (shift < sizeof(std::size_t) * 8) {
+                payload_size |= static_cast<std::size_t>(current & 0x7fu) << shift;
+            }
+            if ((current & 0x80u) == 0) {
+                complete = true;
+                break;
+            }
+            shift += 7;
+        }
+        if (!complete || payload_size > frame.size() - offset) return false;
+        if (type == 1) return true;
+        offset += payload_size;
+    }
+    return false;
 }
 
 bool encoded_key_frame(WebRtcTransport::VideoCodec codec,
                        std::span<const std::uint8_t> frame) noexcept {
-    return codec == VideoCodec::AV1 ? av1_has_sequence_header(frame) : annex_b_is_key_frame(codec, frame);
+    switch (codec) {
+    case WebRtcTransport::VideoCodec::H264: return h264_is_key_frame(frame);
+    case WebRtcTransport::VideoCodec::Av1: return av1_has_sequence_header(frame);
+    // ★ H.265 cannot arrive here: the only receiver in this build is the native Windows client,
+    // which refuses anything but AV1 (client_main.cpp). Spelled out as a case anyway, so adding a
+    // real H.265 receiver is a compile-time prompt rather than silently applying the AV1 test to
+    // HEVC bytes.
+    case WebRtcTransport::VideoCodec::H265: return false;
+    }
+    return false;
 }
 
 // libdatachannel 0.24 has an AV1 RTP packetizer but no matching depacketizer.
@@ -206,9 +227,10 @@ bool encoded_key_frame(WebRtcTransport::VideoCodec codec,
 class Av1RtpDepacketizer final : public rtc::VideoRtpDepacketizer {
 public:
     Av1RtpDepacketizer(std::function<void()> request_keyframe,
-                       std::function<void(std::string)> diagnostic)
+                       std::function<void(std::string)> diagnostic,
+                       std::function<std::chrono::steady_clock::time_point()> now)
         : request_keyframe_(std::move(request_keyframe)),
-          diagnostic_(std::move(diagnostic)) {}
+          diagnostic_(std::move(diagnostic)), now_(std::move(now)) {}
 
 private:
     struct BufferedFrame {
@@ -220,6 +242,7 @@ private:
         unsigned nack_rounds = 0;
         std::uint32_t ssrc = 0;
         bool key_frame = false;
+        bool invalid_key_frame = false;
     };
 
     static constexpr std::size_t kMaxBufferedFrames = 12;
@@ -229,6 +252,7 @@ private:
     static constexpr std::size_t kMaxRetransmitsPerRound = 64;
     static constexpr auto kPliInterval = std::chrono::milliseconds(500);
     static constexpr auto kLossDiagnosticInterval = std::chrono::seconds(1);
+    static constexpr auto kMaxRetiredAge = std::chrono::seconds(10);
     static constexpr std::size_t kMaxNackSequenceSpan = 8192;
 
     static bool read_leb128(std::span<const rtc::byte> bytes, std::size_t& offset,
@@ -272,7 +296,12 @@ private:
                                std::span<const rtc::byte>& payload) {
         if (!packet || packet->size() < sizeof(rtc::RtpHeader)) return false;
         rtp = reinterpret_cast<const rtc::RtpHeader*>(packet->data());
-        const std::size_t header_size = rtp->getSize() + rtp->getExtensionHeaderSize();
+        const auto base_header_size = rtp->getSize();
+        if (rtp->version() != 2 || base_header_size > packet->size() ||
+            (rtp->extension() && packet->size() - base_header_size < sizeof(rtc::RtpExtensionHeader))) {
+            return false;
+        }
+        const auto header_size = base_header_size + rtp->getExtensionHeaderSize();
         const std::size_t padding_size = rtp->padding()
             ? std::to_integer<std::uint8_t>(packet->back()) : 0;
         if (packet->size() <= header_size + padding_size) return false;
@@ -297,7 +326,7 @@ private:
 
     void request_recovery() {
         waiting_for_key_frame_ = true;
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = now_();
         if (last_pli_ != std::chrono::steady_clock::time_point{} &&
             now - last_pli_ < kPliInterval) return;
         last_pli_ = now;
@@ -314,7 +343,7 @@ private:
     }
 
     void diagnose_packet_loss(std::string message) {
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = now_();
         if (last_loss_diagnostic_ != std::chrono::steady_clock::time_point{} &&
             now - last_loss_diagnostic_ < kLossDiagnosticInterval) {
             ++suppressed_loss_diagnostics_;
@@ -336,7 +365,7 @@ private:
         if (const auto found = frames_.find(timestamp); found != frames_.end()) {
             if (lost) {
                 const auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - found->second.first_seen).count();
+                    now_() - found->second.first_seen).count();
                 diagnose_packet_loss("Dropping incomplete AV1 RTP frame: timestamp=" +
                     std::to_string(timestamp) + ", packets=" +
                     std::to_string(found->second.packets.size()) + ", age_ms=" +
@@ -355,7 +384,7 @@ private:
             frames_.erase(found);
         }
         last_retired_timestamp_ = timestamp;
-        last_retired_at_ = std::chrono::steady_clock::now();
+        last_retired_at_ = now_();
         if (lost) request_recovery();
     }
 
@@ -363,16 +392,18 @@ private:
                             const rtc::message_callback& send) {
         if (!send || !frame.first_sequence || frame.nack_rounds >= kMaxNackRounds) return;
         auto end = frame.last_sequence;
-        // A missing marker is itself recoverable. The next timestamp gives an
-        // upper bound for NACKs, never permission to decode without a marker.
+        // A later timestamp bounds the missing tail, but only a real RTP
+        // marker permits the temporal unit to be emitted.
         if (!end && frame_order_.size() > 1) {
             const auto& next = frames_.at(frame_order_[1]);
-            const auto* first = reinterpret_cast<const rtc::RtpHeader*>(
-                (*next.packets.begin())->data());
-            end = static_cast<std::uint16_t>(first->seqNumber() - 1u);
+            if (next.ssrc == frame.ssrc) {
+                const auto* header = reinterpret_cast<const rtc::RtpHeader*>(
+                    (*next.packets.begin())->data());
+                end = static_cast<std::uint16_t>(header->seqNumber() - 1u);
+            }
         }
         if (!end) return;
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = now_();
         if (frame.last_nack != std::chrono::steady_clock::time_point{} &&
             now - frame.last_nack < kNackInterval * frame.nack_rounds) return;
 
@@ -382,10 +413,6 @@ private:
             const auto* rtp = reinterpret_cast<const rtc::RtpHeader*>(packet->data());
             received.insert(rtp->seqNumber());
         }
-        // RFC 4585 Generic NACK: one PID plus 16 following bits per field.
-        struct Gap { std::uint16_t pid, mask; };
-        std::vector<Gap> gaps;
-        std::size_t missing = 0;
         std::uint16_t sequence = *frame.first_sequence;
         const std::size_t expected =
             static_cast<std::uint16_t>(*end - sequence) + 1u;
@@ -396,8 +423,11 @@ private:
             request_recovery();
             return;
         }
-        // The peer's NACK responder retransmits immediately, outside the
-        // video pacer. Bound packets requested, not just RTCP field count.
+        // RFC 4585: each PID describes a missing packet and BLP covers the
+        // next 16. Bound the number of packets the sender may retransmit.
+        struct Gap { std::uint16_t pid, mask; };
+        std::vector<Gap> gaps;
+        std::size_t missing = 0;
         for (std::size_t index = 0; index < expected && missing < kMaxRetransmitsPerRound;
              ++index, ++sequence) {
             if (received.contains(sequence)) continue;
@@ -426,9 +456,52 @@ private:
         send(std::move(message));
     }
 
+    rtc::message_ptr assemble(BufferedFrame& frame) {
+        if (frame.invalid_key_frame) return nullptr;
+        auto message = reassemble(frame.packets);
+        // Do not discard repairable history merely because N was set. The
+        // complete temporal unit must parse and contain a sequence header.
+        if (frame.key_frame && (!message || !av1_has_sequence_header({
+                reinterpret_cast<const std::uint8_t*>(message->data()), message->size()}))) {
+            frame.invalid_key_frame = true;
+            return nullptr;
+        }
+        return message;
+    }
+
+    void emit_frame(rtc::message_vector& output, rtc::message_ptr message,
+                    const BufferedFrame& frame) {
+        if (frame.key_frame) {
+            std::size_t packet_bytes = 0;
+            for (const auto& packet : frame.packets) packet_bytes += packet->size();
+            diagnose("Complete AV1 key frame: packets=" +
+                std::to_string(frame.packets.size()) + ", rtp_bytes=" +
+                std::to_string(packet_bytes) + ", suppressed_delta_frames=" +
+                std::to_string(suppressed_frames_));
+            suppressed_frames_ = 0;
+            waiting_for_key_frame_ = false;
+        }
+        output.push_back(std::move(message));
+        retire_front(false);
+    }
+
+    bool recover_from_queued_key_frame(rtc::message_vector& output) {
+        for (std::size_t index = 1; index < frame_order_.size(); ++index) {
+            const auto timestamp = frame_order_[index];
+            auto& candidate = frames_.at(timestamp);
+            if (!candidate.key_frame || !complete(candidate)) continue;
+            auto message = assemble(candidate);
+            if (!message) continue;
+            while (frame_order_.front() != timestamp) retire_front(false);
+            emit_frame(output, std::move(message), candidate);
+            return true;
+        }
+        return false;
+    }
+
     void drain_ready(rtc::message_vector& output,
                      const rtc::message_callback& send) {
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = now_();
         while (!frame_order_.empty()) {
             auto found = frames_.find(frame_order_.front());
             if (found == frames_.end()) {
@@ -436,10 +509,11 @@ private:
                 continue;
             }
             BufferedFrame& frame = found->second;
-            // Only the head can inherit the last retired marker. Frames queued
-            // during repair must not inherit the same stale sequence number.
+            // Only the queue head can inherit the last retired marker. A
+            // successor queued during repair gets its own boundary later.
             if (!frame.key_frame && next_frame_sequence_) frame.first_sequence = next_frame_sequence_;
             if (!complete(frame)) {
+                if (recover_from_queued_key_frame(output)) continue;
                 if (frames_.size() <= kMaxBufferedFrames &&
                     now - frame.first_seen <= kMaxReorderDelay) {
                     send_missing_nacks(frame, send);
@@ -454,23 +528,13 @@ private:
                 retire_front(false);
                 continue;
             }
-            auto message = reassemble(frame.packets);
+            auto message = assemble(frame);
             if (!message) {
+                if (recover_from_queued_key_frame(output)) continue;
                 retire_front(true);
                 continue;
             }
-            if (frame.key_frame) {
-                std::size_t packet_bytes = 0;
-                for (const auto& packet : frame.packets) packet_bytes += packet->size();
-                diagnose("Complete AV1 key frame: packets=" +
-                    std::to_string(frame.packets.size()) + ", rtp_bytes=" +
-                    std::to_string(packet_bytes) + ", suppressed_delta_frames=" +
-                    std::to_string(suppressed_frames_));
-                suppressed_frames_ = 0;
-                waiting_for_key_frame_ = false;
-            }
-            output.push_back(std::move(message));
-            retire_front(false);
+            emit_frame(output, std::move(message), frame);
         }
     }
 
@@ -482,6 +546,7 @@ private:
         std::lock_guard incoming_lock(incoming_mutex_);
         rtc::message_vector output;
         for (auto& message : messages) {
+            if (!message) continue;
             if (message->type == rtc::Message::Control) {
                 output.push_back(std::move(message));
                 continue;
@@ -494,17 +559,17 @@ private:
                 continue;
             }
             const std::uint32_t timestamp = rtp->timestamp();
-            // Includes previously unseen timestamps overtaken by a recovery IDR.
-            // Limit the comparison horizon: a static desktop can be idle
-            // longer than half the 90 kHz timestamp space.
-            if (last_retired_timestamp_ &&
-                std::chrono::steady_clock::now() - last_retired_at_ < std::chrono::seconds(10) &&
+            const auto now = now_();
+            // Discard late history even if it was never seen before a key
+            // frame overtook it. Limit the modular comparison horizon for
+            // desktops idle longer than half of the 90 kHz timestamp space.
+            if (last_retired_timestamp_ && now - last_retired_at_ < kMaxRetiredAge &&
                 static_cast<std::int32_t>(timestamp - *last_retired_timestamp_) <= 0) continue;
 
             auto [found, inserted] = frames_.try_emplace(timestamp);
             BufferedFrame& frame = found->second;
             if (inserted) {
-                frame.first_seen = std::chrono::steady_clock::now();
+                frame.first_seen = now;
                 frame.ssrc = rtp->ssrc();
                 const auto position = std::find_if(frame_order_.begin(), frame_order_.end(),
                     [timestamp](std::uint32_t other) {
@@ -524,11 +589,6 @@ private:
             if (starts_sequence) frame.key_frame = true;
             if (rtp->marker()) frame.last_sequence = rtp->seqNumber();
             frame.packets.insert(std::move(message));
-            // A fresh complete random-access frame supersedes missing history.
-            // Do not wait 300 ms or solicit an extra IDR for obsolete packets.
-            if (frame.key_frame && frame.last_sequence && complete(frame)) {
-                while (frame_order_.front() != timestamp) retire_front(false);
-            }
         }
         drain_ready(output, send);
         messages.swap(output);
@@ -554,16 +614,10 @@ private:
         bool has_partial_obu = false;
 
         for (const auto& packet : buffer) {
-            const auto* rtp = reinterpret_cast<const rtc::RtpHeader*>(packet->data());
+            const rtc::RtpHeader* rtp = nullptr;
+            std::span<const rtc::byte> payload;
+            if (!packet_payload(packet, rtp, payload)) return nullptr;
             if (rtp->seqNumber() != expected_sequence++) return nullptr;
-            const std::size_t header_size = rtp->getSize() + rtp->getExtensionHeaderSize();
-            const std::size_t padding_size = rtp->padding()
-                ? std::to_integer<std::uint8_t>(packet->back()) : 0;
-            if (packet->size() <= header_size + padding_size) return nullptr;
-
-            const std::span<const rtc::byte> payload(
-                packet->data() + header_size,
-                packet->size() - header_size - padding_size);
             const std::uint8_t aggregation = std::to_integer<std::uint8_t>(payload[0]);
             const bool continues_previous = (aggregation & 0x80u) != 0;
             const bool continues_next = (aggregation & 0x40u) != 0;
@@ -617,12 +671,13 @@ private:
 
     std::function<void()> request_keyframe_;
     std::function<void(std::string)> diagnostic_;
+    std::function<std::chrono::steady_clock::time_point()> now_;
     std::mutex incoming_mutex_;
     std::unordered_map<std::uint32_t, BufferedFrame> frames_;
     std::deque<std::uint32_t> frame_order_;
+    std::optional<std::uint16_t> next_frame_sequence_;
     std::optional<std::uint32_t> last_retired_timestamp_;
     std::chrono::steady_clock::time_point last_retired_at_{};
-    std::optional<std::uint16_t> next_frame_sequence_;
     std::chrono::steady_clock::time_point last_pli_{};
     std::chrono::steady_clock::time_point last_loss_diagnostic_{};
     bool waiting_for_key_frame_ = false;
@@ -704,8 +759,6 @@ private:
     std::function<void(WebRtcTransport::VideoFeedback)> callback_;
 };
 
-// This state can outlive Impl while the pacer drains. Only its pacer thread
-// touches the XOR accumulator. Stop protecting on congestion or backpressure.
 struct RepairLink {
     std::atomic<std::shared_ptr<rtc::DataChannel>> channel;
     std::atomic<std::int64_t> protect_until{0}, suppress_until{0};
@@ -970,8 +1023,10 @@ private:
 
 #if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
 std::shared_ptr<rtc::MediaHandler> make_av1_rtp_receiver(
-    std::function<void()> request_keyframe, std::function<void(std::string)> diagnostic) {
-    return std::make_shared<Av1RtpDepacketizer>(std::move(request_keyframe), std::move(diagnostic));
+    std::function<void()> request_keyframe, std::function<void(std::string)> diagnostic,
+    std::function<std::chrono::steady_clock::time_point()> now) {
+    return std::make_shared<Av1RtpDepacketizer>(
+        std::move(request_keyframe), std::move(diagnostic), std::move(now));
 }
 #endif
 
@@ -981,24 +1036,27 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
     std::shared_ptr<rtc::PeerConnection> peer_connection;
     std::shared_ptr<rtc::DataChannel> data_channel;
     std::shared_ptr<rtc::DataChannel> video_data_channel;
-    const std::shared_ptr<RepairLink> repair = std::make_shared<RepairLink>();
-    std::atomic_bool repair_agreed{false};
-    std::atomic_bool offered_stream_status_v12{false};
-    std::atomic_bool stream_status_v12_agreed{false};
-    std::atomic_uint pending_extensions{0};
-    std::atomic_uint agreed_extensions{0};
     std::shared_ptr<rtc::Track> video_track;
     std::shared_ptr<rtc::Track> audio_track;
+    std::atomic_uint32_t audio_send_bitrate{0};
     std::atomic_bool audio_open{false};
-    std::atomic_uint32_t audio_bitrate{0};
     std::shared_ptr<rtc::MediaHandler> video_sender_handler;
     std::shared_ptr<AdaptivePacingHandler> video_pacer;
+    const std::shared_ptr<RepairLink> repair = std::make_shared<RepairLink>();
+    std::atomic_bool repair_agreed{false};
+    /**
+     * The codec the video track settled on, written once from the peer's offer.
+     *
+     * ★ Read by the caller for the encoder and for `StreamHeader.codec`. Kept here rather than
+     * recomputed because recomputing is how the two ends end up disagreeing.
+     */
+    std::atomic<VideoCodec> negotiated_codec{VideoCodec::Av1};
     mutable std::mutex channel_mutex;
     std::mutex video_pacing_mutex;
     bool video_pacing_configured = false;
 #if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
+    std::atomic<std::shared_ptr<weak::Receiver>> protected_receiver;
     std::mutex video_timestamp_mutex;
-    std::shared_ptr<weak::Receiver> protected_receiver;
     std::uint32_t last_video_timestamp = 0;
     std::uint64_t video_timestamp_wraps = 0;
     bool have_video_timestamp = false;
@@ -1009,21 +1067,25 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
     std::atomic_bool started{false};
     std::atomic_bool open{false};
     std::atomic_bool video_open{false};
-    std::atomic<VideoCodec> negotiated_codec{configuration.video_codec};
-    std::atomic_int negotiated_payload{-1};
-#if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
-    std::shared_ptr<rtc::Track> pending_video_receiver;
-#endif
     std::atomic_bool video_data_open{false};
     std::atomic_bool closing{false};
     std::atomic_bool closed_notified{false};
+    paired_wire::HostControl paired_control;
+#if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER && REMOE_ENABLE_SYSTEM_AUDIO
+    std::unique_ptr<PairedAudioReceive> audio_receiver;
+#endif
 
     Impl(Configuration config, Callbacks callback_set)
-        : configuration(std::move(config)), callbacks(std::move(callback_set)) {}
+        : configuration(std::move(config)), callbacks(std::move(callback_set)),
+          paired_control(configuration.paired_control, configuration.paired_file) {}
 
     void initialize() {
-        if (!valid_opus_bitrate(configuration.audio_bitrate_bps))
-            throw std::invalid_argument("Opus bitrate must be 6000..510000 bps");
+        if (configuration.paired_control && configuration.role != Role::Answerer) {
+            throw std::invalid_argument("Paired control requires a WebRTC answerer");
+        }
+        if (configuration.paired_file && !configuration.paired_control) {
+            throw std::invalid_argument("Paired file control requires paired control");
+        }
         if (configuration.data_channel_label.empty()) {
             throw std::invalid_argument("WebRTC data channel label must not be empty");
         }
@@ -1032,9 +1094,6 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
              configuration.video_data_channel_label == configuration.data_channel_label)) {
             throw std::invalid_argument("WebRTC video data channel label is invalid");
         }
-        if ((configuration.audio_direction == VideoDirection::SendOnly && configuration.role != Role::Answerer) ||
-            (configuration.audio_direction == VideoDirection::ReceiveOnly && configuration.role != Role::Offerer))
-            throw std::invalid_argument("Opus audio must flow from answerer to offerer");
         if (configuration.video_direction == VideoDirection::SendOnly &&
             configuration.role != Role::Answerer) {
             throw std::invalid_argument("WebRTC sending video track must use the answerer role");
@@ -1076,25 +1135,11 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
             if (const auto self = weak_self.lock(); self && !self->closing.load()) {
                 if (self->offers_repair() || self->repair_agreed.load())
                     description.addAttribute(weak::capability);
-                const auto type = description.typeString();
-                if (type == "offer" && self->configuration.role == Role::Offerer &&
-                    self->configuration.video_direction == VideoDirection::ReceiveOnly) {
-                    description.addAttribute(protocol::kStreamStatusV12Attribute);
-                    self->offered_stream_status_v12 = true;
-                } else if (type == "answer" && self->configuration.role == Role::Answerer &&
-                           self->configuration.video_direction == VideoDirection::SendOnly) {
-                    const bool supported = self->offered_stream_status_v12.load();
-                    if (supported) description.addAttribute(protocol::kStreamStatusV12Attribute);
-                    self->stream_status_v12_agreed = supported;
-                    const auto accepted = self->pending_extensions.load();
-                    for (const auto& [flag, attribute] : kControlExtensions) {
-                        if (accepted & static_cast<unsigned>(flag))
-                            description.addAttribute(std::string(attribute));
-                    }
-                    self->agreed_extensions = accepted;
+                LocalDescription local{std::string(description), description.typeString()};
+                if (self->configuration.paired_control && local.type == "answer") {
+                    paired_wire::advertise_answer(local.sdp, self->configuration.paired_file);
                 }
-                invoke_callback(self->callbacks.on_local_description,
-                    LocalDescription{std::string(description), type});
+                invoke_callback(self->callbacks.on_local_description, std::move(local));
             }
         });
         peer_connection->onLocalCandidate([weak_self](rtc::Candidate candidate) {
@@ -1153,12 +1198,12 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
         });
         peer_connection->onTrack([weak_self](std::shared_ptr<rtc::Track> track) {
             if (const auto self = weak_self.lock(); self && !self->closing.load()) {
-                if (track->description().type() == "audio") {
-                    self->answer_audio_track(std::move(track));
+                const auto type = track->description().type();
+                if (type == "audio") {
+                    self->attach_optional_audio_track(track);
                     return;
                 }
-                if (self->configuration.video_direction != VideoDirection::SendOnly ||
-                    track->description().type() != "video") {
+                if (self->configuration.video_direction != VideoDirection::SendOnly || type != "video") {
                     track->close();
                     self->report_error("Unexpected remote-created WebRTC media track");
                     return;
@@ -1170,11 +1215,11 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
 
     bool offers_repair() const {
 #if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
-        const auto& codecs = configuration.video_codecs;
-        const bool can_receive_av1 = !codecs ? configuration.video_codec == VideoCodec::AV1 :
-            std::find(codecs->begin(), codecs->end(), VideoCodec::AV1) != codecs->end();
-        return callbacks.on_video_frame && configuration.video_direction == VideoDirection::ReceiveOnly &&
-               can_receive_av1 && !configuration.enable_video_data_channel;
+        return configuration.role == Role::Offerer && callbacks.on_video_frame &&
+               configuration.video_direction == VideoDirection::ReceiveOnly &&
+               !configuration.enable_video_data_channel &&
+               std::find(configuration.video_codecs.begin(), configuration.video_codecs.end(),
+                         VideoCodec::Av1) != configuration.video_codecs.end();
 #else
         return false;
 #endif
@@ -1203,14 +1248,13 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
                 invoke_callback(self->callbacks.on_video_feedback, feedback);
             }
 #if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
-            else if (self->protected_receiver) {
+            else if (const auto receiver = self->protected_receiver.load()) {
                 ++self->repair->received;
-                self->protected_receiver->parity(std::move(data));
+                receiver->parity(std::move(data));
             }
 #endif
         }, [](std::string) {});
     }
-
     void start() {
         if (closing.load()) throw std::logic_error("WebRTC transport is closed");
         if (started.exchange(true)) throw std::logic_error("WebRTC transport is already started");
@@ -1219,33 +1263,37 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
             if (configuration.video_direction == VideoDirection::ReceiveOnly) {
                 rtc::Description::Video media(
                     "video", rtc::Description::Direction::RecvOnly);
-                const auto add_codec = [&](VideoCodec codec, int pt) {
+                // ★ Declare EVERY codec this client is willing to decode — not just the first.
+                // The offer is what the answerer picks from (`pick_video_codec`), so putting only
+                // `front()` on the wire leaves the host nothing to choose and it always sends that
+                // one codec. That made every negotiation path untestable from this client. Android
+                // gets this for free through setCodecPreferences; here the codecs have to be added
+                // explicitly, each with its own payload type.
+                const std::vector<VideoCodec> declared = configuration.video_codecs.empty()
+                    ? std::vector<VideoCodec>{VideoCodec::Av1}
+                    : configuration.video_codecs;
+                std::uint8_t payload_type = 96;
+                for (const VideoCodec codec : declared) {
                     switch (codec) {
-                    case VideoCodec::H264: media.addH264Codec(pt); break;
-                    case VideoCodec::H265: media.addH265Codec(pt, "profile-id=1"); break;
-                    case VideoCodec::AV1: media.addAV1Codec(pt); break;
+                    case VideoCodec::H264: media.addH264Codec(payload_type); break;
+                    case VideoCodec::H265: media.addH265Codec(payload_type); break;
+                    case VideoCodec::Av1: media.addAV1Codec(payload_type); break;
                     }
-                };
-                if (!configuration.video_codecs) {
-                    add_codec(configuration.video_codec, 96);
-                    attach_video_track(peer_connection->addTrack(std::move(media)), false);
-                } else {
-                    if (configuration.enable_video_data_channel || configuration.video_codecs->empty() ||
-                        configuration.video_codecs->size() > 3)
-                        throw std::invalid_argument("Invalid native video codec offer configuration");
-                    media.addAttribute(kNativeVideoCodecsAttribute);
-                    // Keep the historical AV1 payload type for compatibility. Order, not PT, sets preference.
-                    for (const auto codec : *configuration.video_codecs)
-                        add_codec(codec, codec == VideoCodec::AV1 ? 96 : codec == VideoCodec::H265 ? 98 : 97);
-                    pending_video_receiver = peer_connection->addTrack(std::move(media));
+                    ++payload_type;
                 }
+                auto offered_track = peer_connection->addTrack(std::move(media));
+                std::lock_guard lock(channel_mutex);
+                video_track = std::move(offered_track);
+            }
+#if REMOE_ENABLE_SYSTEM_AUDIO
+            if (callbacks.on_audio_frame && callbacks.receive_audio_bitrate_bps != 0) {
+                try {
+                    audio_receiver = std::make_unique<PairedAudioReceive>(*peer_connection,
+                        callbacks.receive_audio_bitrate_bps, callbacks.on_audio_frame);
+                } catch (...) { /* A missing Opus track must not take control or video down. */ }
             }
 #endif
-            if (configuration.audio_direction == VideoDirection::ReceiveOnly) {
-                rtc::Description::Audio media("audio", rtc::Description::Direction::RecvOnly);
-                media.addOpusCodec(111, opus_fmtp(configuration.audio_bitrate_bps));
-                attach_audio_track(peer_connection->addTrack(std::move(media)), false);
-            }
+#endif
             attach_data_channel(peer_connection->createDataChannel(configuration.data_channel_label), false);
             if (configuration.enable_video_data_channel) {
                 rtc::DataChannelInit init;
@@ -1304,6 +1352,18 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
                     if (video_data) {
                         invoke_callback(self->callbacks.on_video_binary, std::move(message));
                     } else {
+                        switch (self->paired_control.receive(message)) {
+                        case paired_wire::Result::RejectConfig:
+                            self->report_error("Invalid or duplicate paired control Config");
+                            return;
+                        case paired_wire::Result::Reject:
+                            return;  // Version/capability mismatch, never delivered or echoed.
+                        case paired_wire::Result::Rewrite:
+                            paired_wire::write_version(message, paired_wire::kLegacyVersion);
+                            break;
+                        case paired_wire::Result::Pass:
+                            break;
+                        }
                         invoke_callback(self->callbacks.on_binary, std::move(message));
                     }
                 }
@@ -1326,111 +1386,94 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
         }
     }
 
-    static void reject_audio(const std::shared_ptr<rtc::Track>& track) noexcept {
+    void attach_optional_audio_track(const std::shared_ptr<rtc::Track>& track) noexcept {
         try {
-            // Preserve the offered MID while explicitly rejecting this optional m-line.
             auto description = track->description();
-            description.setDirection(rtc::Description::Direction::Inactive);
-            description.markRemoved();
-            track->setDescription(std::move(description));
+            // libdatachannel reciprocates the peer direction before onTrack.
+            const bool recvonly = description.direction() == rtc::Description::Direction::SendOnly;
+            if (configuration.allow_system_audio_send && configuration.role == Role::Answerer &&
+                !description.isRemoved() && recvonly) {
+                for (const int candidate : description.payloadTypes()) {
+                    const auto* map = description.rtpMap(candidate);
+                    if (!map) continue;
+                    const auto bitrate = system_audio_send_bitrate(true, recvonly, candidate,
+                        map->format, map->clockRate, map->encParams, map->fmtps);
+                    if (!bitrate) continue;
+
+                    std::lock_guard lock(channel_mutex);
+                    if (audio_track || closing.load()) break;
+                    for (const int other : description.payloadTypes())
+                        if (other != candidate) description.removeRtpMap(other);
+                    description.rtpMap(candidate)->fmtps = {opus_fmtp(*bitrate)};
+                    const auto ssrc = random_ssrc();
+                    description.clearSSRCs();
+                    description.addSSRC(ssrc, "remoe-audio", "remoe-stream", "remoe-audio");
+                    auto config = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "remoe-audio",
+                        static_cast<std::uint8_t>(candidate), kAudioSampleRate);
+                    config->startTimestamp = 0;
+                    config->timestamp = 0;
+                    auto packetizer = std::make_shared<rtc::OpusRtpPacketizer>(config);
+                    packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(config));
+                    track->setDescription(std::move(description));
+                    track->setMediaHandler(std::move(packetizer));
+                    const auto weak = weak_from_this();
+                    track->onOpen([weak] {
+                        if (const auto self = weak.lock(); self && !self->closing.load())
+                            self->audio_open.store(true);
+                    });
+                    track->onClosed([weak] {
+                        if (const auto self = weak.lock()) self->audio_open.store(false);
+                    });
+                    track->onError([weak](std::string) {
+                        if (const auto self = weak.lock()) self->audio_open.store(false);
+                    });
+                    audio_track = track;
+                    audio_send_bitrate.store(*bitrate);
+                    if (track->isOpen()) audio_open.store(true);
+                    return;
+                }
+            }
+        } catch (...) { /* The audio path is optional, even if RTP setup fails. */ }
+        try {
+            // Preserve the offered MID/order but answer with a removed m-line (port 0).
+            auto rejected = track->description();
+            rejected.setDirection(rtc::Description::Direction::Inactive);
+            rejected.markRemoved();
+            track->setDescription(std::move(rejected));
         } catch (...) {}
         try { track->close(); } catch (...) {}
     }
 
-    void answer_audio_track(std::shared_ptr<rtc::Track> track) noexcept {
-        try {
-            const auto description = track->description();
-            // onTrack exposes the reciprocal direction; only recvonly offers opt in.
-            if (configuration.audio_direction == VideoDirection::SendOnly &&
-                !description.isRemoved() && description.direction() == rtc::Description::Direction::SendOnly) {
-                attach_audio_track(track, true);
-                return;
-            }
-        } catch (...) {}
-        reject_audio(track);
-    }
-
-    void attach_audio_track(std::shared_ptr<rtc::Track> track, bool sending) {
+    void attach_video_track(std::shared_ptr<rtc::Track> track, bool sending,
+                            const rtc::Description::Media* answer = nullptr) {
         auto description = track->description();
-        std::optional<int> payload;
-        for (int candidate : description.payloadTypes()) {
-            const auto* map = description.rtpMap(candidate);
-            if (map && opus_parameter_name(map->format, "opus") &&
-                map->clockRate == 48000 && map->encParams == "2") {
-                payload = candidate; break;
-            }
-        }
-        // Audio is optional. Unsupported/duplicate tracks must not kill video.
-        const auto bitrate = payload ? opus_bitrate_from_fmtp(description.rtpMap(*payload)->fmtps) : std::nullopt;
-        if (!bitrate) { reject_audio(track); return; }
-        if (const auto current = current_audio_track(); current && !current->isClosed()) {
-            reject_audio(track);
+        // ★ The codec is the peer's offer ∩ what this build can encode — never a caller-supplied
+        // constant. The whole point is that both sides are consulted before anything is put on the
+        // wire; see `pick_video_codec`.
+        const auto& negotiated_media = answer ? *answer : description;
+        const auto codec = pick_video_codec(configuration.video_codecs, negotiated_media);
+        if (!codec) {
+            track->close();
+            report_error("No shared video codec: peer offered [" + offered_codec_summary(negotiated_media) +
+                         "], this build can encode [" +
+                         codec_list_summary(configuration.video_codecs) + "]");
             return;
         }
-        const std::weak_ptr<Impl> weak_self = weak_from_this();
-        if (sending) {
-            for (int candidate : description.payloadTypes())
-                if (candidate != *payload) description.removeRtpMap(candidate);
-            auto* opus = description.rtpMap(*payload);
-            opus->fmtps = {opus_fmtp(*bitrate)};
-            description.setDirection(rtc::Description::Direction::SendOnly);
-            const auto ssrc = random_ssrc();
-            description.clearSSRCs();
-            description.addSSRC(ssrc, "remoe-audio", "remoe-stream", "remoe-audio");
-            track->setDescription(std::move(description));
-            auto config = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "remoe-audio", *payload, 48000);
-            config->startTimestamp = 0;
-            config->timestamp = 0;
-            auto packetizer = std::make_shared<rtc::OpusRtpPacketizer>(config);
-            packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(config));
-            track->setMediaHandler(std::move(packetizer));
-        } else {
-            auto depacketizer = std::make_shared<rtc::OpusRtpDepacketizer>();
-            depacketizer->addToChain(std::make_shared<rtc::RtcpReceivingSession>());
-            track->setMediaHandler(std::move(depacketizer));
-            track->onFrame([weak_self](rtc::binary data, rtc::FrameInfo info) {
-                if (const auto self = weak_self.lock(); self && !self->closing.load() &&
-                    self->audio_bitrate != 0 && !data.empty() && data.size() <= 1275) {
-                    std::vector<std::uint8_t> packet(data.size());
-                    std::memcpy(packet.data(), data.data(), data.size());
-                    invoke_callback(self->callbacks.on_audio_frame, std::move(packet), info.timestamp);
-                }
-            });
-        }
-        {
-            std::lock_guard lock(channel_mutex);
-            audio_track = track;
-            if (sending) audio_bitrate = *bitrate;
-        }
-        track->onOpen([weak_self] {
-            if (const auto self = weak_self.lock(); self && !self->closing.load() && self->audio_bitrate != 0) {
-                self->audio_open = true;
-                invoke_callback(self->callbacks.on_audio_open);
-            }
-        });
-        track->onClosed([weak_self] { if (const auto self = weak_self.lock()) self->audio_open = false; });
-        track->onError([weak_self](std::string) { if (const auto self = weak_self.lock()) self->audio_open = false; });
-        if (track->isOpen() && !closing.load() && audio_bitrate != 0) audio_open = true;
-    }
-
-    void attach_video_track(std::shared_ptr<rtc::Track> track, bool sending) {
-        auto description = track->description();
-        const auto codec = negotiated_codec.load();
-        const auto selected_pt = negotiated_payload.load();
-        const auto payload_type = selected_pt == -1 ? find_payload_type(description, codec) :
-            std::optional{static_cast<std::uint8_t>(selected_pt)};
-        if (!payload_type || !description.rtpMap(*payload_type) ||
-            (selected_pt != -1 && !compatible_native_payload(*description.rtpMap(*payload_type), codec))) {
+        negotiated_codec.store(*codec, std::memory_order_relaxed);
+        const auto payload_type = find_payload_type(negotiated_media, *codec);
+        if (!payload_type) {
+            // Unreachable while `pick_video_codec` uses the same lookup. Kept so the invariant is
+            // stated rather than assumed.
             track->close();
-            report_error("Peer did not offer the configured " +
-                         std::string(video_codec_name(codec)) + " video codec");
+            report_error("Peer did not offer the chosen video codec " +
+                         std::string(codec_name(*codec)));
             return;
         }
 
         bool already_attached = false;
         {
             std::lock_guard lock(channel_mutex);
-            if (video_track && !video_track->isClosed()) already_attached = true;
+            if (video_track && video_track != track && !video_track->isClosed()) already_attached = true;
             else video_track = track;
         }
         if (already_attached) {
@@ -1455,16 +1498,31 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
             // 32-bit RTP clock across long sessions.
             rtp->startTimestamp = 0;
             rtp->timestamp = 0;
+            // ★ One branch per codec, and deliberately **no `else` catch-all**.
+            //
+            // A catch-all here is a silent mis-packetiser, and it fails in the worst possible way:
+            // the RTP still flows, the session stays healthy, and nothing decodes — a black screen
+            // with no error anywhere. That is exactly the H265 report this replaces (2026-09-28):
+            // HEVC fell through to the AV1 packetizer, so `H265RtpPacketizer` was never used even
+            // though libdatachannel ships it and the client's libwebrtc has the matching
+            // `VideoRtpDepacketizerH265`.
+            //
+            // A `switch` with every enumerator listed also means adding a fourth codec produces a
+            // compiler diagnostic here instead of another silent fall-through.
             std::shared_ptr<rtc::MediaHandler> packetizer;
-            if (codec == VideoCodec::H264) {
+            switch (*codec) {
+            case VideoCodec::H264:
                 packetizer = std::make_shared<rtc::H264RtpPacketizer>(
                     rtc::NalUnit::Separator::StartSequence, rtp);
-            } else if (codec == VideoCodec::H265) {
+                break;
+            case VideoCodec::H265:
                 packetizer = std::make_shared<rtc::H265RtpPacketizer>(
                     rtc::NalUnit::Separator::StartSequence, rtp);
-            } else {
+                break;
+            case VideoCodec::Av1:
                 packetizer = std::make_shared<rtc::AV1RtpPacketizer>(
                     rtc::AV1RtpPacketizer::Packetization::TemporalUnit, rtp);
+                break;
             }
             packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(rtp));
             // Fixed-quality screen changes can produce multi-megabyte AV1
@@ -1474,8 +1532,6 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
             const std::weak_ptr<Impl> weak_self = weak_from_this();
             packetizer->addToChain(std::make_shared<rtc::PliHandler>([weak_self] {
                 if (const auto self = weak_self.lock(); self && !self->closing.load()) {
-                    // Protect the next recovery key frame, unless the receiver
-                    // is already reporting congestion.
                     if (self->repair_agreed) self->repair->protect_until = RepairLink::now_ms() + 2000;
                     invoke_callback(self->callbacks.on_video_keyframe_requested);
                 }
@@ -1494,10 +1550,14 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
             auto receiver = std::make_shared<rtc::RtcpReceivingSession>();
             std::shared_ptr<rtc::MediaHandler> depacketizer;
             const std::weak_ptr<Impl> weak_self = weak_from_this();
-            if (codec == VideoCodec::H264) {
+            if (*codec == VideoCodec::H264) {
                 depacketizer = std::make_shared<rtc::H264RtpDepacketizer>(
                     rtc::NalUnit::Separator::StartSequence);
-            } else if (codec == VideoCodec::H265) {
+            } else if (*codec == VideoCodec::H265) {
+                // ★ Without this branch H265 falls into the AV1 depacketizer and reassembles
+                // garbage — the same shape of mistake as the host-side H265 black screen
+                // ("one concept, two enumerations"): a codec that reaches a branch chosen by
+                // "everything else" instead of by its own name.
                 depacketizer = std::make_shared<rtc::H265RtpDepacketizer>(
                     rtc::NalUnit::Separator::StartSequence);
             } else {
@@ -1516,7 +1576,7 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
                         }
                     });
             }
-            auto deliver = [weak_self, codec](rtc::binary data, rtc::FrameInfo info) {
+            auto deliver = [weak_self](rtc::binary data, rtc::FrameInfo info) {
                 if (const auto self = weak_self.lock(); self && !self->closing.load()) {
                     std::vector<std::uint8_t> frame(data.size());
                     if (!data.empty()) std::memcpy(frame.data(), data.data(), data.size());
@@ -1533,13 +1593,14 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
                     }
                     const std::uint64_t timestamp_us = extended_timestamp * 1'000'000u /
                         rtc::RtpPacketizer::VideoClockRate;
-                    const bool key_frame = encoded_key_frame(codec, frame);
+                    const bool key_frame = encoded_key_frame(
+                        self->negotiated_codec.load(std::memory_order_relaxed), frame);
                     invoke_callback(self->callbacks.on_video_frame,
                                     std::move(frame), timestamp_us, key_frame);
                 }
             };
-            if (codec == VideoCodec::AV1 && offers_repair()) {
-                protected_receiver = std::make_shared<weak::Receiver>(
+            if (repair_agreed.load() && *codec == VideoCodec::Av1) {
+                auto protected_track = std::make_shared<weak::Receiver>(
                     depacketizer, deliver, [feedback = repair](const weak::DelayReport& report) {
                         try {
                             const auto link = feedback->channel.load();
@@ -1547,7 +1608,8 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
                             (void)link->send(reinterpret_cast<const rtc::byte*>(&report), sizeof(report));
                         } catch (...) {} // Optional feedback can be lost during close.
                     });
-                depacketizer = protected_receiver;
+                protected_receiver.store(protected_track);
+                depacketizer = std::move(protected_track);
             } else {
                 track->onFrame(std::move(deliver));
             }
@@ -1585,14 +1647,14 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
         return data_channel;
     }
 
-    std::shared_ptr<rtc::Track> current_audio_track() const {
-        std::lock_guard lock(channel_mutex);
-        return audio_track;
-    }
-
     std::shared_ptr<rtc::Track> current_video_track() const {
         std::lock_guard lock(channel_mutex);
         return video_track;
+    }
+
+    std::shared_ptr<rtc::Track> current_audio_track() const {
+        std::lock_guard lock(channel_mutex);
+        return audio_track;
     }
 
     std::shared_ptr<rtc::DataChannel> current_video_data_channel() const {
@@ -1610,10 +1672,13 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
 
     void close() noexcept {
         if (closing.exchange(true)) return;
+#if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER && REMOE_ENABLE_SYSTEM_AUDIO
+        if (audio_receiver) audio_receiver->disable();
+#endif
         open.store(false);
         video_open.store(false);
-        audio_open.store(false);
         video_data_open.store(false);
+        audio_open.store(false);
 
         // Stop and join the pacing worker before its Track callbacks disappear.
         std::shared_ptr<AdaptivePacingHandler> pacer;
@@ -1625,9 +1690,8 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
         pacer.reset();
 
 #if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
-        // No receiver or channel locks held. Late RTP can no longer enqueue
-        // work once the channel starts tearing down.
-        if (protected_receiver) protected_receiver->stop_feedback();
+        // Stop asynchronous feedback before closing its channel, with no receiver lock held.
+        if (const auto receiver = protected_receiver.exchange({})) receiver->stop_feedback();
 #endif
         try {
             if (const auto channel = repair->channel.exchange({})) {
@@ -1642,11 +1706,11 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
                 channel->resetCallbacks();
                 channel->close();
             }
-            if (const auto track = current_audio_track()) {
+            if (const auto track = current_video_track()) {
                 track->resetCallbacks();
                 track->close();
             }
-            if (const auto track = current_video_track()) {
+            if (const auto track = current_audio_track()) {
                 track->resetCallbacks();
                 track->close();
             }
@@ -1681,114 +1745,53 @@ void WebRtcTransport::set_remote_description(std::string_view sdp, std::string_v
     if (type.empty()) throw std::invalid_argument("Remote WebRTC SDP type must not be empty");
     if (impl_->closing.load()) throw std::logic_error("WebRTC transport is closed");
     rtc::Description remote{std::string(sdp), std::string(type)};
-    const auto& config = impl_->configuration;
-    if (config.video_codecs &&
-        ((type == "offer" && config.video_direction == VideoDirection::SendOnly) ||
-         (type == "answer" && config.video_direction == VideoDirection::ReceiveOnly))) {
-        const bool answer = type == "answer";
+    const auto attributes = remote.attributes();
+    const bool peer_supports_repair =
+        std::find(attributes.begin(), attributes.end(), weak::capability) != attributes.end();
+    const bool receiving = type == "answer" && impl_->configuration.role == Role::Offerer &&
+        impl_->configuration.video_direction == VideoDirection::ReceiveOnly;
+    const bool sending = type == "offer" && impl_->configuration.role == Role::Answerer &&
+        impl_->configuration.video_direction == VideoDirection::SendOnly;
+    if (receiving || sending) {
+        const auto offered_track = receiving ? impl_->current_video_track() : nullptr;
         for (int i = 0; i < remote.mediaCount(); ++i) {
             const auto entry = std::as_const(remote).media(i);
             const auto* media = std::get_if<const rtc::Description::Media*>(&entry);
             if (!media || (*media)->type() != "video" || (*media)->isRemoved()) continue;
-            const auto attrs = (*media)->attributes();
-            if (!answer && std::find(attrs.begin(), attrs.end(), kNativeVideoCodecsAttribute) == attrs.end())
-                break; // Browser and older native offers retain the fixed codec.
+            if (receiving && (!offered_track || offered_track->mid() != (*media)->mid())) continue;
+            const auto codec = pick_video_codec(impl_->configuration.video_codecs, **media);
             const auto direction = (*media)->direction();
-            if (direction != rtc::Description::Direction::SendRecv &&
-                direction != (answer ? rtc::Description::Direction::SendOnly :
-                                     rtc::Description::Direction::RecvOnly)) continue;
-            const auto selected = pick_native_video(**media, *config.video_codecs);
-            if (!selected) throw std::invalid_argument("No compatible native RTP video codec");
-            if (const int previous = impl_->negotiated_payload; previous != -1 &&
-                (previous != selected->payload_type || impl_->negotiated_codec.load() != selected->codec))
-                throw std::invalid_argument("Cannot change the negotiated codec of an active RTP track");
+            const bool compatible_direction = direction == rtc::Description::Direction::SendRecv ||
+                direction == (sending ? rtc::Description::Direction::RecvOnly :
+                                        rtc::Description::Direction::SendOnly);
+            // The original repair channel is only defined for a negotiated AV1 RTP stream.
+            impl_->repair_agreed = peer_supports_repair && compatible_direction && codec == VideoCodec::Av1 &&
+                (sending || impl_->offers_repair());
 #if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
-            if (answer && impl_->pending_video_receiver) {
-                const auto offered = impl_->pending_video_receiver->description();
-                const auto* map = offered.rtpMap(selected->payload_type);
-                if ((*media)->mid() != offered.mid() || !map || !compatible_native_payload(*map, selected->codec))
-                    throw std::invalid_argument("Peer answered with an unoffered RTP video payload");
-            }
+            if (receiving) impl_->attach_video_track(offered_track, false, *media);
 #endif
-            impl_->negotiated_codec = selected->codec;
-            impl_->negotiated_payload = selected->payload_type;
             break;
         }
-        if (answer && impl_->negotiated_payload.load() == -1)
-            throw std::invalid_argument("Peer did not answer with a native RTP video track");
     }
-    const auto attributes = remote.attributes();
-    const bool peer_supports_repair =
-        std::find(attributes.begin(), attributes.end(), weak::capability) != attributes.end();
-    const bool peer_supports_stream_status_v12 =
-        std::find(attributes.begin(), attributes.end(), protocol::kStreamStatusV12Attribute) != attributes.end();
-    impl_->repair_agreed = peer_supports_repair && impl_->negotiated_codec.load() == VideoCodec::AV1 &&
-        (impl_->offers_repair() || config.video_direction == VideoDirection::SendOnly);
-#if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
-    if (type == "answer" && impl_->pending_video_receiver)
-        impl_->attach_video_track(std::move(impl_->pending_video_receiver), false);
+#if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER && REMOE_ENABLE_SYSTEM_AUDIO
+    if (type == "answer" && impl_->audio_receiver) impl_->audio_receiver->accept_answer(remote);
 #endif
-    if (impl_->configuration.audio_direction == VideoDirection::ReceiveOnly && type == "answer") {
-        impl_->audio_bitrate = 0;
-        const auto track = impl_->current_audio_track();
-        if (track) {
-            const auto offered = track->description();
-            for (int i = 0; i < remote.mediaCount(); ++i) {
-                const auto entry = std::as_const(remote).media(i);
-                const auto* media = std::get_if<const rtc::Description::Media*>(&entry);
-                if (!media || (*media)->mid() != offered.mid() || (*media)->type() != "audio" ||
-                    (*media)->isRemoved() || (*media)->direction() != rtc::Description::Direction::SendOnly) continue;
-                for (int pt : (*media)->payloadTypes()) {
-                    const auto* map = (*media)->rtpMap(pt);
-                    if (!offered.rtpMap(pt) || !map || !opus_parameter_name(map->format, "opus") ||
-                        map->clockRate != 48000 || map->encParams != "2") continue;
-                    const auto bitrate = opus_bitrate_from_fmtp(map->fmtps);
-                    if (bitrate && *bitrate <= impl_->configuration.audio_bitrate_bps) impl_->audio_bitrate = *bitrate;
-                    break;
-                }
-                break;
-            }
+    impl_->peer_connection->setRemoteDescription(std::move(remote));
+#if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
+    if (receiving && video_repair_negotiated()) {
+        try {
+            rtc::DataChannelInit init;
+            init.reliability.unordered = true;
+            init.reliability.maxRetransmits = 0;
+            impl_->attach_repair(impl_->peer_connection->createDataChannel(weak::label, std::move(init)));
+        } catch (...) {
+            invoke_callback(impl_->callbacks.on_diagnostic,
+                            std::string("AV1 repair channel unavailable; using RTP NACK/PLI"));
         }
     }
-    const bool accepting_offer = type == "offer" && impl_->configuration.role == Role::Answerer;
-    if (accepting_offer) {
-        impl_->offered_stream_status_v12 = peer_supports_stream_status_v12;
-        impl_->agreed_extensions = 0;
-        impl_->pending_extensions = accepted_control_extensions(attributes, impl_->callbacks.control_extensions);
-    }
-    try {
-        impl_->peer_connection->setRemoteDescription(std::move(remote));
-    } catch (...) {
-        if (accepting_offer) {
-            impl_->offered_stream_status_v12 = false;
-            impl_->stream_status_v12_agreed = false;
-            impl_->pending_extensions = 0;
-            impl_->agreed_extensions = 0;
-        }
-        throw;
-    }
-    if (type == "answer" && impl_->configuration.role == Role::Offerer) {
-        impl_->stream_status_v12_agreed =
-            impl_->offered_stream_status_v12.load() && peer_supports_stream_status_v12;
-    }
-    if (type == "answer" && impl_->offers_repair() && impl_->repair_agreed) {
-        rtc::DataChannelInit init;
-        init.reliability.unordered = true;
-        init.reliability.maxRetransmits = 0;
-        impl_->attach_repair(impl_->peer_connection->createDataChannel(weak::label, std::move(init)));
-    }
-}
-
-bool WebRtcTransport::supports_extension(SessionExtension extension) const noexcept {
-    return !impl_->closing.load() && (impl_->agreed_extensions.load() & static_cast<unsigned>(extension)) != 0;
-}
-
-bool WebRtcTransport::has_stream_status_v12() const noexcept {
-    return impl_->stream_status_v12_agreed.load();
-}
-
-WebRtcTransport::VideoCodec WebRtcTransport::negotiated_video_codec() const noexcept {
-    return impl_->negotiated_codec.load();
+    if (type == "answer" && impl_->configuration.role == Role::Offerer && impl_->callbacks.on_remote_answer)
+        impl_->callbacks.on_remote_answer(sdp);
+#endif
 }
 
 void WebRtcTransport::add_remote_candidate(std::string_view candidate, std::string_view mid) {
@@ -1814,6 +1817,20 @@ bool WebRtcTransport::send_binary(std::span<const std::uint8_t> message) noexcep
     try {
         const auto channel = impl_->current_channel();
         if (!channel || !channel->isOpen()) return false;
+        switch (impl_->paired_control.send(message)) {
+        case paired_wire::Result::Reject:
+        case paired_wire::Result::RejectConfig:
+            return false;
+        case paired_wire::Result::Rewrite: {
+            std::vector<std::uint8_t> upgraded(message.begin(), message.end());
+            paired_wire::write_version(upgraded, paired_wire::kPairedVersion);
+            (void)channel->send(
+                reinterpret_cast<const rtc::byte*>(upgraded.data()), upgraded.size());
+            return true;
+        }
+        case paired_wire::Result::Pass:
+            break;
+        }
         (void)channel->send(
             reinterpret_cast<const rtc::byte*>(message.data()), message.size());
         return true;
@@ -1823,16 +1840,12 @@ bool WebRtcTransport::send_binary(std::span<const std::uint8_t> message) noexcep
     }
 }
 
-bool WebRtcTransport::send_stream_status(std::uint32_t media_bitrate_bps,
-                                         std::uint64_t pacing_bitrate_bps,
-                                         std::uint32_t encode_time_us) noexcept {
-    protocol::StreamStatusV12 status;
-    if (!has_stream_status_v12()) status.base = protocol::StreamStatus{};
-    status.base.media_bitrate_bps = media_bitrate_bps;
-    status.base.pacing_bitrate_bps = pacing_bitrate_bps;
-    status.encode_time_us = encode_time_us;
-    return send_binary(std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(&status), status.base.header_size));
+std::uint16_t WebRtcTransport::paired_version() const noexcept {
+    return impl_->paired_control.negotiated().version;
+}
+
+std::uint32_t WebRtcTransport::paired_client_flags() const noexcept {
+    return impl_->paired_control.negotiated().client_flags;
 }
 
 bool WebRtcTransport::send_video_binary(std::span<const std::uint8_t> message) noexcept {
@@ -1848,34 +1861,6 @@ bool WebRtcTransport::send_video_binary(std::span<const std::uint8_t> message) n
     }
 }
 
-std::uint32_t WebRtcTransport::audio_bitrate_bps() const noexcept {
-    return impl_ ? impl_->audio_bitrate.load() : 0;
-}
-
-bool WebRtcTransport::has_video_repair() const noexcept {
-    const auto channel = impl_->repair->channel.load();
-    return channel && channel->isOpen();
-}
-
-bool WebRtcTransport::is_audio_open() const noexcept {
-    return impl_ && impl_->audio_open.load() && impl_->audio_bitrate.load() != 0;
-}
-
-bool WebRtcTransport::send_audio_frame(std::span<const std::uint8_t> packet,
-                                      std::uint64_t timestamp_us) noexcept {
-    if (packet.empty() || packet.size() > 1275 ||
-        impl_->configuration.audio_direction != VideoDirection::SendOnly) return false;
-    try {
-        const auto track = impl_->current_audio_track();
-        if (!track || !track->isOpen() || impl_->closing.load()) return false;
-        const auto ticks = (timestamp_us / 1000000) * 48000 +
-                           (timestamp_us % 1000000) * 48000 / 1000000;
-        track->sendFrame(reinterpret_cast<const rtc::byte*>(packet.data()), packet.size(),
-            rtc::FrameInfo(static_cast<std::uint32_t>(ticks)));
-        return true;
-    } catch (...) { return false; } // Audio loss never tears down the video session.
-}
-
 bool WebRtcTransport::send_video_frame(std::span<const std::uint8_t> frame,
                                        std::uint64_t timestamp_us) noexcept {
     try {
@@ -1889,6 +1874,45 @@ bool WebRtcTransport::send_video_frame(std::span<const std::uint8_t> frame,
         impl_->report_error(error.what());
         return false;
     }
+}
+
+#if REMOE_ENABLE_NATIVE_VIDEO_RECEIVER
+std::uint32_t WebRtcTransport::audio_receive_bitrate_bps() const noexcept {
+#if REMOE_ENABLE_SYSTEM_AUDIO
+    if (impl_->audio_receiver) return impl_->audio_receiver->negotiated_bitrate();
+#endif
+    return 0;
+}
+#endif
+
+bool WebRtcTransport::video_repair_negotiated() const noexcept {
+    return impl_ && !impl_->closing.load() && impl_->repair_agreed.load();
+}
+
+bool WebRtcTransport::has_video_repair() const noexcept {
+    if (!video_repair_negotiated()) return false;
+    const auto channel = impl_->repair->channel.load();
+    return channel && channel->isOpen();
+}
+
+std::uint32_t WebRtcTransport::audio_send_bitrate_bps() const noexcept {
+    return impl_ ? impl_->audio_send_bitrate.load() : 0;
+}
+
+bool WebRtcTransport::is_audio_open() const noexcept {
+    return impl_ && !impl_->closing.load() && impl_->audio_open.load();
+}
+
+bool WebRtcTransport::send_audio_frame(std::span<const std::uint8_t> packet,
+                                       std::uint64_t timestamp_us) noexcept {
+    if (!is_audio_open() || packet.empty() || packet.size() > kAudioMaxPacketBytes) return false;
+    try {
+        const auto track = impl_->current_audio_track();
+        if (!track || !track->isOpen()) return false;
+        track->sendFrame(reinterpret_cast<const rtc::byte*>(packet.data()), packet.size(),
+            rtc::FrameInfo(std::chrono::duration<double, std::micro>(timestamp_us)));
+        return true;
+    } catch (...) { return false; }
 }
 
 bool WebRtcTransport::configure_video_pacing(std::uint64_t bitrate_bps) noexcept {
@@ -2009,6 +2033,10 @@ bool WebRtcTransport::is_video_open() const noexcept {
 
 bool WebRtcTransport::is_video_data_open() const noexcept {
     return impl_ && impl_->video_data_open.load();
+}
+
+WebRtcTransport::VideoCodec WebRtcTransport::negotiated_video_codec() const noexcept {
+    return impl_ ? impl_->negotiated_codec.load(std::memory_order_relaxed) : VideoCodec::Av1;
 }
 
 WebRtcTransport::Statistics WebRtcTransport::statistics() const {

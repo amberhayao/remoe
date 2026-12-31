@@ -2,6 +2,7 @@
 
 #include "webrtc_transport.h"
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -39,8 +40,8 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_websocket(
     std::chrono::milliseconds timeout = std::chrono::seconds(15),
     std::function<bool()> stop_requested = {},
     std::function<void()> on_signaling_open = {},
-    VideoCodecs video_codec = WebRtcTransport::VideoCodec::AV1,
-    std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate);
+    // Codecs this side will use, in preference order (empty = no video track).
+    std::vector<WebRtcTransport::VideoCodec> video_codecs = {});
 
 // Registers a paired Host and waits on the same WebSocket until an authorized
 // browser client is assigned by the account service.
@@ -51,7 +52,8 @@ std::unique_ptr<WebRtcTransport> establish_managed_host_webrtc(
     std::chrono::milliseconds timeout = std::chrono::seconds(15),
     std::function<bool()> stop_requested = {},
     std::function<void()> on_signaling_open = {},
-    VideoCodecs video_codec = WebRtcTransport::VideoCodec::AV1,
-    std::uint32_t audio_bitrate_bps = kDefaultOpusBitrate);
+    // Codecs this side will use, in preference order (empty = no video track).
+    std::vector<WebRtcTransport::VideoCodec> video_codecs = {},
+    std::shared_ptr<std::atomic_bool> managed_session_running = {});
 
 } // namespace remoe

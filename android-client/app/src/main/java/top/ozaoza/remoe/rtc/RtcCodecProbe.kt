@@ -105,7 +105,10 @@ class RtcCodecProbe(private val runtime: RtcRuntime) {
         javaClass.simpleName.ifEmpty { javaClass.name.substringAfterLast('.') }
 
     private fun probeMediaCodecs(): String = buildString {
-        val wantedTypes = setOf("video/av01", "video/avc")
+        // ★ H265 joins the list so the diagnostic report answers the same question the picker asks:
+        // "can this device decode what the host might send?". Previously the report could only say
+        // "AV1/H.264 found", which reads like H265 is impossible rather than merely unasked.
+        val wantedTypes = setOf("video/av01", "video/hevc", "video/avc")
         val decoders = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
             .asSequence()
             .filterNot { it.isEncoder }

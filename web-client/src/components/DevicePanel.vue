@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue';
-import type { HostSummary, PasskeySummary } from '../api';
+import { canSetHostConnectionPolicy, isConnectionPolicy, type ConnectionPolicy, type HostSummary, type PasskeySummary } from '../api';
 
 defineProps<{
   hosts: HostSummary[];
@@ -8,13 +8,10 @@ defineProps<{
   accountId: string | null;
   busy: boolean;
   error: string;
-  takeoverHostId?: string;
 }>();
 
 const emit = defineEmits<{
-  connect: [id: string];
-  cancelTakeover: [];
-  confirmTakeover: [id: string];
+  connect: [id: string, receiveAudio: boolean];
   refresh: [];
   logout: [];
   pair: [code: string, name: string];
@@ -22,15 +19,15 @@ const emit = defineEmits<{
   rotateRecovery: [];
   rename: [id: string, name: string];
   remove: [id: string];
+  connectionPolicy: [id: string, policy: ConnectionPolicy];
 }>();
 
 const fps = defineModel<number>('fps', { required: true });
 const bitrate = defineModel<number>('bitrate', { required: true });
-const audioBitrate = defineModel<number>('audioBitrate', { default: 96 });
-const receiveAudio = defineModel<boolean>('receiveAudio', { default: false });
 const rateControl = defineModel<'cbr' | 'fixed-quality'>('rateControl', { required: true });
 const quality = defineModel<number>('quality', { required: true });
 const scale = defineModel<number>('scale', { required: true });
+const audioBitrate = defineModel<number>('audioBitrate', { default: 96 });
 
 const pairingCode = ref('');
 const hostName = ref('');
@@ -51,6 +48,18 @@ function editName(host: HostSummary) {
 
 function removeHost(host: HostSummary) {
   if (window.confirm(`删除“${host.name}”？之后可以在 Host 本机重新配对。`)) emit('remove', host.id);
+}
+
+function changeConnectionPolicy(host: HostSummary, event: Event) {
+  const select = event.currentTarget as HTMLSelectElement;
+  const next = select.value;
+  // Keep the displayed selection at the server's last confirmed value while saving.
+  select.value = displayedConnectionPolicy(host);
+  if (canSetHostConnectionPolicy(host, next) && next !== host.connectionPolicy) emit('connectionPolicy', host.id, next);
+}
+
+function displayedConnectionPolicy(host: HostSummary) {
+  return canSetHostConnectionPolicy(host, host.connectionPolicy) ? host.connectionPolicy : '';
 }
 </script>
 
@@ -75,16 +84,27 @@ function removeHost(host: HostSummary) {
           <strong>{{ host.name }}</strong>
           <span>{{ host.online ? '在线' : relativeTime(host.lastSeenAt) }}</span>
         </div>
-        <button :disabled="busy || !host.online || takeoverHostId === host.id" @click="emit('connect', host.id)">连接</button>
+        <div class="host-connect-actions">
+          <button type="button" :disabled="busy || !host.online" @click="emit('connect', host.id, false)">连接</button>
+          <button type="button" class="secondary" :disabled="busy || !host.online"
+            @click="emit('connect', host.id, true)">带声音</button>
+        </div>
         <button class="icon-button" title="重命名" :disabled="busy" @click="editName(host)">✎</button>
         <button class="icon-button danger" title="删除" :disabled="busy" @click="removeHost(host)">×</button>
-        <div v-if="takeoverHostId === host.id" class="host-takeover notice">
-          <p role="status">这台电脑已有连接。接管会断开当前连接。</p>
-          <div class="inline-actions">
-            <button type="button" class="secondary small" @click="emit('cancelTakeover')">取消</button>
-            <button type="button" class="small" :disabled="busy || !host.online"
-              @click="emit('confirmTakeover', host.id)">确认接管</button>
-          </div>
+        <div v-if="isConnectionPolicy(host.connectionPolicy)" class="connection-policy">
+          <label>
+            <span>连接策略</span>
+            <select :value="displayedConnectionPolicy(host)" :disabled="busy"
+              :aria-describedby="`connection-policy-${host.id}`" @change="changeConnectionPolicy(host, $event)">
+              <option v-if="displayedConnectionPolicy(host) === ''" value="" disabled>无法显示当前策略</option>
+              <option value="protect">保护当前连接</option>
+              <option value="replace">允许新连接接管</option>
+              <option v-if="host.supportsTakeoverConfirmation === true" value="takeover">每次确认后接管</option>
+            </select>
+          </label>
+          <p :id="`connection-policy-${host.id}`">
+            仅对同账号主动发起的下次连接生效；接管会断开旧连接、作废旧邀请，修改设置本身不会断开。
+          </p>
         </div>
       </article>
     </div>
@@ -95,10 +115,9 @@ function removeHost(host: HostSummary) {
       <label><span>码控</span><select v-model="rateControl"><option value="cbr">CBR</option><option value="fixed-quality">固定质量</option></select></label>
       <label v-if="rateControl === 'cbr'"><span>网络 Mbps</span><input v-model.number="bitrate" type="number" min="1" max="1000"></label>
       <label v-if="rateControl === 'fixed-quality'"><span>质量（小=好）</span><input v-model.number="quality" type="number" min="1" max="51"></label>
-      <label><span>Opus kbps</span><input v-model.number="audioBitrate" type="number" min="6" max="510" step="1" :disabled="!receiveAudio"></label>
       <label><span>缩放 %</span><input v-model.number="scale" type="number" min="10" max="100"></label>
+      <label><span>Opus kbps</span><input v-model.number="audioBitrate" type="number" min="6" max="510" step="1"></label>
     </div>
-    <label class="receive-audio"><input v-model="receiveAudio" type="checkbox"> 接收电脑声音（仅本次）</label>
 
     <form class="pair-form" @submit.prevent="emit('pair', pairingCode, hostName)">
       <h2>添加 Host</h2>
@@ -119,3 +138,10 @@ function removeHost(host: HostSummary) {
     </details>
   </section>
 </template>
+
+<style scoped>
+.host-connect-actions { display: flex; gap: 6px; }
+.connection-policy { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
+.connection-policy label { flex: 0 0 auto; }
+.connection-policy p { flex: 1 1 240px; margin: 0; color: #9aa7b5; font-size: 13px; }
+</style>

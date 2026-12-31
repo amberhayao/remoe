@@ -180,7 +180,7 @@ void test_trendline() {
 
 void test_resize() {
     const Clock::time_point start{};
-    remoe::ResolutionLadder sizes({1920, 1080}, 20'000'000);
+    remoe::paired_resolution::ResolutionLadder sizes({1920, 1080}, 20'000'000);
     check(!sizes.poll(4'000'000, start), "immediate resize");
     check(!sizes.poll(18'000'000, start + 2s), "short dip not cancelled");
     check(!sizes.poll(4'000'000, start + 3s), "dip debounce failed");

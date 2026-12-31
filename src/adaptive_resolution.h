@@ -53,48 +53,96 @@ public:
 private:
     std::vector<std::uint8_t> previous_;
 };
+} // namespace remoe
 
+namespace remoe::paired_resolution {
+
+struct Size {
+    std::uint32_t width;
+    std::uint32_t height;
+    constexpr bool operator==(const Size&) const noexcept = default;
+};
+
+// Author's AV1 ladder, relative to the user's already-scaled encoding ceiling.
+// Polling proposes only; a rung is applied after the encoder is safely installed.
 class ResolutionLadder {
 public:
     using Clock = std::chrono::steady_clock;
-    struct Size { std::uint32_t width, height; };
-    ResolutionLadder(Size initial, std::uint32_t ceiling) : initial_(initial), ceiling_(ceiling) {}
 
-    // Keep the original aspect ratio and use separate thresholds for the
-    // down/up transitions. The old encoder remains live during preparation.
-    std::optional<Size> poll(std::uint32_t target, Clock::time_point now) {
+    ResolutionLadder(Size ceiling, std::uint32_t bitrate_ceiling) noexcept
+        : ceiling_(ceiling), bitrate_ceiling_(bitrate_ceiling) {}
+
+    [[nodiscard]] std::optional<Size> poll(std::uint32_t bitrate, Clock::time_point now) noexcept {
         using namespace std::chrono_literals;
-        if (disabled_) return {};
-        const double fraction = static_cast<double>(target) / ceiling_;
+        if (disabled_ || bitrate_ceiling_ == 0) return {};
+        const auto ratio = std::uint64_t{bitrate} * 100;
+        const auto threshold = [this](unsigned percent) {
+            return std::uint64_t{bitrate_ceiling_} * percent;
+        };
         unsigned wanted = level_;
-        if (level_ == 0 && fraction <= 0.45) wanted = 1;
-        if (level_ == 1 && fraction <= 0.22) wanted = 2;
-        if (level_ == 1 && fraction >= 0.78) wanted = 0;
-        if (level_ == 2 && fraction >= 0.48) wanted = 1;
-        if (wanted == level_) { pending_.reset(); return {}; }
+        if (level_ == 0 && ratio <= threshold(45)) wanted = 1;
+        if (level_ == 1 && ratio <= threshold(22)) wanted = 2;
+        if (level_ == 1 && ratio >= threshold(78)) wanted = 0;
+        if (level_ == 2 && ratio >= threshold(48)) wanted = 1;
+        if (wanted == level_ || !level_is_valid(wanted)) {
+            pending_.reset();
+            return {};
+        }
         if (pending_ != wanted) {
             pending_ = wanted;
             since_ = now;
             return {};
         }
         if (now - since_ < (wanted > level_ ? 3s : 6s)) return {};
-        const unsigned percent[] = {100, 67, 50};
-        const auto scale = [&](std::uint32_t v) { return (v * percent[wanted] / 100) & ~1u; };
-        const Size size{scale(initial_.width), scale(initial_.height)};
-        if ((std::min)(size.width, size.height) < 360) return {};
-        return size;
+        return size_for(wanted);
     }
 
-    void applied() { level_ = pending_.value(); pending_.reset(); }
-    void disable() { disabled_ = true; }
+    // The caller has installed the size returned by poll().
+    void applied() noexcept {
+        if (pending_) level_ = *pending_;
+        pending_.reset();
+    }
+
+    void disable() noexcept {
+        disabled_ = true;
+        pending_.reset();
+    }
+
+    // Called only for a committed desktop dimension change (not a capture reconnect).
+    // Preserve the current rung under congestion, unless it is unavailable on the
+    // new desktop. Clear the old dwell timer because its geometry is no longer valid.
+    void rebase(Size ceiling) noexcept {
+        ceiling_ = ceiling;
+        if (disabled_) level_ = 0;
+        while (level_ != 0 && !level_is_valid(level_)) --level_;
+        pending_.reset();
+    }
+
+    [[nodiscard]] Size current_size() const noexcept { return size_for(level_); }
 
 private:
-    Size initial_;
-    std::uint32_t ceiling_;
+    [[nodiscard]] Size size_for(unsigned level) const noexcept {
+        if (level == 0) return ceiling_;
+        constexpr unsigned scales[] = {100, 67, 50};
+        const auto percent = scales[level];
+        const auto even_scale = [percent](std::uint32_t value) {
+            return static_cast<std::uint32_t>(std::uint64_t{value} * percent / 100) & ~1u;
+        };
+        return {even_scale(ceiling_.width), even_scale(ceiling_.height)};
+    }
+
+    [[nodiscard]] bool level_is_valid(unsigned level) const noexcept {
+        if (level == 0) return true;
+        const Size next = size_for(level);
+        return (std::min)(next.width, next.height) >= 360 && next != size_for(level - 1);
+    }
+
+    Size ceiling_;
+    std::uint32_t bitrate_ceiling_;
     unsigned level_ = 0;
     std::optional<unsigned> pending_;
     Clock::time_point since_{};
     bool disabled_ = false;
 };
 
-} // namespace remoe
+} // namespace remoe::paired_resolution

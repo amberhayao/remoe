@@ -176,7 +176,8 @@ public:
     void connect(const std::string& url, std::chrono::milliseconds timeout,
                  std::function<bool()> stop_requested, bool client_role,
                  std::vector<std::string> protocols = {},
-                 std::function<void()> on_disconnected = {}) {
+                 std::shared_ptr<std::atomic_bool> managed_session_running = {}) {
+        managed_session_running_ = std::move(managed_session_running);
         rtc::WebSocket::Configuration configuration;
         configuration.connectionTimeout = timeout;
         configuration.maxMessageSize = 1024 * 1024 + 1024;
@@ -197,16 +198,13 @@ public:
                 self->changed_.notify_all();
             }
         });
-        websocket_->onClosed([weak_self, on_disconnected = std::move(on_disconnected)] {
+        websocket_->onClosed([weak_self] {
             if (const auto self = weak_self.lock()) {
                 {
                     std::lock_guard lock(self->mutex_);
                     self->closed_ = true;
                 }
                 self->changed_.notify_all();
-                // Managed sessions keep signaling alive after bootstrap. A server
-                // takeover must also stop the active P2P stream, not just its WS.
-                try { if (on_disconnected) on_disconnected(); } catch (...) {}
             }
         });
         websocket_->onError([weak_self](std::string error) {
@@ -224,7 +222,12 @@ public:
                             self->registered_ = true;
                         }
                         self->changed_.notify_all();
-                    } else if (message == "error:invite-not-found") {
+                    } else if (message == "session:replaced" && self->managed_session_running_) {
+                    // A managed server can explicitly release this peer even after ICE.
+                    // Ordinary signaling loss must not tear down an established P2P stream.
+                    self->managed_session_running_->store(false);
+                    self->set_error("Managed session replaced");
+                } else if (message == "error:invite-not-found") {
                         self->set_error("Invite not found or expired");
                     } else if (message == "error:invite-in-use") {
                         self->set_error("Invite is already in use");
@@ -343,6 +346,7 @@ private:
     std::shared_ptr<rtc::WebSocket> websocket_;
     std::deque<std::uint8_t> incoming_;
     std::string error_;
+    std::shared_ptr<std::atomic_bool> managed_session_running_;
     std::function<bool()> stop_requested_;
     bool open_ = false;
     bool registered_ = false;
@@ -462,7 +466,7 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_websocket(
     WebRtcTransport::Role role, std::string signaling_invite_url,
     WebRtcTransport::Callbacks callbacks, std::chrono::milliseconds timeout,
     std::function<bool()> stop_requested, std::function<void()> on_signaling_open,
-    VideoCodecs video_codec, std::uint32_t audio_bitrate_bps) {
+    std::vector<WebRtcTransport::VideoCodec> video_codecs) {
     auto stream = std::make_shared<WebSocketSignalingStream>();
     auto [signaling_url, session_id] = split_invite(std::move(signaling_invite_url));
     const std::string stun_url = derive_stun_url(signaling_url);
@@ -481,14 +485,15 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_websocket(
         return stream->receive_all(data, size, deadline);
     };
     return establish_webrtc_over_tcp(
-        role, std::move(io), std::move(callbacks), timeout, {stun_url}, video_codec, audio_bitrate_bps);
+        role, std::move(io), std::move(callbacks), timeout, {stun_url}, std::move(video_codecs));
 }
 
 std::unique_ptr<WebRtcTransport> establish_managed_host_webrtc(
     std::string signaling_url, const ManagedHostIdentity& identity,
     WebRtcTransport::Callbacks callbacks, std::chrono::milliseconds timeout,
     std::function<bool()> stop_requested, std::function<void()> on_signaling_open,
-    VideoCodecs video_codec, std::uint32_t audio_bitrate_bps) {
+    std::vector<WebRtcTransport::VideoCodec> video_codecs,
+    std::shared_ptr<std::atomic_bool> managed_session_running) {
     if (!valid_managed_host_identity(identity)) {
         throw std::invalid_argument("Managed Host identity is invalid; run with --repair");
     }
@@ -500,7 +505,7 @@ std::unique_ptr<WebRtcTransport> establish_managed_host_webrtc(
     constexpr auto connection_timeout = std::chrono::seconds(15);
     stream->connect(endpoint, timeout == (std::chrono::milliseconds::max)()
                                   ? connection_timeout : timeout,
-                    std::move(stop_requested), false, {protocol}, callbacks.on_closed);
+                    std::move(stop_requested), false, {protocol}, std::move(managed_session_running));
     if (on_signaling_open) on_signaling_open();
 
     WebRtcTcpBootstrapIo io;
@@ -512,7 +517,7 @@ std::unique_ptr<WebRtcTransport> establish_managed_host_webrtc(
     };
     return establish_webrtc_over_tcp(
         WebRtcTransport::Role::Answerer, std::move(io), std::move(callbacks),
-        timeout, {stun_url}, video_codec, audio_bitrate_bps);
+        timeout, {stun_url}, std::move(video_codecs));
 }
 
 } // namespace remoe

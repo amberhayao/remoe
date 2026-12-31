@@ -13,18 +13,8 @@
     <string name="remote_session_channel_description">保持远程桌面连接在后台运行</string>
     <string name="remote_session_active">远程桌面已连接</string>
     <string name="remote_session_background_hint">点按返回远程画面</string>
-    <string name="session_connection_settings">连接与后台设置</string>
-    <string name="session_smart_suspend">智能后台挂起</string>
-    <string name="session_continuous">后台保持连接</string>
-    <string name="session_suspend_seconds">切到后台后挂起的秒数</string>
-    <string name="session_suspend_seconds_invalid">请输入 5–600 秒</string>
-    <string name="session_recover_unexpected_loss">意外断线后自动恢复</string>
-    <string name="session_recovery_description">自动恢复只在前台尝试，且需要支持安全恢复的账号电脑。恢复不会接管其他连接。</string>
-    <string name="session_video_codec_preference">视频编码偏好</string>
-    <string name="session_video_codec_automatic">自动（AV1 → H.265 → H.264）</string>
-    <string name="session_video_codec_av1">优先 AV1</string>
-    <string name="session_video_codec_h265">优先 H.265</string>
-    <string name="session_video_codec_h264">优先 H.264</string>
-    <string name="session_video_codec_legacy">旧版兼容（由主机决定）</string>
-    <string name="session_video_codec_description">下次连接生效；会跳过本机 WebRTC 无法解码的格式。旧版主机仍使用其支持的 AV1 或 H.264。固定质量仅使用 AV1；切回 CBR 会恢复此偏好。</string>
+    <string name="paired_network_choices_hint">下次连接生效，仅新版配套主机的 CBR 模式支持。弱网优先可降低帧率；动态分辨率仅调整 AV1 视频，不改电脑桌面尺寸。</string>
+    <string name="background_suspend_seconds">%1$d</string>
+    <string name="background_suspend_range">切到后台后挂起的秒数（%1$d–%2$d 秒）</string>
+    <string name="background_suspend_error">请输入 %1$d–%2$d 秒</string>
 </resources>

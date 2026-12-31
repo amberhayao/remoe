@@ -66,13 +66,12 @@ void run_case(Case test) {
     Transport::Configuration host_config, client_config;
     host_config.bind_address = client_config.bind_address = "127.0.0.1";
     client_config.role = Transport::Role::Offerer;
-    if (test != Case::HostSilent) host_config.audio_direction = Transport::VideoDirection::SendOnly;
-    if (offered) client_config.audio_direction = Transport::VideoDirection::ReceiveOnly;
-    client_config.audio_bitrate_bps = requested;
+    host_config.allow_system_audio_send = test != Case::HostSilent;
     std::atomic_bool received_control{false}, received_audio{false};
     auto host_callbacks = host_signal.callbacks();
     host_callbacks.on_text = [&](std::string value) { received_control = value == "ping"; };
     auto client_callbacks = client_signal.callbacks();
+    client_callbacks.receive_audio_bitrate_bps = offered ? requested : 0;
     client_callbacks.on_audio_frame = [&](auto packet, auto) { received_audio = !packet.empty(); };
     Transport host(host_config, std::move(host_callbacks)), client(client_config, std::move(client_callbacks));
     host.start();
@@ -96,9 +95,11 @@ void run_case(Case test) {
     }
     require(host.is_open() && client.is_open(), "Optional audio broke the control channel");
     require(client.send_text("ping"), "Could not send control after answer");
-    require(host.audio_bitrate_bps() == (accepted ? requested : 0), "Wrong host selection");
-    require(client.audio_bitrate_bps() == (test == Case::Selected ? requested : 0), "Wrong client selection");
-    require(client.is_audio_open() == (test == Case::Selected), "Wrong client audio open state");
+    require(host.audio_send_bitrate_bps() == (accepted ? requested : 0), "Wrong host selection");
+    require(client.audio_receive_bitrate_bps() == (test == Case::Selected ? requested : 0), "Wrong client selection");
+    // is_audio_open() tracks the local sender. Receive negotiation is checked above,
+    // and actual inbound Opus delivery (including rejection) is verified below.
+    require(!client.is_audio_open(), "Receive-only client unexpectedly opened an audio sender");
     remoe::OpusAudioEncoder encoder;
     const auto packet = encoder.encode(std::vector<float>(1920, 0.02f));
     require(host.send_audio_frame(packet, 20000) == accepted, "Wrong host audio open state");

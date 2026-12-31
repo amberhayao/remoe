@@ -1,184 +1,91 @@
 package top.ozaoza.remoe.rtc
 
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import org.junit.Assert.*
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
-import top.ozaoza.remoe.auth.NativeSessionScope
-import top.ozaoza.remoe.settings.SessionConnectionSettings
 
+/**
+ * 把「回前台要不要自动重连」的每一种组合钉住。
+ *
+ * 这个判据的难点不在"什么时候该连"，而在**什么时候不该连** —— 不该连的组合里，有两种
+ * （用户已断开、会话还活着且画面正常）在真机上表现得很像正常情况，只有特意断言才守得住。
+ */
 class SessionResumePolicyTest {
-    private val settings = SessionConnectionSettings()
-    private val account = NativeSessionScope("https://self-managed.example/".toHttpUrl())
 
-    private fun active(): Pair<SessionResumePolicy, Long> {
-        val policy = SessionResumePolicy()
-        policy.foregroundChanged(true)
-        val generation = policy.start("host", account)!!
-        assertTrue(policy.acceptManagedInvite(generation, "owner-1", "invite-1"))
-        policy.established(generation)
-        return policy to generation
+    /** 除了个别参数，其余都取"一个健康的会话"的样子。 */
+    private fun resume(
+        userWantsConnected: Boolean = true,
+        hasSavedRequest: Boolean = true,
+        sessionDiedInBackground: Boolean = false,
+        sessionIsClosed: Boolean = false,
+        sessionLooksStale: Boolean = false,
+    ) = SessionResumePolicy.shouldResume(
+        userWantsConnected = userWantsConnected,
+        hasSavedRequest = hasSavedRequest,
+        sessionDiedInBackground = sessionDiedInBackground,
+        sessionIsClosed = sessionIsClosed,
+        sessionLooksStale = sessionLooksStale,
+    )
+
+    @Test
+    fun resumesWhenTheSessionIsKnownToHaveDied() {
+        assertTrue(resume(sessionDiedInBackground = true))
     }
 
-    @Test fun backgroundSuspensionWaitsForForegroundEvenWhenUnexpectedRecoveryIsDisabled() {
-        val (policy, generation) = active()
-        val options = settings.copy(recoverUnexpectedLoss = false)
-        policy.foregroundChanged(false)
-        assertTrue(policy.end(generation, SessionEnd.BACKGROUND_SUSPEND, options))
-        assertNull(policy.takeResume(options, account))
-        policy.foregroundChanged(true)
-        val next = policy.takeResume(options, account)!!
-        assertEquals(SessionResumePolicy.Owner("host", "owner-1", "invite-1", account), next.owner)
-        assertFalse(policy.isCurrent(generation))
-        assertNull(policy.takeResume(options, account))
+    @Test
+    fun resumesWhenTheSessionReportsItselfClosedWithoutAnErrorCallback() {
+        // 对端关闭、ICE 判死这些路径不一定走 onError，所以 `isClosed` 必须自己站得住。
+        assertTrue(resume(sessionIsClosed = true))
     }
 
-    @Test fun continuousModeOnlyPreventsScheduledSuspensionNotUnexpectedRecovery() {
-        val (continuous, first) = active()
-        val options = settings.copy(smartSuspend = false)
-        assertFalse(continuous.end(first, SessionEnd.BACKGROUND_SUSPEND, options))
-        assertNull(continuous.takeResume(options, account))
-        val (lost, second) = active()
-        assertTrue(lost.end(second, SessionEnd.TRANSPORT_LOST, options))
-        assertNotNull(lost.takeResume(options, account))
+    @Test
+    fun resumesWhenTheSessionClaimsToBeAliveButNoFramesArrive() {
+        // ★ 这是真机反馈补上的一条：进程在后台被冻结时 ICE 超时回调没跑，
+        //   会话对象一直"健康"，可画面早就停了。用户回来只看到一张定格画面。
+        assertTrue(resume(sessionLooksStale = true))
     }
 
-    @Test fun disabledUnexpectedRecoveryDoesNotScheduleAndCanCancelExistingPending() {
-        val disabled = settings.copy(recoverUnexpectedLoss = false)
-        val (policy, generation) = active()
-        assertFalse(policy.end(generation, SessionEnd.TRANSPORT_LOST, disabled))
-        assertNull(policy.takeResume(disabled, account))
-        val (pending, other) = active()
-        assertTrue(pending.end(other, SessionEnd.TRANSPORT_LOST, settings))
-        assertNull(pending.takeResume(disabled, account))
-        assertNull(pending.takeResume(settings, account))
+    @Test
+    fun leavesAHealthySessionAlone() {
+        // 已经连着、画面也在来，却重连一次 = 白断一次画面。
+        assertFalse(resume())
     }
 
-    @Test fun oldCallbacksManualCancelAndDestroyCannotRestoreIntent() {
-        val (policy, first) = active()
-        assertTrue(policy.end(first, SessionEnd.TRANSPORT_LOST, settings))
-        policy.cancel()
-        assertNull(policy.takeResume(settings, account))
-        val next = policy.start("other", account)!!
-        assertFalse(policy.isCurrent(first))
-        assertFalse(policy.acceptManagedInvite(first, "owner-2", "invite-2"))
-        assertFalse(policy.end(first, SessionEnd.TRANSPORT_LOST, settings))
-        assertTrue(policy.isCurrent(next))
-        assertTrue(policy.acceptManagedInvite(next, "owner-3", "invite-3"))
-        policy.established(next)
-        assertTrue(policy.end(next, SessionEnd.TRANSPORT_LOST, settings))
-        policy.destroy()
-        policy.foregroundChanged(true)
-        assertFalse(policy.foreground)
-        assertNull(policy.takeResume(settings, account))
-        assertNull(policy.start("host", account))
-    }
-
-    @Test fun directLegacyAndUnestablishedConnectionsDoNotRecoverAutomatically() {
-        for ((host, id) in listOf(null to null, "host" to null, "host" to "invite-1")) {
-            val policy = SessionResumePolicy().apply { foregroundChanged(true) }
-            val generation = policy.start(host, account.takeIf { host != null })!!
-            if (host != null) assertTrue(policy.acceptManagedInvite(generation, id, "invite-1"))
-            policy.established(generation)
-            assertFalse(policy.end(generation, SessionEnd.TRANSPORT_LOST, settings))
-            assertNull(policy.takeResume(settings, account))
+    @Test
+    fun neverResumesAfterTheUserDisconnected() {
+        for (died in listOf(true, false)) {
+            for (closed in listOf(true, false)) {
+                for (stale in listOf(true, false)) {
+                    assertFalse(
+                        "用户已经断开，任何自动重连都是错的",
+                        resume(
+                            userWantsConnected = false,
+                            sessionDiedInBackground = died,
+                            sessionIsClosed = closed,
+                            sessionLooksStale = stale,
+                        ),
+                    )
+                }
+            }
         }
-        val unestablished = SessionResumePolicy().apply { foregroundChanged(true) }
-        val generation = unestablished.start("host", account)!!
-        assertTrue(unestablished.acceptManagedInvite(generation, "owner-1", "invite-1"))
-        assertFalse(unestablished.end(generation, SessionEnd.TRANSPORT_LOST, settings))
     }
 
-    @Test fun takeoverRevocationAndUnknownTerminationNeverScheduleRecovery() {
-        for (cause in listOf(SessionEnd.REPLACED, SessionEnd.REVOKED, SessionEnd.UNKNOWN)) {
-            val (policy, generation) = active()
-            assertFalse(policy.end(generation, cause, settings))
-            assertNull(policy.takeResume(settings, account))
+    @Test
+    fun neverResumesWithoutSavedParameters() {
+        for (died in listOf(true, false)) {
+            for (closed in listOf(true, false)) {
+                for (stale in listOf(true, false)) {
+                    assertFalse(
+                        "没有连接参数就无从恢复",
+                        resume(
+                            hasSavedRequest = false,
+                            sessionDiedInBackground = died,
+                            sessionIsClosed = closed,
+                            sessionLooksStale = stale,
+                        ),
+                    )
+                }
+            }
         }
-        assertEquals(SessionEnd.REPLACED, signalSessionEnd(4001, "Replaced by a newer connection"))
-        assertEquals(SessionEnd.TRANSPORT_LOST, signalSessionEnd(4001, "Host disconnected"))
-        assertEquals(SessionEnd.REVOKED, signalSessionEnd(4003, "Host revoked"))
-        assertEquals(SessionEnd.UNKNOWN, signalSessionEnd(4001, "Invite expired"))
-        assertEquals(SessionEnd.UNKNOWN, signalSessionEnd(4001, "Client disconnected"))
-    }
-
-    @Test fun resumeRequiresFreshInviteAndNewOwnershipAndDoesNotLoopOnFailure() {
-        val (policy, generation) = active()
-        assertTrue(policy.end(generation, SessionEnd.TRANSPORT_LOST, settings))
-        val resume = policy.takeResume(settings, account)!!
-        assertFalse(policy.acceptManagedInvite(resume.generation, "owner-2", "invite-1"))
-        assertFalse(policy.acceptManagedInvite(resume.generation, "owner-1", "invite-2"))
-        assertFalse(policy.acceptManagedInvite(resume.generation, null, "invite-2"))
-        assertTrue(policy.acceptManagedInvite(resume.generation, "owner-2", "invite-2"))
-        assertFalse(policy.end(resume.generation, SessionEnd.TRANSPORT_LOST, settings))
-        assertNull(policy.takeResume(settings, account))
-    }
-
-    @Test fun successfullyRestoredSessionUsesTheNewOwnerForTheNextSeparateOutage() {
-        val (policy, generation) = active()
-        policy.end(generation, SessionEnd.TRANSPORT_LOST, settings)
-        val resume = policy.takeResume(settings, account)!!
-        assertTrue(policy.acceptManagedInvite(resume.generation, "owner-2", "invite-2"))
-        policy.established(resume.generation)
-        assertTrue(policy.end(resume.generation, SessionEnd.TRANSPORT_LOST, settings))
-        assertEquals("owner-2", policy.takeResume(settings, account)!!.owner.connectionId)
-    }
-
-    @Test fun pendingRecoveryNeverCrossesAccountGenerationsEvenAtTheSameServer() {
-        val (policy, generation) = active()
-        assertTrue(policy.end(generation, SessionEnd.TRANSPORT_LOST, settings))
-        assertTrue(policy.hasManagedIntent())
-        val relogged = NativeSessionScope(account.server)
-        assertNull(policy.takeResume(settings, relogged))
-        assertFalse(policy.hasManagedIntent())
-        assertNull(policy.takeResume(settings, account))
-    }
-
-    @Test fun videoRecoveryRequiresExistingEligibilityAndDoesNotLoopWithoutARealDraw() {
-        val (disabled, d) = active()
-        assertFalse(disabled.end(d, SessionEnd.VIDEO_STALLED, settings.copy(recoverUnexpectedLoss = false)))
-        assertNull(disabled.takeResume(settings, account))
-        val direct = SessionResumePolicy().apply { foregroundChanged(true) }
-        val invite = direct.start()!!
-        direct.established(invite)
-        assertFalse(direct.end(invite, SessionEnd.VIDEO_STALLED, settings))
-        val (policy, generation) = active()
-        assertTrue(policy.end(generation, SessionEnd.VIDEO_STALLED, settings))
-        val retry = policy.takeResume(settings, account)!!.generation
-        assertTrue(policy.acceptManagedInvite(retry, "owner-2", "invite-2"))
-        policy.established(retry)
-        policy.rendered(generation) // A callback from the previous renderer cannot count.
-        assertFalse(policy.end(retry, SessionEnd.VIDEO_STALLED, settings))
-        assertNull(policy.takeResume(settings, account))
-    }
-
-    @Test fun onceARecoveredSessionRendersItCanRecoverASeparateLaterStall() {
-        val (policy, generation) = active()
-        assertTrue(policy.end(generation, SessionEnd.VIDEO_STALLED, settings))
-        val recovered = policy.takeResume(settings, account)!!.generation
-        assertTrue(policy.acceptManagedInvite(recovered, "owner-2", "invite-2"))
-        policy.established(recovered)
-        policy.rendered(recovered)
-        assertTrue(policy.end(recovered, SessionEnd.VIDEO_STALLED, settings))
-        assertEquals("owner-2", policy.takeResume(settings, account)!!.owner.connectionId)
-    }
-
-    @Test fun viewportTargetCanMatchManualReselectionButNotAnotherHostAccountOrDirectInvite() {
-        val (policy, original) = active()
-        val target = policy.desktop(original)!!
-        policy.cancel()
-        assertNull(policy.desktop(original))
-        assertNull(policy.takeResume(settings, account))
-        assertTrue(target.matches(policy.desktop(policy.start("host", account)!!)))
-        assertFalse(target.matches(policy.desktop(policy.start("other", account)!!)))
-        assertFalse(target.matches(policy.desktop(policy.start("host", NativeSessionScope(account.server))!!)))
-        assertFalse(target.matches(policy.desktop(policy.start()!!)))
-    }
-
-    @Test fun backgroundTimeoutDefaultsTo45SecondsAndSupportsBoundedCustomDelay() {
-        assertTrue(settings.smartSuspend)
-        assertEquals(45_000L, settings.suspendMillis)
-        assertEquals(125_000L, settings.copy(suspendSeconds = 125).suspendMillis)
-        assertEquals(5_000L, settings.copy(suspendSeconds = -1).suspendMillis)
-        assertEquals(600_000L, settings.copy(suspendSeconds = Int.MAX_VALUE).suspendMillis)
     }
 }

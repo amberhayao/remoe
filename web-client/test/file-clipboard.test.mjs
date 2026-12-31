@@ -43,6 +43,22 @@ test('disconnect and invalid input reject without sending file contents', async 
   await assert.rejects(sendClipboardFile({readyState:'closed',bufferedAmount:0}, file, 1));
   file.name='CON'; await assert.rejects(sendClipboardFile({readyState:'open',bufferedAmount:0}, file, 1));
 });
+test('a failed disk read cancels the active FCLP upload, never a stopped one', async () => {
+  for (const stopped of [false, true]) {
+    let active = true;
+    const fail = new Error('test read failure');
+    const file = { name: 'a.txt', size: 1, slice: () => ({ arrayBuffer: async () => {
+      if (stopped) active = false;
+      throw fail;
+    } }) };
+    const frames = [];
+    await assert.rejects(sendClipboardFile({ readyState: 'open', bufferedAmount: 0,
+      send: bytes => frames.push(decodeFileMessage(bytes).kind),
+    }, file, 1, () => {}, () => active), error => error === fail);
+    assert.deepEqual(frames, stopped ? [1] : [1, 4]);
+  }
+});
+
 test('backpressure yields until queued bytes drain', async () => {
   const file=new Blob(['bytes']); file.name='a.txt'; let frames=0;
   const channel={readyState:'open',bufferedAmount:300000,send(){++frames;}};

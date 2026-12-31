@@ -1,7 +1,6 @@
 package top.ozaoza.remoe.clipboard
 
 import top.ozaoza.remoe.protocol.Protocol
-import java.nio.charset.CharacterCodingException
 
 /** A single RTC session owns this text; no Android clipboard or persistent storage is involved. */
 internal class SessionClipboard(
@@ -14,7 +13,7 @@ internal class SessionClipboard(
     private class Entry(val item: Item, val text: String, val bytes: Int)
 
     private val entries = ArrayDeque<Entry>()
-    private var totalBytes = 0
+    private var totalBytes = 0L
     private var nextId = 0L
     private var streamReady = false
     private var transportConnected = true
@@ -91,7 +90,7 @@ internal class SessionClipboard(
 
     private fun clear() {
         entries.clear()
-        totalBytes = 0
+        totalBytes = 0L
     }
 
     private fun preview(text: String): String {
@@ -102,13 +101,26 @@ internal class SessionClipboard(
     }
 }
 
-/** The Windows text clipboard cannot preserve embedded NUL characters. */
+/** Strict UTF-8 byte count for nonempty Windows clipboard text, without encoding it twice. */
 internal fun clipboardUtf8Size(text: String): Int? {
-    if (text.length !in 1..Protocol.MAX_CLIPBOARD_TEXT_SIZE || '\u0000' in text) return null
-    return try {
-        text.encodeToByteArray(throwOnInvalidSequence = true).size
-            .takeIf { it <= Protocol.MAX_CLIPBOARD_TEXT_SIZE }
-    } catch (_: CharacterCodingException) {
-        null
+    val limit = Protocol.MAX_CLIPBOARD_TEXT_SIZE
+    if (text.length !in 1..limit) return null
+    var size = 0
+    var index = 0
+    while (index < text.length) {
+        val codeUnit = text[index++]
+        size += when {
+            codeUnit == '\u0000' -> return null
+            codeUnit <= '\u007F' -> 1
+            codeUnit <= '\u07FF' -> 2
+            codeUnit.isHighSurrogate() -> {
+                if (index == text.length || !text[index++].isLowSurrogate()) return null
+                4
+            }
+            codeUnit.isLowSurrogate() -> return null
+            else -> 3
+        }
+        if (size > limit) return null
     }
+    return size
 }

@@ -1,4 +1,5 @@
 #include "x264_encoder.h"
+#include "paired_encoder_recovery.h"
 
 #include <libyuv.h>
 #include <x264.h>
@@ -188,7 +189,7 @@ private:
         x264_picture_t output{};
         const int encoded_size = x264_encoder_encode(
             encoder_, &nals, &nal_count, picture, &output);
-        if (encoded_size < 0) throw std::runtime_error("x264_encoder_encode failed");
+        if (encoded_size < 0) throw paired_encoder_recovery::SessionFailure("x264_encoder_encode failed");
         if (encoded_size == 0) return {};
 
         EncodedVideoFrame frame;

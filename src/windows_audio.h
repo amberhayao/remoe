@@ -3,14 +3,19 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <stop_token>
 #include <vector>
+
 namespace remoe {
 using AudioLog = std::function<void(const char*)>;
-// Runs on its own COM MTA thread. Device failures retry without ending video.
-void capture_system_audio(std::stop_token stop,
-    std::function<bool(std::vector<std::uint8_t>, std::uint64_t)> send, AudioLog log,
-    std::uint32_t bitrate_bps = kDefaultOpusBitrate, std::function<bool()> active = {});
+// Run on a dedicated thread, only after local consent and an accepted peer audio track.
+// Captures the default render endpoint with WASAPI loopback, never a microphone.
+// Loss of run permission stops capture, including during idle periods and retries.
+void capture_system_audio(std::stop_token stop, const std::function<bool()>& allowed,
+    const std::function<void(std::span<const std::uint8_t>, std::uint64_t)>& send,
+    const std::function<void(const char*)>& log, std::uint32_t bitrate_bps);
+
 class AudioPlayback {
 public:
     explicit AudioPlayback(AudioLog log);

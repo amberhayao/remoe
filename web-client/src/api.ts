@@ -4,11 +4,24 @@ import type {
   PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/browser';
 
+export type ConnectionPolicy = 'protect' | 'replace' | 'takeover';
+
+export function isConnectionPolicy(value: unknown): value is ConnectionPolicy {
+  return value === 'protect' || value === 'replace' || value === 'takeover';
+}
+
 export interface HostSummary {
   id: string;
   name: string;
   online: boolean;
   lastSeenAt: number | null;
+  connectionPolicy?: ConnectionPolicy;
+  supportsTakeoverConfirmation?: true;
+}
+
+export function canSetHostConnectionPolicy(host: HostSummary | undefined, value: unknown): value is ConnectionPolicy {
+  return isConnectionPolicy(host?.connectionPolicy) && isConnectionPolicy(value) &&
+    (value !== 'takeover' || host?.supportsTakeoverConfirmation === true);
 }
 
 export interface PasskeySummary {
@@ -71,7 +84,6 @@ const credentialIdsKey = 'remoe_credential_ids';
 const activeCredentialIdKey = 'remoe_active_credential_id';
 const compatibilityModeKey = 'remoe_webauthn_compatibility';
 const credentialIdPattern = /^[A-Za-z0-9_-]{16,1400}$/;
-const connectionIdPattern = /^[A-Za-z0-9_-]{16,64}$/;
 
 function storedCredentialIds(): string[] {
   try {
@@ -147,39 +159,39 @@ function readableRegistrationError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
-class ApiError extends Error {
-  constructor(message: string, readonly status: number, readonly code: unknown,
-    readonly takeoverConnectionId: string | null) {
-    super(message);
-  }
-}
-
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function requestJson(path: string, init: RequestInit) {
   const response = await fetch(path, {
     ...init,
     credentials: 'same-origin',
     headers: init.body ? { 'content-type': 'application/json', ...init.headers } : init.headers,
   });
   const body = await response.json().catch(() => ({}));
+  return { response, body };
+}
+
+async function request<T>(path: string, init: RequestInit = {}, expectedStatus?: number): Promise<T> {
+  const { response, body } = await requestJson(path, init);
   if (!response.ok) {
-    const code = body?.code;
-    const hostInUse = response.status === 409 && code === 'host-in-use';
-    const connectionId = body?.connectionId;
-    const takeoverConnectionId = hostInUse && body?.takeoverAllowed === true &&
-      typeof connectionId === 'string' && connectionIdPattern.test(connectionId) ? connectionId : null;
-    const message = hostInUse ? 'Host is already in use' :
-      typeof body?.error === 'string' && body.error ? body.error : `请求失败 (${response.status})`;
-    throw new ApiError(errorMessages[message] ?? message, response.status, code, takeoverConnectionId);
+    const message = body.error || `请求失败 (${response.status})`;
+    throw new Error(errorMessages[message] ?? message);
+  }
+  if (expectedStatus !== undefined && response.status !== expectedStatus) {
+    throw new Error('服务返回了非预期的状态');
   }
   return body as T;
 }
 
 export async function getAccount(): Promise<AccountState> {
-  const result = await request<Partial<AccountState>>('/api/account');
+  const result = await request<Partial<AccountState>>('/api/account', { cache: 'no-store' });
+  const authenticated = result.authenticated === true;
   return {
-    authenticated: Boolean(result.authenticated),
-    accountId: result.accountId ?? null,
-    hosts: result.hosts ?? [],
+    authenticated,
+    accountId: authenticated && typeof result.accountId === 'string' && result.accountId.trim() ? result.accountId : null,
+    hosts: (result.hosts ?? []).map(({ connectionPolicy, supportsTakeoverConfirmation, ...host }) => ({
+      ...host,
+      ...(isConnectionPolicy(connectionPolicy) ? { connectionPolicy } : {}),
+      ...(supportsTakeoverConfirmation === true ? { supportsTakeoverConfirmation: true as const } : {}),
+    })),
     passkeys: result.passkeys ?? [],
   };
 }
@@ -252,35 +264,69 @@ export const getNativeClientAuthorization = (code: string) =>
 export const pairHost = (code: string, name: string) =>
   request('/api/hosts/pair', { method: 'POST', body: JSON.stringify({ code, name }) });
 
-export async function connectHost(id: string): Promise<string> {
-  const result = await request<{ invite: string }>(`/api/hosts/${encodeURIComponent(id)}/connect`, {
+type ConnectIntent = 'manual' | 'reconnect';
+type HostConnection = { kind: 'invite'; invite: string } | { kind: 'confirm-takeover'; takeoverId: string };
+const takeoverIdPattern = /^[A-Za-z0-9_-]{32}$/;
+
+function isTakeoverId(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 32 && takeoverIdPattern.test(value);
+}
+
+export const hostBusyMessage = errorMessages['Host is already in use'];
+
+export async function connectHost(id: string, intent: ConnectIntent): Promise<HostConnection> {
+  const manual = intent === 'manual';
+  const { response, body } = await requestJson(`/api/hosts/${encodeURIComponent(id)}/connect`, {
     method: 'POST', body: '{}',
-  });
-  return result.invite;
-}
-
-export function getTakeoverConnectionId(error: unknown): string | null {
-  return error instanceof ApiError ? error.takeoverConnectionId : null;
-}
-
-export async function takeoverHost(id: string, expectedConnectionId: string): Promise<string> {
-  const query = new URLSearchParams({ expectedConnectionId });
-  try {
-    const result = await request<{ invite: string }>(`/api/hosts/${encodeURIComponent(id)}/takeover?${query}`, {
-      method: 'POST', body: '{}', redirect: 'error',
-    });
-    return result.invite;
-  } catch (error) {
-    if (error instanceof ApiError) {
-      if (error.status === 409 && error.code === 'connection-changed') {
-        throw new Error('当前连接已变化，未接管。请重新点击“连接”。');
-      }
-      if (error.code === 'host-offline') throw new Error(errorMessages['Host is offline']);
-      if (error.status === 401) throw new Error(errorMessages['Authentication required']);
-      if (error.status === 404) throw new Error('找不到这台 Host，或服务器不支持接管。');
-    }
-    throw new Error('接管请求失败，请重新点击“连接”。');
+    ...(manual ? {} : { headers: { 'X-Remoe-Reconnect': '1' } }),
+  }).catch(() => { throw new Error('未能连接设备，请重试'); });
+  if (response.status === 200 && typeof body?.invite === 'string' && body.invite.trim()) {
+    return { kind: 'invite', invite: body.invite };
   }
+  if (response.status === 409 && body?.error === 'Host is already in use') {
+    if (manual && isTakeoverId(body.takeoverId)) {
+      return { kind: 'confirm-takeover', takeoverId: body.takeoverId };
+    }
+    throw new Error(hostBusyMessage);
+  }
+  if (response.status === 409 && body?.error === 'Host is offline') throw new Error(errorMessages['Host is offline']);
+  if (response.status === 401) throw new Error(errorMessages['Authentication required']);
+  if (response.status === 404) throw new Error(errorMessages['Host not found']);
+  throw new Error('未能连接设备，请重试');
+}
+
+export const takeoverRetryMessage = '无法确认接管：确认可能已过期或登录、连接状态已变化，请重新点击连接重试。';
+
+export class TakeoverRequestError extends Error {}
+
+export async function takeoverHost(id: string, takeoverId: string): Promise<string> {
+  if (isTakeoverId(takeoverId)) {
+    const result = await requestJson(`/api/hosts/${encodeURIComponent(id)}/takeover`, {
+      method: 'POST', body: JSON.stringify({ takeoverId }), redirect: 'error',
+    }).catch(() => null);
+    if (result) {
+      const { response, body } = result;
+      if (response.status === 200 && typeof body?.invite === 'string' && body.invite.trim()) return body.invite;
+      if (response.status === 409) {
+        throw new TakeoverRequestError('无法确认接管：确认已过期或当前连接已变化，未接管，请重新点击连接重试。');
+      }
+      if (response.status === 404 && (!body?.error || body.error === 'Not found')) {
+        throw new TakeoverRequestError('无法确认接管：服务器不支持接管，请重新点击连接重试。');
+      }
+    }
+  }
+  throw new TakeoverRequestError(takeoverRetryMessage);
+}
+
+export async function setHostConnectionPolicy(id: string, connectionPolicy: ConnectionPolicy): Promise<ConnectionPolicy> {
+  if (!isConnectionPolicy(connectionPolicy)) throw new Error('无效的连接策略');
+  try {
+    const result = await request<{ connectionPolicy: unknown }>(`/api/hosts/${encodeURIComponent(id)}/connection-policy`, {
+      method: 'POST', body: JSON.stringify({ connectionPolicy }),
+    }, 200);
+    if (result?.connectionPolicy === connectionPolicy) return connectionPolicy;
+  } catch { /* Do not propagate arbitrary server response text into the UI. */ }
+  throw new Error('未能确认连接策略已保存，请刷新设备列表后重试');
 }
 
 export async function rotateRecoveryCode(): Promise<string> {

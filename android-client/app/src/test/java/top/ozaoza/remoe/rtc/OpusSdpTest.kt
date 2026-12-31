@@ -1,53 +1,76 @@
 package top.ozaoza.remoe.rtc
-import org.junit.Assert.*
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
+
 class OpusSdpTest {
-    private val video = "m=video 9 UDP/TLS/RTP/SAVPF 109\r\na=rtpmap:109 H264/90000\r\na=fmtp:109 profile-level-id=42e01f\r\n"
-    private val audio = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1;maxaveragebitrate=96000\r\n"
-    @Test fun preservesVideoAndUsesExistingOpusPayload() {
-        val changed = OpusSdp.withBitrate("v=0\r\n" + video + audio, 32)
-        assertTrue(changed.contains(video))
-        assertTrue(changed.contains("a=fmtp:111 minptime=10;useinbandfec=1;maxaveragebitrate=32000"))
-        assertEquals(32000, OpusSdp.bitrateFromAnswer(changed))
-        assertEquals(192000, OpusSdp.bitrateFromAnswer(OpusSdp.withBitrate(changed, 192)))
-    }
-    @Test fun addsMissingFmtpAndSupportsBoundaries() {
-        for (rate in listOf(6, 96, 510)) {
-            val changed = OpusSdp.withBitrate("m=audio 9 UDP/TLS/RTP/SAVPF 109\na=rtpmap:109 opus/48000/2\n", rate)
-            assertEquals(rate * 1000, OpusSdp.bitrateFromAnswer(changed))
-            assertTrue(changed.endsWith("\r\n"))
-        }
-    }
-    @Test fun playbackRequiresTheOfferedSendOnlyOpusSectionAndValidCap() {
-        val offer = audio + "a=mid:audio\r\na=recvonly\r\n"
-        val answer = offer.replace("a=recvonly", "a=sendonly")
-        val mid = OpusSdp.offerMid(offer + video)
-        assertEquals("audio", mid)
-        assertEquals(96000, OpusSdp.playbackBitrate(answer + video, mid, 96))
-        assertEquals(192000, OpusSdp.playbackBitrate(answer.replace("96000", "192000"), mid, 192))
-        assertNull(OpusSdp.offerMid(video))
-        assertNull(OpusSdp.playbackBitrate(answer, null, 96))
-        assertNull(OpusSdp.playbackBitrate(video, mid, 96))
-        assertNull(OpusSdp.playbackBitrate(answer, mid, 32))
-        for ((from, to) in listOf(
-            "m=audio 9 " to "m=audio 0 ",
-            "a=mid:audio" to "a=mid:other",
-            "a=sendonly" to "a=inactive",
-            "a=sendonly" to "a=sendrecv",
-            "a=sendonly" to "a=recvonly",
-            "SAVPF 111" to "SAVPF 112",
-            "opus/48000/2" to "opus/48000/1",
-            "maxaveragebitrate=96000" to "maxaveragebitrate=96000;MAXAVERAGEBITRATE=32000",
-            "maxaveragebitrate=96000" to "maxaveragebitrate=96x",
-            "maxaveragebitrate=96000" to "stereo=1",
-        )) assertNull(from, OpusSdp.playbackBitrate(answer.replace(from, to), mid, 96))
+    private val head = "v=0\r\na=group:BUNDLE 0 1 2\r\n"
+    private val video = "m=video 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n" +
+        "a=recvonly\r\na=rtpmap:111 H264/90000\r\na=fmtp:111 profile-level-id=42e01f\r\n"
+    private val data = "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:2\r\n"
+    private val audio = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=recvonly\r\n" +
+        "a=rtpmap:111 opus/48000/2\r\n"
+
+    @Test fun replacesOnlyTheOpusParameterAndKeepsTheRestOfTheOfferByteForByte() {
+        val otherParams = "minptime=10;useinbandfec=1;stereo=1"
+        val offer = head + video + audio + "a=fmtp:111 $otherParams;MAXAVERAGEBITRATE = 64000\r\n" + data
+        val expected = head + video + audio + "a=fmtp:111 $otherParams;maxaveragebitrate=96000\r\n" + data
+        assertEquals(expected, OpusSdp.withReceiveBitrate(offer))
+        assertEquals(expected, OpusSdp.withReceiveBitrate(expected))
     }
 
-    @Test fun rejectsInvalidRatesAndRemovedOrMissingAudio() {
-        for (rate in listOf(-1, 0, 5, 511, Int.MAX_VALUE))
-            assertThrows(IllegalArgumentException::class.java) { OpusSdp.withBitrate(audio, rate) }
-        assertThrows(IllegalArgumentException::class.java) { OpusSdp.withBitrate(video, 96) }
-        assertThrows(IllegalArgumentException::class.java) { OpusSdp.withBitrate(audio.replace("m=audio 9 ", "m=audio 0 "), 96) }
-        assertNull(OpusSdp.bitrateFromAnswer(video))
+    @Test fun insertsFmtpForTheDynamicPayloadWithoutChangingOtherLineEndings() {
+        val lfOnlyAudio = audio.replace("111", "120").replace("\r\n", "\n")
+        assertEquals(
+            head + video + lfOnlyAudio + "a=fmtp:120 maxaveragebitrate=96000\n" + data,
+            OpusSdp.withReceiveBitrate(head + video + lfOnlyAudio + data),
+        )
+        assertEquals(
+            audio.trimEnd() + "\r\na=fmtp:111 maxaveragebitrate=96000",
+            OpusSdp.withReceiveBitrate(audio.trimEnd()),
+        )
+    }
+
+    @Test fun doesNotInventAudioOrTouchInactiveOrUnlistedPayloads() {
+        assertNull(OpusSdp.withReceiveBitrate(head + video + data))
+        assertNull(OpusSdp.withReceiveBitrate(audio.replace("a=recvonly", "a=inactive")))
+        assertNull(OpusSdp.withReceiveBitrate(audio.replace("m=audio 9", "m=audio 0")))
+        assertNull(OpusSdp.withReceiveBitrate(audio.replace("a=rtpmap:111", "a=rtpmap:112")))
+        assertNull(OpusSdp.withReceiveBitrate(audio.replace("opus/48000/2", "opus/48000/1")))
+        assertNull(OpusSdp.withReceiveBitrate(audio + audio))
+    }
+
+    @Test fun acceptsOnlyAnActiveSendingOpusAnswerWithAnInRangeCap() {
+        val sending = audio.replace("a=recvonly", "a=sendonly")
+        assertEquals(96_000, OpusSdp.answerBitrateForPlayback(sending + "a=fmtp:111 maxaveragebitrate=96000\r\n"))
+        assertEquals(6_000, OpusSdp.answerBitrateForPlayback(sending + "a=fmtp:111 MAXAVERAGEBITRATE = 6000\r\n"))
+        val cap = "a=fmtp:111 stereo=1;maxaveragebitrate=96000\r\n"
+        assertNull(OpusSdp.answerBitrateForPlayback(video + data))
+        assertNull(OpusSdp.answerBitrateForPlayback(sending.replace("m=audio 9", "m=audio 0") + cap))
+        assertNull(OpusSdp.answerBitrateForPlayback(sending.replace("a=sendonly", "a=inactive") + cap))
+        assertNull(OpusSdp.answerBitrateForPlayback(audio + cap))
+        assertNull(OpusSdp.answerBitrateForPlayback(sending.replace("opus/48000/2", "PCMU/8000") + cap))
+    }
+
+    @Test fun appliesTheSelectedCapIncludingBothOpusLimits() {
+        val sending = audio.replace("a=recvonly", "a=sendonly")
+        for (kbps in listOf(6, 96, 128, 510)) {
+            val fmtp = "a=fmtp:111 maxaveragebitrate=${kbps * 1000}\r\n"
+            assertEquals(head + video + audio + fmtp + data, OpusSdp.withReceiveBitrate(head + video + audio + data, kbps))
+            assertEquals(kbps * 1000, OpusSdp.answerBitrateForPlayback(sending + fmtp, kbps))
+        }
+        assertNull(OpusSdp.answerBitrateForPlayback(sending + "a=fmtp:111 maxaveragebitrate=96000\r\n", 32))
+    }
+
+    @Test fun mutesRatherThanThrowingForMissingMalformedDuplicateOrExcessiveCaps() {
+        val sending = audio.replace("a=recvonly", "a=sendonly")
+        assertNull(OpusSdp.answerBitrateForPlayback(sending))
+        for (value in listOf("oops", "", "5999", "96001", "99999999999", "+96000", "96000;maxaveragebitrate=90000")) {
+            assertNull(OpusSdp.answerBitrateForPlayback(sending + "a=fmtp:111 maxaveragebitrate=$value\r\n"))
+        }
+        val cap = "a=fmtp:111 maxaveragebitrate=96000\r\n"
+        assertNull(OpusSdp.answerBitrateForPlayback(sending + cap + cap))
+        assertNull(OpusSdp.answerBitrateForPlayback(sending + cap.replace("fmtp:111", "fmtp:107")))
     }
 }

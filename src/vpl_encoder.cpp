@@ -1,5 +1,5 @@
 #include "video_encoder.h"
-#include "h264_profile.h"
+#include "paired_encoder_recovery.h"
 
 #include <vpl/mfxdispatcher.h>
 #include <vpl/mfxvideo.h>
@@ -8,9 +8,9 @@
 #include <wrl/client.h>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstdint>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -29,12 +29,14 @@ std::runtime_error vpl_error(const char* operation, mfxStatus status) {
                               std::to_string(status));
 }
 
-void check_vpl(mfxStatus status, const char* operation) {
-    if (status < MFX_ERR_NONE) throw vpl_error(operation, status);
+void check_encoder_session(mfxStatus status, const char* operation) {
+    if (status < MFX_ERR_NONE) {
+        throw paired_encoder_recovery::SessionFailure(vpl_error(operation, status).what());
+    }
 }
 
-void check_encoder_session(mfxStatus status, const char* operation) {
-    if (status < MFX_ERR_NONE) throw EncoderSessionFailure(vpl_error(operation, status).what());
+void check_vpl(mfxStatus status, const char* operation) {
+    if (status < MFX_ERR_NONE) throw vpl_error(operation, status);
 }
 
 void set_filter(mfxLoader loader, const char* property, mfxU32 value) {
@@ -117,29 +119,43 @@ private:
     mfxFrameSurface1* surface_;
 };
 
-mfxU32 vpl_codec_id(VideoCodec codec) {
+/** oneVPL's codec identifier for [codec]. */
+constexpr mfxU32 vpl_codec_id(VideoCodec codec) {
     switch (codec) {
-    case VideoCodec::AV1: return MFX_CODEC_AV1;
-    case VideoCodec::H265: return MFX_CODEC_HEVC;
-    case VideoCodec::H264: return MFX_CODEC_AVC;
+        case VideoCodec::H264: return MFX_CODEC_AVC;
+        case VideoCodec::H265: return MFX_CODEC_HEVC;
+        case VideoCodec::Av1: return MFX_CODEC_AV1;
     }
-    throw std::invalid_argument("Unsupported oneVPL encoder codec");
+    throw std::invalid_argument("oneVPL has no codec id for " + std::string(codec_name(codec)));
 }
 
+// All three identifiers are full-width FourCCs. A 16-bit return silently breaks
+// encoder discovery as well as the video parameters and bitstream metadata.
+static_assert(vpl_codec_id(VideoCodec::H264) == MFX_CODEC_AVC);
+static_assert(vpl_codec_id(VideoCodec::H265) == MFX_CODEC_HEVC);
+static_assert(vpl_codec_id(VideoCodec::Av1) == MFX_CODEC_AV1);
+
+/**
+ * The profile to ask for.
+ *
+ * AV1 keeps the `MAIN` profile it has always used. H.264/HEVC take High/Main respectively — both are
+ * what the hardware encoders advertise as their baseline profiles (`MFXVideoENCODE_Query` still gets
+ * the last word and may downgrade).
+ */
 mfxU16 vpl_codec_profile(VideoCodec codec) {
     switch (codec) {
-    case VideoCodec::AV1: return MFX_PROFILE_AV1_MAIN;
-    case VideoCodec::H265: return MFX_PROFILE_HEVC_MAIN;
-    case VideoCodec::H264: return MFX_PROFILE_AVC_CONSTRAINED_BASELINE;
+        case VideoCodec::H264: return MFX_PROFILE_AVC_HIGH;
+        case VideoCodec::H265: return MFX_PROFILE_HEVC_MAIN;
+        case VideoCodec::Av1: return MFX_PROFILE_AV1_MAIN;
     }
-    throw std::invalid_argument("Unsupported oneVPL encoder profile");
+    throw std::invalid_argument("oneVPL has no profile for " + std::string(codec_name(codec)));
 }
 
 class VplEncoder final : public VideoEncoder {
 public:
     VplEncoder(VideoCodec codec, ID3D11Device* device, std::uint32_t width, std::uint32_t height,
-                  std::uint32_t fps, std::uint32_t bitrate_bps,
-                  protocol::VideoRateControl rate_control, std::uint32_t quality)
+               std::uint32_t fps, std::uint32_t bitrate_bps,
+               protocol::VideoRateControl rate_control, std::uint32_t quality)
         : codec_(codec), width_(width), height_(height), fps_(fps), bitrate_bps_(bitrate_bps),
           rate_control_(rate_control) {
         loader_ = MFXLoad();
@@ -158,8 +174,9 @@ public:
                        vpl_codec_id(codec_));
             set_filter(loader_, "mfxImplDescription.ApiVersion.Version", (2u << 16) | 10u);
             set_d3d11_import_filter(loader_);
-            check_vpl(MFXCreateSession(loader_, 0, &session_),
-                      "MFXCreateSession (Intel hardware encoder)");
+            const std::string session_label = "MFXCreateSession (Intel " +
+                std::string(codec_name(codec_)) + " hardware encoder)";
+            check_vpl(MFXCreateSession(loader_, 0, &session_), session_label.c_str());
 
             parameters_.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
             parameters_.AsyncDepth = 1;
@@ -188,30 +205,16 @@ public:
                 apply_cbr_parameters(parameters_, bitrate_bps, fps);
             }
 
+            const std::string query_label =
+                "MFXVideoENCODE_Query(" + std::string(codec_name(codec_)) + ")";
+            const std::string init_label =
+                "MFXVideoENCODE_Init(" + std::string(codec_name(codec_)) + " hardware)";
             mfxStatus status = MFXVideoENCODE_Query(session_, &parameters_, &parameters_);
             if (status != MFX_WRN_INCOMPATIBLE_VIDEO_PARAM) {
-                check_vpl(status, "MFXVideoENCODE_Query");
+                check_vpl(status, query_label.c_str());
             }
-            check_vpl(MFXVideoENCODE_Init(session_, &parameters_),
-                      "MFXVideoENCODE_Init (Intel hardware encoder)");
+            check_vpl(MFXVideoENCODE_Init(session_, &parameters_), init_label.c_str());
             initialized_ = true;
-            if (codec_ == VideoCodec::H264) {
-                std::array<mfxU8, 1024> sps{};
-                mfxExtCodingOptionSPSPPS sets{};
-                sets.Header.BufferId = MFX_EXTBUFF_CODING_OPTION_SPSPPS;
-                sets.Header.BufferSz = sizeof(sets);
-                sets.SPSBuffer = sps.data();
-                sets.SPSBufSize = static_cast<mfxU16>(sps.size());
-                mfxExtBuffer* buffers[] = {&sets.Header};
-                mfxVideoParam current{};
-                current.ExtParam = buffers;
-                current.NumExtParam = 1;
-                check_vpl(MFXVideoENCODE_GetVideoParam(session_, &current), "MFXVideoENCODE_GetVideoParam (SPS)");
-                if (sets.SPSBufSize <= sps.size())
-                    profile_level_id_ = h264_profile_level_id(std::span(sps).first(sets.SPSBufSize));
-                if (!h264_constrained_baseline(profile_level_id_))
-                    throw std::runtime_error("oneVPL H.264 did not produce a constrained-baseline SPS");
-            }
 
             mfxHDL internal_device = nullptr;
             check_vpl(MFXVideoCORE_GetHandle(session_, MFX_HANDLE_D3D11_DEVICE,
@@ -265,7 +268,8 @@ public:
             mfxVersion version{};
             check_vpl(MFXQueryVersion(session_, &version), "MFXQueryVersion");
             name_ = "Intel oneVPL " + std::to_string(version.Major) + "." +
-                    std::to_string(version.Minor) + " D3D11 hardware " + std::string(video_codec_name(codec_));
+                    std::to_string(version.Minor) + " D3D11 hardware " +
+                    std::string(codec_name(codec_));
 
             const std::uint64_t bytes_per_frame =
                 (static_cast<std::uint64_t>(bitrate_bps) / 8u + fps - 1u) / fps;
@@ -354,9 +358,9 @@ public:
         return true;
     }
 
-    HardwareEncoderBackend backend() const noexcept override { return HardwareEncoderBackend::OneVpl; }
+    VideoCodec codec() const noexcept override { return codec_; }
+
     std::string_view name() const noexcept override { return name_; }
-    std::uint32_t profile_level_id() const noexcept override { return profile_level_id_; }
 
 private:
     static void apply_cbr_parameters(mfxVideoParam& parameters,
@@ -390,14 +394,10 @@ private:
         external_surface.SurfaceInterface.Header.StructSize =
             sizeof(mfxSurfaceD3D11Tex2D);
         external_surface.texture2D = input_texture_.Get();
-        const auto status = memory_interface_->ImportFrameSurface(
-            memory_interface_, MFX_SURFACE_COMPONENT_ENCODE,
-            &external_surface.SurfaceInterface.Header, &input_surface_);
-        constexpr auto operation = "mfxMemoryInterface::ImportFrameSurface(D3D11)";
-        if (status == MFX_ERR_DEVICE_LOST || status == MFX_ERR_DEVICE_FAILED) {
-            check_encoder_session(status, operation);
-        }
-        check_vpl(status, operation);
+        check_vpl(memory_interface_->ImportFrameSurface(
+                      memory_interface_, MFX_SURFACE_COMPONENT_ENCODE,
+                      &external_surface.SurfaceInterface.Header, &input_surface_),
+                  "mfxMemoryInterface::ImportFrameSurface(D3D11)");
     }
 
     static void ensure_same_adapter(ID3D11Device* capture_device,
@@ -454,14 +454,19 @@ private:
             do {
                 sync_status = MFXVideoCORE_SyncOperation(session_, sync, 1000);
             } while (sync_status == MFX_WRN_IN_EXECUTION);
-            check_encoder_session(sync_status, "MFXVideoCORE_SyncOperation (encode)");
+            check_encoder_session(sync_status, "MFXVideoCORE_SyncOperation(AV1 encode)");
 
             EncodedVideoFrame frame;
             frame.data.assign(bitstream_.Data + bitstream_.DataOffset,
                               bitstream_.Data + bitstream_.DataOffset + bitstream_.DataLength);
             frame.key_frame = (bitstream_.FrameType &
                                (MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR)) != 0;
-            if (codec_ == VideoCodec::AV1 && frame.key_frame) {
+            // ★ AV1 only. Some oneVPL AV1 implementations emit the sequence header just once, so the
+            // first key frame's copy is cached and re-attached to later key frames — a decoder that
+            // joins late cannot start without it. H.264/H.265 need none of this: the encoder repeats
+            // their parameter sets (VPS/SPS/PPS) with every IDR on its own, and scanning those
+            // bitstreams for an AV1 OBU would be looking for the wrong thing entirely.
+            if (codec_ == VideoCodec::Av1 && frame.key_frame) {
                 if (const auto sequence = find_av1_sequence_header(frame.data)) {
                     sequence_header_.assign(sequence->begin(), sequence->end());
                 } else if (!sequence_header_.empty()) {
@@ -494,8 +499,7 @@ private:
         }
     }
 
-    const VideoCodec codec_;
-    std::uint32_t profile_level_id_ = 0;
+    VideoCodec codec_;
     std::uint32_t width_;
     std::uint32_t height_;
     std::uint32_t fps_;
@@ -525,6 +529,34 @@ std::unique_ptr<VideoEncoder> create_vpl_encoder(
     protocol::VideoRateControl rate_control, std::uint32_t quality) {
     return std::make_unique<VplEncoder>(
         codec, device, width, height, fps, bitrate_bps, rate_control, quality);
+}
+
+std::unique_ptr<VideoEncoder> create_vpl_av1_encoder(
+    ID3D11Device* device, std::uint32_t width, std::uint32_t height,
+    std::uint32_t fps, std::uint32_t bitrate_bps,
+    protocol::VideoRateControl rate_control, std::uint32_t quality) {
+    return create_vpl_encoder(VideoCodec::Av1, device, width, height, fps, bitrate_bps,
+                              rate_control, quality);
+}
+
+std::vector<VideoCodec> probe_vpl_encoders(ID3D11Device* device, std::uint32_t width,
+                                           std::uint32_t height) {
+    std::vector<VideoCodec> available;
+    // Same shape as probe_nvenc_encoders (see nvenc_encoder.cpp), and for the same reason: the
+    // answer comes from actually opening a session, not from reading a capability table.
+    for (const VideoCodec codec : {VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264}) {
+        try {
+            auto encoder = create_vpl_encoder(codec, device, width, height, 30, 2'000'000,
+                                              protocol::VideoRateControl::Cbr, 28);
+            std::cout << "  oneVPL " << codec_name(codec) << ": available (" << encoder->name()
+                      << ")\n";
+            available.push_back(codec);
+        } catch (const std::exception& error) {
+            std::cout << "  oneVPL " << codec_name(codec) << ": unavailable — " << error.what()
+                      << '\n';
+        }
+    }
+    return available;
 }
 
 } // namespace remoe

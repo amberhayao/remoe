@@ -32,6 +32,22 @@ function clipboardFixture(testContext) {
 // Let all promise continuations from a simulated browser operation finish.
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
+test('resuming text sync after a file upload does not replace the remote file clipboard', async (t) => {
+  const { clipboard, sent, sync } = clipboardFixture(t);
+  sync.start();
+  await settled();
+  sync.stop();
+  clipboard.text = 'local text already present when the remote file was published';
+  await sync.rememberLocalText();
+  sync.start();
+  await settled();
+  assert.deepEqual(sent, ['initial local']);
+  clipboard.text = 'new text copied after the file upload';
+  clipboard.dispatchEvent(new Event('clipboardchange'));
+  await settled();
+  assert.deepEqual(sent, ['initial local', 'new text copied after the file upload']);
+});
+
 test('restarting does not send an unfinished read from the previous lifecycle', async (t) => {
   const { clipboard, sent, sync } = clipboardFixture(t);
   const oldRead = deferred();
@@ -134,20 +150,4 @@ test('stopping drops an enqueued remote write and invalidates the outstanding re
   window.dispatchEvent(new Event('focus'));
   await settled();
   assert.deepEqual(writes, ['in flight']);
-});
-
-test('resuming after a file transfer keeps the remembered clipboard text local', async (t) => {
-  const { clipboard, sent, sync } = clipboardFixture(t);
-  sync.start();
-  await settled();
-  sync.stop();
-  clipboard.text = 'local file copy';
-  await sync.rememberLocalText();
-  sync.start();
-  await settled();
-  assert.deepEqual(sent, ['initial local']);
-  clipboard.text = 'next edit';
-  clipboard.dispatchEvent(new Event('clipboardchange'));
-  await settled();
-  assert.deepEqual(sent, ['initial local', 'next edit']);
 });

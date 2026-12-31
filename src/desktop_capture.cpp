@@ -1,84 +1,111 @@
 #include "desktop_capture.h"
-#include "physical_display.h"
+
+#include "display_enum.h"
 
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
 namespace remoe {
 namespace {
 
-class CaptureOperationError : public std::runtime_error {
-public:
-    CaptureOperationError(const std::string& message, HRESULT hr)
-        : std::runtime_error(message), result(hr) {}
-    const HRESULT result;
-};
-
 void check_hr(HRESULT hr, const char* operation) {
     if (FAILED(hr)) {
-        throw CaptureOperationError(std::string(operation) + " failed, HRESULT=0x" +
+        throw std::runtime_error(std::string(operation) + " failed, HRESULT=0x" +
                                  [] (HRESULT value) {
                                      char text[16]{};
                                      sprintf_s(text, "%08lX", static_cast<unsigned long>(value));
                                      return std::string(text);
-                                 }(hr), hr);
+                                 }(hr));
     }
 }
 
 } // namespace
 
-DesktopCapture::DesktopCapture(std::uint32_t output_index, std::wstring monitor_path,
-                               std::wstring virtual_instance, DesktopPolicy desktop_policy)
-    : output_index_(output_index), physical_monitor_path_(std::move(monitor_path)),
-      virtual_instance_(std::move(virtual_instance)), desktop_policy_(desktop_policy) {
-    initialize_device();
-    create_duplication();
+// ---- 光标合成 ---------------------------------------------------------------
+//
+// ★★★ 0.8.12 —— 为什么这事落在 DD 后端头上：
+//
+// DXGI 的桌面纹理**按设计不含光标**。实现在 Driver 里的做法是把光标单独描述出来
+// （`DXGI_OUTDUPL_FRAME_INFO.PointerPosition` + `GetFramePointerShape()`），由应用自己
+// 画上去。GDI 后端不用管这个 —— `DrawIconEx` 让系统代劳了。
+//
+// ★★ 用户实测佐证（2026-09-30）：只会在"按住左键拖动窗口"时看到画面里冒出实体光标，
+//    平时看不到。那正是 DWM 把光标连同拖动图像一起合成进去的那几帧 —— 也就是说，
+//    "平时没有光标"是这个后端一直以来的行为，不是某个 bug。
+//
+// ★★ 代价（用户问过）：**默认是零**。管线、纹理、状态全部懒创建，而默认配置
+//    （客户端自己画指针）下这条路径一次都不走。真的画起来之后，每帧多的是一条 draw
+//    call（两个三角形 + 一次纹理采样），对比编码一帧 4K AV1 的毫秒级开销可以忽略；
+//    而且**不需要额外的全屏拷贝** —— destination 本来就是编码器的输入纹理，而 NVENC
+//    建它时用的就是 `D3D11_BIND_RENDER_TARGET`（NvEncoderD3D11.cpp:106），可以直接渲染。
+namespace {
+
+// 极简到只有"透传 CPU 算好的 NDC 顶点 + 采样一张纹理"。位置在 CPU 算（一个 quad，
+// 没有常量缓冲、没有矩阵），因为每帧只有一个光标 —— 把复杂度留在能调试的那一侧。
+constexpr char kCursorShaderSource[] = R"(
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VSOut VSMain(float4 pos : POSITION, float2 uv : TEXCOORD0) {
+    VSOut result;
+    result.pos = pos;
+    result.uv = uv;
+    return result;
+}
+Texture2D cursor_texture : register(t0);
+SamplerState cursor_sampler : register(s0);
+float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_TARGET {
+    return cursor_texture.Sample(cursor_sampler, uv);
+}
+)";
+
+using D3DCompileFn = HRESULT(WINAPI*)(LPCVOID source, SIZE_T source_size, LPCSTR source_name,
+                                      const D3D_SHADER_MACRO* defines, ID3DInclude* include,
+                                      LPCSTR entry_point, LPCSTR target, UINT flags1, UINT flags2,
+                                      ID3DBlob** code, ID3DBlob** errors);
+
+// ★ 运行期解析，**不链任何新库、不动 CMakeLists**。d3dcompiler_47 是 Windows 10 自带的；
+//   46/43 是给更老的系统留的后路。项目已有同族先例：display_enum.cpp 动态解析 user32 的
+//   EnumDisplayDevicesW，只为了不改 CMakeLists 就拿到一个函数。
+D3DCompileFn load_d3dcompile() {
+    static const D3DCompileFn resolved = []() -> D3DCompileFn {
+        for (const wchar_t* name :
+             {L"d3dcompiler_47.dll", L"d3dcompiler_46.dll", L"d3dcompiler_43.dll"}) {
+            HMODULE module = LoadLibraryW(name);
+            if (!module) continue;
+            if (const auto* found = GetProcAddress(module, "D3DCompile")) {
+                return reinterpret_cast<D3DCompileFn>(found);
+            }
+        }
+        return nullptr;
+    }();
+    return resolved;
 }
 
-void DesktopCapture::initialize_device() {
-    duplication_.Reset();
-    video_processor_.Reset();
-    video_enumerator_.Reset();
-    video_context_.Reset();
-    video_device_.Reset();
-    context_.Reset();
-    device_.Reset();
-    output_.Reset();
-    adapter_.Reset();
+} // namespace
+
+DesktopCapture::DesktopCapture(std::uint32_t output_index) : output_index_(output_index) {
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     check_hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
 
-    const auto physical_source = display_detail::resolve_capture_source(physical_monitor_path_, virtual_instance_);
-    std::uint32_t remaining = output_index_;
+    std::uint32_t remaining = output_index;
     for (UINT adapter_index = 0;; ++adapter_index) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        const HRESULT adapter_result = factory->EnumAdapters1(adapter_index, &adapter);
-        if (adapter_result == DXGI_ERROR_NOT_FOUND) break;
-        check_hr(adapter_result, "IDXGIFactory1::EnumAdapters1 during capture initialization");
+        if (factory->EnumAdapters1(adapter_index, &adapter) == DXGI_ERROR_NOT_FOUND) break;
 
         for (UINT local_output = 0;; ++local_output) {
             Microsoft::WRL::ComPtr<IDXGIOutput> output;
-            const HRESULT output_result = adapter->EnumOutputs(local_output, &output);
-            if (output_result == DXGI_ERROR_NOT_FOUND) break;
-            check_hr(output_result, "IDXGIAdapter::EnumOutputs during capture initialization");
-            if (!physical_source.empty()) {
-                DXGI_OUTPUT_DESC description{};
-                check_hr(output->GetDesc(&description), "IDXGIOutput::GetDesc while selecting physical display");
-                if (!description.AttachedToDesktop ||
-                    !display_detail::same_display_name(description.DeviceName, physical_source.c_str())) continue;
-            } else if (remaining != 0) {
-                --remaining;
-                continue;
+            if (adapter->EnumOutputs(local_output, &output) == DXGI_ERROR_NOT_FOUND) break;
+            if (remaining-- == 0) {
+                adapter_ = adapter;
+                check_hr(output.As(&output_), "Query IDXGIOutput1");
+                break;
             }
-            adapter_ = adapter;
-            check_hr(output.As(&output_), "Query IDXGIOutput1");
-            break;
         }
         if (output_) break;
     }
-    if (!output_) throw std::runtime_error(physical_source.empty() ? "display output index is out of range" :
-                                                                     "selected physical display has no attached DXGI output");
+    if (!output_) throw std::runtime_error("display output index is out of range");
+    factory_ = std::move(factory);
 
     D3D_FEATURE_LEVEL feature_level{};
     check_hr(D3D11CreateDevice(adapter_.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
@@ -91,43 +118,15 @@ void DesktopCapture::initialize_device() {
 
     DXGI_OUTPUT_DESC output_desc{};
     check_hr(output_->GetDesc(&output_desc), "IDXGIOutput::GetDesc");
-    if (output_desc.DesktopCoordinates.right <= output_desc.DesktopCoordinates.left ||
-        output_desc.DesktopCoordinates.bottom <= output_desc.DesktopCoordinates.top) {
-        throw std::runtime_error("selected display temporarily has no desktop area");
-    }
-    bound_source_name_ = output_desc.DeviceName;
+    device_name_ = output_desc.DeviceName;
+    // ★ Seed the throttle so the first acquire() does not spend a call on it;
+    // the value from GetDesc is right for a fresh duplication.
+    next_geometry_refresh_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
     left_ = output_desc.DesktopCoordinates.left;
     top_ = output_desc.DesktopCoordinates.top;
     width_ = static_cast<std::uint32_t>(output_desc.DesktopCoordinates.right - output_desc.DesktopCoordinates.left);
     height_ = static_cast<std::uint32_t>(output_desc.DesktopCoordinates.bottom - output_desc.DesktopCoordinates.top);
-}
-
-std::wstring DesktopCapture::source_name() const {
-    DXGI_OUTPUT_DESC description{};
-    if (!output_ || FAILED(output_->GetDesc(&description))) return {};
-    return description.DeviceName;
-}
-
-void DesktopCapture::reset_device() {
-    desktop_thread_.run([&](InputDesktopThread::State state) {
-        initialize_device();
-        desktop_generation_ = state.generation;
-        recovered_ = true;
-    });
-}
-
-void DesktopCapture::release_duplication() {
-    desktop_thread_.run([&](InputDesktopThread::State) { duplication_.Reset(); });
-}
-
-std::unique_ptr<DesktopCapture> DesktopCapture::reopen_same_output() {
-    release_duplication();
-    auto staged = std::make_unique<DesktopCapture>(output_index_, physical_monitor_path_, virtual_instance_, desktop_policy_);
-    if (!display_detail::same_display_name(staged->bound_source_name_.c_str(), bound_source_name_.c_str()) ||
-        staged->width_ != width_ || staged->height_ != height_ || staged->left_ != left_ || staged->top_ != top_) {
-        throw std::runtime_error("desktop output changed during encoder recovery");
-    }
-    return staged;
+    create_duplication();
 }
 
 void DesktopCapture::use_device(ID3D11Device* device) {
@@ -152,6 +151,25 @@ void DesktopCapture::use_device(ID3D11Device* device) {
     video_enumerator_.Reset();
     video_context_.Reset();
     video_device_.Reset();
+    // ★ 0.8.12: 光标合成的 D3D 资源属于**旧 device**，换 device 时必须一起丢掉 ——
+    //   留着它们会让这些对象与当前 context 不是同一台设备（D3D11 不会报错，只是画不出来，
+    //   而那是最难查的一类症状）。
+    cursor_vertex_shader_.Reset();
+    cursor_pixel_shader_.Reset();
+    cursor_input_layout_.Reset();
+    cursor_vertices_.Reset();
+    cursor_sampler_.Reset();
+    cursor_blend_.Reset();
+    cursor_texture_.Reset();
+    cursor_texture_view_.Reset();
+    cursor_render_target_.Reset();
+    cursor_render_target_for_ = nullptr;
+    cursor_pixels_.clear();
+    cursor_shape_buffer_.clear();
+    cursor_width_ = 0;
+    cursor_height_ = 0;
+    // 换了设备就允许重新尝试建管线：上一次失败可能是因为那台设备。
+    cursor_pipeline_failed_ = false;
     context_.Reset();
     device_ = device;
     device_->GetImmediateContext(&context_);
@@ -168,157 +186,166 @@ void DesktopCapture::use_device(ID3D11Device* device) {
 }
 
 void DesktopCapture::create_duplication() {
-    desktop_thread_.run([&](InputDesktopThread::State state) {
-        desktop_generation_ = state.generation;
-        if (!state.available || (desktop_policy_ == DesktopPolicy::DefaultOnly && !state.default_desktop)) {
-            duplication_.Reset();
-            return;
-        }
-        const HRESULT hr = try_create_duplication();
-        if (!capture_detail::is_retryable_duplication_error(hr)) {
-            check_hr(hr, "IDXGIOutput1::DuplicateOutput");
-        }
-    });
-}
-
-void DesktopCapture::copy_frame(ID3D11Texture2D* source, ID3D11Texture2D* destination) {
-    D3D11_TEXTURE2D_DESC from{}, to{};
-    source->GetDesc(&from);
-    destination->GetDesc(&to);
-    if (from.Width == to.Width && from.Height == to.Height && from.Format == to.Format) {
-        context_->CopyResource(destination, source);
-    } else {
-        scale_texture(source, destination, from.Width, from.Height, to.Width, to.Height,
-                      from.Format, to.Format);
-    }
+    check_hr(try_create_duplication(), "IDXGIOutput1::DuplicateOutput");
 }
 
 HRESULT DesktopCapture::try_create_duplication() {
     duplication_.Reset();
-    if (!physical_monitor_path_.empty()) {
-        std::wstring current_source;
-        try {
-            current_source = display_detail::resolve_capture_source(physical_monitor_path_, virtual_instance_);
-        } catch (const std::runtime_error&) {
-            // A missing target or unsettled topology is not permission to fall
-            // back to an output index (which may now point at another panel).
-            return DXGI_ERROR_ACCESS_LOST;
-        }
-        DXGI_OUTPUT_DESC description{};
-        check_hr(output_->GetDesc(&description), "IDXGIOutput::GetDesc while reopening selected display");
-        const RECT& rect = description.DesktopCoordinates;
-        if (!description.AttachedToDesktop ||
-            !display_detail::same_display_name(description.DeviceName, current_source.c_str()) ||
-            rect.left != left_ || rect.top != top_ ||
-            rect.right - rect.left != static_cast<LONG>(width_) ||
-            rect.bottom - rect.top != static_cast<LONG>(height_)) {
-            // Refresh the bound output and input geometry on the existing
-            // media rebuild path, which resolves the same monitor path.
-            throw std::runtime_error("selected display changed DXGI output or geometry");
-        }
-    }
+    if (!output_) return E_FAIL;
     const HRESULT hr = output_->DuplicateOutput(device_.Get(), &duplication_);
     if (SUCCEEDED(hr)) recovered_ = true;
     return hr;
 }
 
-CaptureResult DesktopCapture::acquire_frame(ID3D11Texture2D* destination, std::uint32_t content_width,
-                                           std::uint32_t content_height, std::chrono::milliseconds timeout) {
-    return acquire_frame_impl(destination, content_width, content_height, timeout,
-                              capture_detail::DuplicationMode::Host);
+void DesktopCapture::release_output() noexcept {
+    // Only the duplication is exclusive; the D3D11 device and the output belong
+    // to this process either way, and acquire() re-creates the duplication on
+    // demand. See the header for why the loop needs this before a rebuild.
+    duplication_.Reset();
 }
 
-CaptureResult DesktopCapture::acquire_frame_impl(ID3D11Texture2D* destination, std::uint32_t content_width,
-                                                std::uint32_t content_height, std::chrono::milliseconds timeout,
-                                                capture_detail::DuplicationMode mode) {
-    CaptureResult result = CaptureResult::Unavailable;
-    desktop_thread_.run([&](InputDesktopThread::State state) {
-        check_hr(device_->GetDeviceRemovedReason(), "D3D11 device removed during desktop transition");
-        const bool changed = desktop_generation_ != state.generation;
-        const bool local_only = desktop_policy_ == DesktopPolicy::DefaultOnly;
-        if (changed || !state.available || (local_only && !state.default_desktop)) {
-            duplication_.Reset();
-            video_processor_.Reset();
-            video_enumerator_.Reset();
-            desktop_generation_ = state.generation;
-        }
-        if (state.available && (!local_only || (state.default_desktop && !changed))) {
-            result = acquire_on_desktop(destination, content_width, content_height, timeout, mode);
-        }
-    });
-    return result;
+void DesktopCapture::refresh_geometry() {
+    // ★★★ Re-read what the desktop on this output ACTUALLY is, at most twice a
+    // second. See the note on device_name_ in the header for why the cached
+    // IDXGIOutput::GetDesc is not good enough: a mode change leaves the
+    // duplication perfectly healthy, so nothing else in this class ever finds
+    // out. Updating width_/height_/left_/top_ here is all that is needed -
+    // main.cpp already compares them against what the encoder was built for and
+    // runs the resize (encoder rebuild + key frame + StreamHeader) when they
+    // differ. That path was never broken; it simply never fired.
+    //
+    // ★ When the question cannot be asked, KEEP the current values. Guessing a
+    // size here would resize the stream on a machine where nothing changed.
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next_geometry_refresh_) return;
+    next_geometry_refresh_ = now + std::chrono::milliseconds(500);
+
+    std::int32_t left = 0;
+    std::int32_t top = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    if (!current_display_geometry(device_name_, left, top, width, height)) return;
+    if (width == width_ && height == height_ && left == left_ && top == top_) return;
+
+    left_ = left;
+    top_ = top;
+    width_ = width;
+    height_ = height;
 }
 
-CaptureResult DesktopCapture::acquire_on_desktop(ID3D11Texture2D* destination, std::uint32_t content_width,
-                                                 std::uint32_t content_height, std::chrono::milliseconds timeout,
-                                                 capture_detail::DuplicationMode mode) {
+namespace {
+
+class DuplicationFrameRelease {
+public:
+    explicit DuplicationFrameRelease(
+        const Microsoft::WRL::ComPtr<IDXGIOutputDuplication>& duplication) noexcept
+        : duplication_(duplication) {}
+    DuplicationFrameRelease(const DuplicationFrameRelease&) = delete;
+    DuplicationFrameRelease& operator=(const DuplicationFrameRelease&) = delete;
+    ~DuplicationFrameRelease() { duplication_->ReleaseFrame(); }
+
+private:
+    // The failed resource query can reset the capture owner before unwinding.
+    Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
+};
+
+} // namespace
+
+bool DesktopCapture::acquire(ID3D11Texture2D* destination, std::uint32_t content_width,
+                             std::uint32_t content_height,
+                             std::chrono::milliseconds timeout, bool& no_frame) {
+    refresh_geometry();
+    no_frame = false;
     if (!duplication_) {
         const HRESULT recreate = try_create_duplication();
-        if (capture_detail::is_retryable_duplication_creation_error(recreate, mode)) return CaptureResult::Unavailable;
-        check_hr(recreate, "IDXGIOutput1::DuplicateOutput after desktop switch");
+        if (FAILED(recreate)) {
+            // Every DuplicateOutput failure is treated as a transient, retryable
+            // condition rather than a fatal one. A monitor being disabled, a
+            // resolution/topology change (WM_DISPLAYCHANGE) and a UAC prompt all
+            // surface here, and all of them are recoverable: the session loop
+            // recreates duplication on a later frame. This used to throw for
+            // anything outside a short allow-list (notably E_FAIL=0x80004005,
+            // which is exactly what a display switch produces), and that throw
+            // escaped the session loop and aborted the session - the "host drops
+            // the phone when the 10-bit monitor is turned off" report.
+            //
+            // no_frame stays false: this IS a failure, and the loop's retry and
+            // rebuild logic is exactly what a broken duplication needs.
+            return false;
+        }
     }
 
     DXGI_OUTDUPL_FRAME_INFO frame_info{};
     Microsoft::WRL::ComPtr<IDXGIResource> resource;
-    const HRESULT hr = duplication_->AcquireNextFrame(static_cast<UINT>(timeout.count()), &frame_info, &resource);
-    switch (capture_detail::classify_duplication_acquire(hr)) {
-    case capture_detail::DuplicationAcquire::Timeout:
-        return CaptureResult::NoFrame;
-    case capture_detail::DuplicationAcquire::RetryDuplication:
-        // A UAC prompt switches the visible input desktop to Winsta0\Winlogon.
-        // Keep the Host alive and recreate duplication on a later frame. A
-        // LocalSystem service worker can recreate against the secure desktop;
-        // an ordinary user process resumes after Windows returns to Default.
+    HRESULT hr = duplication_->AcquireNextFrame(static_cast<UINT>(timeout.count()), &frame_info, &resource);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        // ★★ The desktop did not change within the timeout. Nothing is wrong:
+        // the duplication is alive, the output exists, and there is simply no
+        // new image - which is what an idle screen looks like to DXGI. Report it
+        // separately so the caller does not treat a still picture as a broken
+        // capture. See the header for the measurements behind this.
+        no_frame = true;
+        return false;
+    }
+    if (FAILED(hr)) {
+        // Access lost, access denied, unsupported and session-disconnected all
+        // mean "reset duplication and try again next frame". A UAC prompt
+        // switches the visible input desktop to Winsta0\Winlogon; an ordinary
+        // user process resumes once Windows returns to Default.
         duplication_.Reset();
-        return CaptureResult::Unavailable;
-    case capture_detail::DuplicationAcquire::Failed:
-        check_hr(hr, "AcquireNextFrame");
-        break;
-    case capture_detail::DuplicationAcquire::Frame:
-        break;
+        return false;
     }
 
-    capture_detail::DuplicationFrameRelease guard{duplication_};
+    DuplicationFrameRelease guard{duplication_};
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> source;
-    HRESULT texture_result = resource ? resource.As(&source) : E_POINTER;
-    if (SUCCEEDED(texture_result) && !source) texture_result = E_POINTER;
-    const bool host_capture = mode == capture_detail::DuplicationMode::Host;
-    if (host_capture && (texture_result == E_NOINTERFACE || texture_result == E_POINTER)) {
-        return CaptureResult::InvalidFrame;
+    if (FAILED(resource.As(&source))) {
+        duplication_.Reset();
+        return false;
     }
-    check_hr(texture_result, "Query captured ID3D11Texture2D");
     D3D11_TEXTURE2D_DESC source_description{};
     D3D11_TEXTURE2D_DESC destination_description{};
     source->GetDesc(&source_description);
     destination->GetDesc(&destination_description);
-    if (host_capture && (source_description.Width == 0 || source_description.Height == 0)) {
-        return CaptureResult::InvalidFrame;
-    }
     if (source_description.Width == content_width &&
         source_description.Height == content_height &&
         destination_description.Width == content_width &&
         destination_description.Height == content_height &&
         source_description.Format == destination_description.Format) {
         context_->CopyResource(destination, source.Get());
-    } else {
-        try {
-            scale_texture(source.Get(), destination, source_description.Width, source_description.Height,
-                          content_width, content_height, source_description.Format,
-                          destination_description.Format);
-        } catch (const CaptureOperationError& error) {
-            if (!capture_detail::is_invalid_frame_processing_error(error.result, mode)) throw;
-            check_hr(device_->GetDeviceRemovedReason(), "D3D11 device removed while scaling capture");
-            // A changing desktop can invalidate the configured video views.
-            video_processor_.Reset();
-            video_enumerator_.Reset();
-            return CaptureResult::InvalidFrame;
-        }
+    } else if (!scale_texture(source.Get(), destination, source_description.Width,
+                              source_description.Height, content_width, content_height,
+                              source_description.Format, destination_description.Format)) {
+        // The video processor failed to rescale this frame. Drop the cached
+        // processor so the next attempt rebuilds it (this is what a resolution
+        // change produces: the cached input/output size no longer matches), and
+        // report a transient failure instead of throwing. Reported from real
+        // use: switching from a 3440x1440 10-bit monitor to a 1920x1080 one made
+        // CreateVideoProcessorInputView fail with 0x80070057, which threw and
+        // killed the session.
+        video_processor_.Reset();
+        video_enumerator_.Reset();
+        scaler_source_width_ = 0;
+        scaler_source_height_ = 0;
+        scaler_destination_width_ = 0;
+        scaler_destination_height_ = 0;
+        scaler_source_format_ = DXGI_FORMAT_UNKNOWN;
+        scaler_destination_format_ = DXGI_FORMAT_UNKNOWN;
+        return false;
     }
-    return CaptureResult::Frame;
+
+    // ★★★ 0.8.12: 光标合成。位置放在**拷贝/缩放之后**：此刻 destination 已经是本帧的
+    //   桌面内容，而编码器读的就是同一张纹理 ⇒ 顺序天然正确（先桌面、再光标压在上面）。
+    //
+    // ★ 只在客户端明确要求时才走（见 set_cursor_compositing_enabled）：默认配置下
+    //   这条路径一次都不执行，连管线都不建。
+    if (cursor_compositing_enabled_) {
+        composite_cursor(destination, frame_info, content_width, content_height);
+    }
+    return true;
 }
 
-void DesktopCapture::scale_texture(ID3D11Texture2D* source, ID3D11Texture2D* destination,
+bool DesktopCapture::scale_texture(ID3D11Texture2D* source, ID3D11Texture2D* destination,
                                    std::uint32_t source_width, std::uint32_t source_height,
                                    std::uint32_t destination_width,
                                    std::uint32_t destination_height,
@@ -332,6 +359,12 @@ void DesktopCapture::scale_texture(ID3D11Texture2D* source, ID3D11Texture2D* des
         destination_format != scaler_destination_format_) {
         video_processor_.Reset();
         video_enumerator_.Reset();
+        scaler_source_width_ = 0;
+        scaler_source_height_ = 0;
+        scaler_destination_width_ = 0;
+        scaler_destination_height_ = 0;
+        scaler_source_format_ = DXGI_FORMAT_UNKNOWN;
+        scaler_destination_format_ = DXGI_FORMAT_UNKNOWN;
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC description{};
         description.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
         description.InputFrameRate = {60, 1};
@@ -341,10 +374,13 @@ void DesktopCapture::scale_texture(ID3D11Texture2D* source, ID3D11Texture2D* des
         description.OutputWidth = destination_width;
         description.OutputHeight = destination_height;
         description.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
-        check_hr(video_device_->CreateVideoProcessorEnumerator(&description, &video_enumerator_),
-                 "CreateVideoProcessorEnumerator(capture scaler)");
-        check_hr(video_device_->CreateVideoProcessor(video_enumerator_.Get(), 0, &video_processor_),
-                 "CreateVideoProcessor(capture scaler)");
+        if (FAILED(video_device_->CreateVideoProcessorEnumerator(&description, &video_enumerator_))) {
+            return false;
+        }
+        if (FAILED(video_device_->CreateVideoProcessor(video_enumerator_.Get(), 0, &video_processor_))) {
+            video_enumerator_.Reset();
+            return false;
+        }
         scaler_source_width_ = source_width;
         scaler_source_height_ = source_height;
         scaler_destination_width_ = destination_width;
@@ -356,16 +392,18 @@ void DesktopCapture::scale_texture(ID3D11Texture2D* source, ID3D11Texture2D* des
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_description{};
     input_description.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> input_view;
-    check_hr(video_device_->CreateVideoProcessorInputView(source, video_enumerator_.Get(),
-                                                           &input_description, &input_view),
-             "CreateVideoProcessorInputView(capture scaler)");
+    if (FAILED(video_device_->CreateVideoProcessorInputView(source, video_enumerator_.Get(),
+                                                            &input_description, &input_view))) {
+        return false;
+    }
 
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output_description{};
     output_description.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> output_view;
-    check_hr(video_device_->CreateVideoProcessorOutputView(destination, video_enumerator_.Get(),
-                                                            &output_description, &output_view),
-             "CreateVideoProcessorOutputView(capture scaler)");
+    if (FAILED(video_device_->CreateVideoProcessorOutputView(destination, video_enumerator_.Get(),
+                                                             &output_description, &output_view))) {
+        return false;
+    }
 
     RECT source_rectangle{0, 0, static_cast<LONG>(source_width), static_cast<LONG>(source_height)};
     RECT destination_rectangle{0, 0, static_cast<LONG>(destination_width),
@@ -377,9 +415,322 @@ void DesktopCapture::scale_texture(ID3D11Texture2D* source, ID3D11Texture2D* des
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable = TRUE;
     stream.pInputSurface = input_view.Get();
-    check_hr(video_context_->VideoProcessorBlt(video_processor_.Get(), output_view.Get(), 0, 1,
-                                                &stream),
-             "VideoProcessorBlt(capture scaler)");
+    if (FAILED(video_context_->VideoProcessorBlt(video_processor_.Get(), output_view.Get(), 0, 1,
+                                                 &stream))) {
+        video_processor_.Reset();
+        video_enumerator_.Reset();
+        return false;
+    }
+    return true;
+}
+
+bool DesktopCapture::ensure_cursor_pipeline() {
+    if (cursor_vertex_shader_ && cursor_pixel_shader_ && cursor_input_layout_ &&
+        cursor_vertices_ && cursor_sampler_ && cursor_blend_) {
+        return true;
+    }
+    // 建不起来就别每帧重试：这一次会话里放弃画光标，画面照旧。
+    // 宁可少一个光标，也不能让捕获路径卡在一个永远失败的初始化上。
+    if (cursor_pipeline_failed_) return false;
+
+    const D3DCompileFn compile = load_d3dcompile();
+    if (!compile) {
+        cursor_pipeline_failed_ = true;
+        return false;
+    }
+
+    const auto compile_shader = [&](const char* entry_point, const char* target,
+                                    ID3DBlob** code) {
+        Microsoft::WRL::ComPtr<ID3DBlob> errors;
+        return SUCCEEDED(compile(kCursorShaderSource, sizeof(kCursorShaderSource) - 1, "cursor",
+                                 nullptr, nullptr, entry_point, target, 0, 0, code, &errors));
+    };
+
+    Microsoft::WRL::ComPtr<ID3DBlob> vertex_blob;
+    Microsoft::WRL::ComPtr<ID3DBlob> pixel_blob;
+    if (!compile_shader("VSMain", "vs_4_0", &vertex_blob) ||
+        !compile_shader("PSMain", "ps_4_0", &pixel_blob)) {
+        cursor_pipeline_failed_ = true;
+        return false;
+    }
+
+    const D3D11_INPUT_ELEMENT_DESC elements[2] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 2 * sizeof(float),
+         D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    if (FAILED(device_->CreateVertexShader(vertex_blob->GetBufferPointer(),
+                                           vertex_blob->GetBufferSize(), nullptr,
+                                           &cursor_vertex_shader_)) ||
+        FAILED(device_->CreatePixelShader(pixel_blob->GetBufferPointer(),
+                                          pixel_blob->GetBufferSize(), nullptr,
+                                          &cursor_pixel_shader_)) ||
+        FAILED(device_->CreateInputLayout(elements, 2, vertex_blob->GetBufferPointer(),
+                                          vertex_blob->GetBufferSize(),
+                                          &cursor_input_layout_))) {
+        cursor_pipeline_failed_ = true;
+        return false;
+    }
+
+    // 两个三角形 × 4 个 float（x, y, u, v）。每帧只改数值不改布局 ⇒ dynamic + WriteDiscard。
+    D3D11_BUFFER_DESC buffer_description{};
+    buffer_description.ByteWidth = 6 * 4 * sizeof(float);
+    buffer_description.Usage = D3D11_USAGE_DYNAMIC;
+    buffer_description.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    buffer_description.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(device_->CreateBuffer(&buffer_description, nullptr, &cursor_vertices_))) {
+        cursor_pipeline_failed_ = true;
+        return false;
+    }
+
+    D3D11_SAMPLER_DESC sampler_description{};
+    // ★ POINT 而不是 LINEAR：光标是像素画，插值会让它糊掉 —— 而且用户要看的就是
+    //   系统那个光标原样。
+    sampler_description.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sampler_description.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler_description.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler_description.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler_description.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sampler_description.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(device_->CreateSamplerState(&sampler_description, &cursor_sampler_))) {
+        cursor_pipeline_failed_ = true;
+        return false;
+    }
+
+    // ★★ 预乘 alpha：DXGI 给的光标位图是 **premultiplied** BGRA ⇒ 源因子必须是 ONE。
+    //    用 SRC_ALPHA 会把半透明的边缘再乘一次 alpha（边缘发黑），而这种偏差在
+    //    "跟系统光标一模一样"这个要求下是最容易被看出来的。
+    D3D11_BLEND_DESC blend_description{};
+    blend_description.RenderTarget[0].BlendEnable = TRUE;
+    blend_description.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    blend_description.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    blend_description.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    blend_description.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    blend_description.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    blend_description.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    blend_description.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(device_->CreateBlendState(&blend_description, &cursor_blend_))) {
+        cursor_pipeline_failed_ = true;
+        return false;
+    }
+    return true;
+}
+
+void DesktopCapture::update_cursor_shape(const DXGI_OUTDUPL_POINTER_SHAPE_INFO& shape,
+                                         const void* pixels, std::uint32_t byte_count) {
+    if (!pixels || shape.Width == 0 || shape.Height == 0 || byte_count == 0) return;
+    if (!ensure_cursor_pipeline()) return;
+
+    const std::uint32_t width = shape.Width;
+    const std::uint32_t height = shape.Height;
+    const auto* source = static_cast<const std::uint8_t*>(pixels);
+    std::vector<std::uint32_t> converted(static_cast<std::size_t>(width) * height, 0u);
+
+    if (shape.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+        // 已经是预乘 BGRA ⇒ 一个像素原样搬一个 uint32。★ 行 pitch 用 DXGI 给的值，
+        // 不假设它等于 width*4（驱动可以按对齐后的 pitch 给）。
+        if (byte_count < static_cast<std::uint64_t>(shape.Pitch) * height) return;
+        for (std::uint32_t y = 0; y < height; ++y) {
+            std::memcpy(converted.data() + static_cast<std::size_t>(y) * width,
+                        source + static_cast<std::size_t>(y) * shape.Pitch,
+                        static_cast<std::size_t>(width) * 4);
+        }
+        // 直接上传，不再走下面的"预乘归一化"。
+        if (!cursor_texture_ || cursor_width_ != width || cursor_height_ != height) {
+            cursor_texture_.Reset();
+            cursor_texture_view_.Reset();
+            D3D11_TEXTURE2D_DESC description{};
+            description.Width = width;
+            description.Height = height;
+            description.MipLevels = 1;
+            description.ArraySize = 1;
+            description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            description.SampleDesc.Count = 1;
+            description.Usage = D3D11_USAGE_DEFAULT;
+            description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(device_->CreateTexture2D(&description, nullptr, &cursor_texture_))) return;
+            if (FAILED(device_->CreateShaderResourceView(cursor_texture_.Get(), nullptr,
+                                                         &cursor_texture_view_))) {
+                cursor_texture_.Reset();
+                return;
+            }
+            cursor_width_ = width;
+            cursor_height_ = height;
+        }
+        context_->UpdateSubresource(cursor_texture_.Get(), 0, nullptr, converted.data(),
+                                    width * 4, 0);
+        cursor_hotspot_x_ = shape.HotSpot.x;
+        cursor_hotspot_y_ = shape.HotSpot.y;
+        return;
+    }
+
+    if (shape.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+        // ★ 这个格式的 alpha 通道**不是**不透明度，而是一个掩码（0 或 255）。
+        //   ⇒ 归一化成"非零即不透明"的预乘 BGRA。原样传下去的话，0x00FFFFFF 这类像素
+        //   会在 ONE/INV_SRC_ALPHA 下被当成完全透明而整块消失。
+        if (byte_count < static_cast<std::uint64_t>(shape.Pitch) * height) return;
+        for (std::uint32_t y = 0; y < height; ++y) {
+            const auto* row = reinterpret_cast<const std::uint32_t*>(
+                source + static_cast<std::size_t>(y) * shape.Pitch);
+            for (std::uint32_t x = 0; x < width; ++x) {
+                const std::uint32_t pixel = row[x];
+                converted[static_cast<std::size_t>(y) * width + x] =
+                    (pixel & 0xff000000u) != 0 ? (pixel | 0xff000000u) : 0u;
+            }
+        }
+    } else if (shape.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+        // ★★ 1bpp：缓冲里是**两个**掩码 —— 上半 AND、下半 XOR，各 shape.Height 行。
+        //   所以缓冲总高是图像高度的两倍，而 shape.Pitch 是**每个掩码**的行字节数
+        //   （对 1bpp 来说是一行宽度的 1/8，向上取整后由驱动给出）。
+        //
+        //   GDI 的老规矩：AND=1,XOR=0 → 透明；AND=0,XOR=0 → 黑；AND=0,XOR=1 → 白；
+        //   AND=1,XOR=1 → 反色。★ 最后一条在这里退化成白 —— GPU 侧拿不到桌面像素去取反，
+        //   而"反色光标"本来也只在极少见的单色主题下出现。**这一条没有真机验证过。**
+        const std::size_t mask_bytes = static_cast<std::size_t>(shape.Pitch) * height;
+        if (byte_count < mask_bytes * 2) return;
+        for (std::uint32_t y = 0; y < height; ++y) {
+            const std::uint8_t* and_row = source + static_cast<std::size_t>(y) * shape.Pitch;
+            const std::uint8_t* xor_row = and_row + mask_bytes;
+            for (std::uint32_t x = 0; x < width; ++x) {
+                const auto bit = static_cast<std::uint8_t>(0x80u >> (x % 8));
+                const bool and_set = (and_row[x / 8] & bit) != 0;
+                const bool xor_set = (xor_row[x / 8] & bit) != 0;
+                std::uint32_t value = 0u;
+                if (!and_set) value = xor_set ? 0xffffffffu : 0xff000000u;
+                converted[static_cast<std::size_t>(y) * width + x] = value;
+            }
+        }
+    } else {
+        return;   // 不认识的类型：宁可不画，也不画错
+    }
+
+    if (!cursor_texture_ || cursor_width_ != width || cursor_height_ != height) {
+        cursor_texture_.Reset();
+        cursor_texture_view_.Reset();
+        D3D11_TEXTURE2D_DESC description{};
+        description.Width = width;
+        description.Height = height;
+        description.MipLevels = 1;
+        description.ArraySize = 1;
+        description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        description.SampleDesc.Count = 1;
+        description.Usage = D3D11_USAGE_DEFAULT;
+        description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device_->CreateTexture2D(&description, nullptr, &cursor_texture_))) return;
+        if (FAILED(device_->CreateShaderResourceView(cursor_texture_.Get(), nullptr,
+                                                     &cursor_texture_view_))) {
+            cursor_texture_.Reset();
+            return;
+        }
+        cursor_width_ = width;
+        cursor_height_ = height;
+    }
+    context_->UpdateSubresource(cursor_texture_.Get(), 0, nullptr, converted.data(), width * 4, 0);
+    cursor_hotspot_x_ = shape.HotSpot.x;
+    cursor_hotspot_y_ = shape.HotSpot.y;
+}
+
+void DesktopCapture::composite_cursor(ID3D11Texture2D* destination,
+                                      const DXGI_OUTDUPL_FRAME_INFO& frame,
+                                      std::uint32_t content_width, std::uint32_t content_height) {
+    if (!destination || content_width < 2 || content_height < 2) return;
+    if (!frame.PointerPosition.Visible) return;
+    if (!ensure_cursor_pipeline()) return;
+
+    // ★★ 形状**只在变化的那一帧**才取：`PointerShapeBufferSize` 非零就是这个信号。
+    //    ⇒ 平时（光标只是移动）这里连一次 GetFramePointerShape 都不做，更不上传纹理。
+    //    形状变化的时刻只有"换了光标形状"（切到文本光标、动画光标的一帧）那几次。
+    if (frame.PointerShapeBufferSize > 0) {
+        cursor_shape_buffer_.resize(frame.PointerShapeBufferSize);
+        DXGI_OUTDUPL_POINTER_SHAPE_INFO shape{};
+        UINT required = 0;
+        if (SUCCEEDED(duplication_->GetFramePointerShape(
+                frame.PointerShapeBufferSize, cursor_shape_buffer_.data(), &required, &shape))) {
+            update_cursor_shape(shape, cursor_shape_buffer_.data(), required);
+        }
+    }
+    if (!cursor_texture_view_ || cursor_width_ == 0 || cursor_height_ == 0) return;
+
+    D3D11_TEXTURE2D_DESC destination_description{};
+    destination->GetDesc(&destination_description);
+    if (destination_description.Width < 2 || destination_description.Height < 2) return;
+
+    // ★ 输出坐标 → destination 像素。缩放（客户端的 scale_percent < 100）在这里体现：
+    //   PointerPosition 是相对**捕获输出**的，而 destination 可能被编码器缩过。
+    const float scale_x = static_cast<float>(destination_description.Width) /
+                          static_cast<float>(content_width);
+    const float scale_y = static_cast<float>(destination_description.Height) /
+                          static_cast<float>(content_height);
+    const float left =
+        (static_cast<float>(frame.PointerPosition.Position.x) - static_cast<float>(cursor_hotspot_x_)) *
+        scale_x;
+    const float top =
+        (static_cast<float>(frame.PointerPosition.Position.y) - static_cast<float>(cursor_hotspot_y_)) *
+        scale_y;
+    const float width = static_cast<float>(cursor_width_) * scale_x;
+    const float height = static_cast<float>(cursor_height_) * scale_y;
+
+    const float view_width = static_cast<float>(destination_description.Width);
+    const float view_height = static_cast<float>(destination_description.Height);
+    // 裁剪空间：x ∈ [-1,1]、y 反过来（D3D 的 NDC 是 y 向上）。
+    const float x0 = (left / view_width) * 2.0f - 1.0f;
+    const float y0 = 1.0f - (top / view_height) * 2.0f;
+    const float x1 = ((left + width) / view_width) * 2.0f - 1.0f;
+    const float y1 = 1.0f - ((top + height) / view_height) * 2.0f;
+    const float vertices[6][4] = {
+        {x0, y0, 0.0f, 0.0f}, {x1, y0, 1.0f, 0.0f}, {x0, y1, 0.0f, 1.0f},
+        {x1, y0, 1.0f, 0.0f}, {x1, y1, 1.0f, 1.0f}, {x0, y1, 0.0f, 1.0f},
+    };
+
+    // RTV 缓存：destination 是编码器的输入纹理，一个会话里通常是同一张 ⇒ 只建一次。
+    if (cursor_render_target_for_ != destination || !cursor_render_target_) {
+        cursor_render_target_.Reset();
+        cursor_render_target_for_ = nullptr;
+        if (FAILED(device_->CreateRenderTargetView(destination, nullptr, &cursor_render_target_))) {
+            return;
+        }
+        cursor_render_target_for_ = destination;
+    }
+
+    const UINT stride = 4 * sizeof(float);
+    const UINT offset = 0;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context_->Map(cursor_vertices_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return;
+    }
+    std::memcpy(mapped.pData, vertices, sizeof(vertices));
+    context_->Unmap(cursor_vertices_.Get(), 0);
+
+    D3D11_VIEWPORT viewport{};
+    viewport.Width = view_width;
+    viewport.Height = view_height;
+    viewport.MaxDepth = 1.0f;
+
+    ID3D11RenderTargetView* targets[1] = {cursor_render_target_.Get()};
+    context_->OMSetRenderTargets(1, targets, nullptr);
+    context_->RSSetViewports(1, &viewport);
+    context_->IASetInputLayout(cursor_input_layout_.Get());
+    context_->IASetVertexBuffers(0, 1, cursor_vertices_.GetAddressOf(), &stride, &offset);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(cursor_vertex_shader_.Get(), nullptr, 0);
+    context_->PSSetShader(cursor_pixel_shader_.Get(), nullptr, 0);
+    context_->PSSetShaderResources(0, 1, cursor_texture_view_.GetAddressOf());
+    context_->PSSetSamplers(0, 1, cursor_sampler_.GetAddressOf());
+    const float blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    context_->OMSetBlendState(cursor_blend_.Get(), blend_factor, 0xffffffffu);
+    context_->Draw(6, 0);
+
+    // ★★ 用完就清。D3D11 的 state 是 **context 级**的，而这些绑定绝不能留给下一次
+    //    acquire 里的 VideoProcessorBlt —— 那个调用有自己的 output view，与一张仍然
+    //    绑着的 RTV 打架不是我们想调试的东西（而且它不会报错，只会行为诡异）。
+    ID3D11RenderTargetView* no_targets[1] = {nullptr};
+    context_->OMSetRenderTargets(1, no_targets, nullptr);
+    context_->OMSetBlendState(nullptr, blend_factor, 0xffffffffu);
+    ID3D11ShaderResourceView* no_resources[1] = {nullptr};
+    context_->PSSetShaderResources(0, 1, no_resources);
+    context_->PSSetShader(nullptr, nullptr, 0);
+    context_->VSSetShader(nullptr, nullptr, 0);
+    context_->IASetInputLayout(nullptr);
 }
 
 } // namespace remoe

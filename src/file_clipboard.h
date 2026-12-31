@@ -15,8 +15,6 @@
 namespace remoe {
 constexpr std::uint32_t kFileClipboardMagic = 0x504C4346; // FCLP, little endian
 constexpr std::uint64_t kMaxClipboardFileSize = 64ull * 1024 * 1024;
-constexpr std::uint64_t kMaxClipboardSessionBytes = 256ull * 1024 * 1024;
-constexpr std::uint32_t kMaxClipboardSessionFiles = 256;
 constexpr std::size_t kClipboardFileChunk = 16 * 1024;
 constexpr std::size_t kClipboardFileQueueLimit = 256 * 1024;
 constexpr auto kClipboardFileActivePoll = std::chrono::milliseconds(2);
@@ -45,6 +43,17 @@ bool write_clipboard_file(const std::filesystem::path& path, const FileClipboard
                           FileClipboardHeader header = {}, HWND owner = nullptr);
 bool clipboard_has_files();
 
+// Use only with a completed FileClipboardTransfer::receive path, never with a user-selected file.
+struct PendingClipboardFile {
+    const std::filesystem::path& path;
+    bool published = false;
+    ~PendingClipboardFile() noexcept {
+        if (published) return;
+        DeleteFileW(path.c_str());
+        try { RemoveDirectoryW(path.parent_path().c_str()); } catch (...) {}
+    }
+};
+
 // Call on one serialized clipboard thread (including receive). Disk usage is
 // bounded to 256 MiB/session; completed cache files survive disconnect for paste.
 class FileClipboardTransfer {
@@ -62,7 +71,6 @@ public:
     bool pump_batch(const std::function<bool(std::span<const std::uint8_t>)>& send,
                     const std::function<std::size_t()>& buffered);
     std::optional<std::filesystem::path> receive(std::span<const std::uint8_t> message);
-    bool receiving() const { return target_.is_open(); }
 private:
     FileClipboardLog log_;
     std::ifstream source_;

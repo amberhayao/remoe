@@ -32,6 +32,11 @@ class RemoteCursorView(context: Context) : View(context) {
         super.onDraw(canvas)
         val scaleX = width / BASE_WIDTH
         val scaleY = height / BASE_HEIGHT
+        // ★ 0.7.33: 线宽跟着尺寸走。这个 View 的**大小**由 layoutParams 决定（见
+        //   MainActivity 里的光标大小比例），路径已经按 width/height 缩放，但描边原来写死
+        //   成 density*2.5 —— 于是把光标放大到 200% 之后，轮廓还是原来那么细，看起来像
+        //   一个"变大了但变糊了"的光标。按同一个比例缩放，形状才整体成立。
+        strokePaint.strokeWidth = density * 2.5f * minOf(scaleX, scaleY)
         cursor.reset()
         cursor.moveTo(3f * scaleX, 2f * scaleY)
         cursor.lineTo(3f * scaleX, 38f * scaleY)
@@ -45,7 +50,8 @@ class RemoteCursorView(context: Context) : View(context) {
         canvas.drawPath(cursor, strokePaint)
     }
 
-    private companion object {
+    companion object {
+        /** 设计尺寸（dp）。MainActivity 按"虚拟光标大小"比例缩放这两个值（见 applyRemoteCursorSize）。 */
         const val BASE_WIDTH = 38f
         const val BASE_HEIGHT = 52f
     }
