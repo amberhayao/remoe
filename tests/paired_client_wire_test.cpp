@@ -17,7 +17,7 @@ constexpr std::string_view kMedia = "m=application 9 UDP/DTLS/SCTP webrtc-datach
 constexpr std::string_view kComplete = "v=0\r\na=x-remoe-paired:12\r\n"
     "a=x-remoe-file:FCLP\r\na=x-remoe-adaptation:1\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
 constexpr auto kOriginalFlags = proto::kClientClipboardText | proto::kClientLowLatencyVideo |
-                                proto::kClientCodecSelection;
+                                proto::kClientCodecSelection | proto::kClientDisplayModes;
 
 void expect(bool pass, const char* message) {
     if (pass) return;
@@ -52,6 +52,7 @@ void check_selection(std::string_view sdp, bool files, bool weak, proto::VideoRa
     auto expected = config;
     expected.version = extensions ? host::kPairedVersion : host::kLegacyVersion;
     expected.flags |= extensions;
+    if (sdp == kMedia) expected.flags = proto::kClientClipboardText | proto::kClientLowLatencyVideo;
     if (extensions & host::kClientWeakNetwork) expected.flags &= ~proto::kClientLowLatencyVideo;
     expect(session.send_config(config) && config_bytes(config) == config_bytes(expected),
            "only negotiated weak mode replaces low latency with paced RTP");

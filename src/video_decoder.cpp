@@ -57,11 +57,9 @@ std::unique_ptr<VideoDecoder> make_mf_decoder(VideoCodec codec, ID3D11Device* de
 //
 // 2. ★ Media Foundation second — and this ordering is a MEASUREMENT, not a preference. On the
 //    Intel-only target machine (i3-9100 / UHD 630) oneVPL turned out to be a FALSE POSITIVE:
-//      * probing uses a bare D3D11 device, so MFXVideoCORE_SetHandle(D3D11) returns -16, oneVPL
-//        is skipped, and Media Foundation answers the capability question correctly;
-//      * the real session uses video_window's device, which is created WITH
-//        D3D11_CREATE_DEVICE_VIDEO_SUPPORT — where the very same SetHandle SUCCEEDS. oneVPL was
-//        therefore selected, and only then failed at MFXVideoDECODE_Init with -15.
+//    With D3D11 video support, SetHandle succeeded but MFXVideoDECODE_Init failed with -15.
+//    Probing and playback now use the same device configuration. Initialization can still
+//    fail for a particular stream, so retain the working Media Foundation path first.
 //    A backend that constructs successfully and decodes nothing must never sit ahead of one
 //    that works. "Reported usable, dies on the first frame" is the worst possible priority.
 //    MF is also the only backend that adapts per machine: whichever decoder MFTs the system has

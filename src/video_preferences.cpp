@@ -11,6 +11,7 @@ namespace remoe {
 namespace {
 constexpr std::uint32_t kMagic = 0x31565052; // RPV1
 constexpr std::uint32_t kVersion = 1;
+constexpr std::uint32_t kLegacyMagic = 0x31515652; // RVQ1
 using Record = std::array<unsigned char, 36>;
 std::atomic_uint64_t temporary_sequence{0};
 struct File {
@@ -25,9 +26,9 @@ std::uint32_t read_u32(const Record& bytes, std::size_t offset) {
     for(int i=0;i<4;++i) value |= std::uint32_t(bytes[offset+i])<<(8*i);
     return value;
 }
-std::uint32_t checksum(const Record& bytes) {
+std::uint32_t checksum(const Record& bytes, std::size_t length = 32) {
     std::uint32_t hash=2166136261u;
-    for(std::size_t i=0;i<32;++i) { hash ^= bytes[i]; hash *= 16777619u; }
+    for(std::size_t i=0;i<length;++i) { hash ^= bytes[i]; hash *= 16777619u; }
     return hash;
 }
 }
@@ -45,23 +46,37 @@ std::filesystem::path video_preferences_path() {
     CoTaskMemFree(raw);
     return result;
 }
-VideoPreferences load_video_preferences(const std::filesystem::path& path) noexcept {
+namespace {
+VideoPreferences read_preferences(const std::filesystem::path& path, bool legacy) noexcept {
     try {
         File file{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
         if (file.handle==INVALID_HANDLE_VALUE) return {};
         LARGE_INTEGER length{};
-        if (!GetFileSizeEx(file.handle,&length) || length.QuadPart!=sizeof(Record)) return {};
+        if (!GetFileSizeEx(file.handle,&length) ||
+            (length.QuadPart!=sizeof(Record) && !(legacy && length.QuadPart==32))) return {};
         Record bytes{};
-        constexpr auto size = static_cast<DWORD>(sizeof(Record));
+        const auto size = static_cast<DWORD>(length.QuadPart);
         DWORD read=0;
         if (!ReadFile(file.handle,bytes.data(),size,&read,nullptr) || read!=size) return {};
-        if (read_u32(bytes,0)!=kMagic || read_u32(bytes,4)!=kVersion ||
-            read_u32(bytes,32)!=checksum(bytes) || read_u32(bytes,20)>1) return {};
+        const auto version = legacy ? (size == 32 ? 1u : 2u) : kVersion;
+        if (read_u32(bytes,0)!=(legacy ? kLegacyMagic : kMagic) || read_u32(bytes,4)!=version ||
+            read_u32(bytes,size-4)!=checksum(bytes,size-4) || read_u32(bytes,20)>1) return {};
         VideoPreferences result{read_u32(bytes,8),read_u32(bytes,12),read_u32(bytes,16),
-                                read_u32(bytes,20)!=0,read_u32(bytes,24),read_u32(bytes,28)};
+                                read_u32(bytes,20)!=0,read_u32(bytes,24),
+                                size == 32 ? VideoPreferences{}.audio_bitrate_kbps : read_u32(bytes,28)};
         return valid_video_preferences(result) ? result : VideoPreferences{};
     } catch (...) { return {}; }
+}
+} // namespace
+VideoPreferences load_video_preferences(const std::filesystem::path& path) noexcept {
+    return read_preferences(path, false);
+}
+VideoPreferences load_video_preferences(const std::filesystem::path& path,
+                                        const std::filesystem::path& legacy_path) noexcept {
+    std::error_code error;
+    if (!std::filesystem::exists(path, error) && !error) return read_preferences(legacy_path, true);
+    return load_video_preferences(path);
 }
 bool save_video_preferences(const std::filesystem::path& path, const VideoPreferences& value) noexcept {
     if (!valid_video_preferences(value)) return false;
@@ -90,7 +105,11 @@ bool save_video_preferences(const std::filesystem::path& path, const VideoPrefer
     } catch (...) { return false; }
 }
 VideoPreferences load_video_preferences() noexcept {
-    try { return load_video_preferences(video_preferences_path()); } catch (...) { return {}; }
+    try {
+        const auto path = video_preferences_path();
+        const auto legacy = path.parent_path().parent_path() / L"remoe" / path.filename();
+        return load_video_preferences(path, legacy);
+    } catch (...) { return {}; }
 }
 bool save_video_preferences(const VideoPreferences& settings) noexcept {
     try { return save_video_preferences(video_preferences_path(),settings); } catch (...) { return false; }

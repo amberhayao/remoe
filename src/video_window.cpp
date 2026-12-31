@@ -133,7 +133,8 @@ VideoWindow::~VideoWindow() {
     if (window_ && IsWindow(window_)) DestroyWindow(window_);
 }
 
-void VideoWindow::create_device_and_swapchain(std::uint32_t width, std::uint32_t height) {
+Microsoft::WRL::ComPtr<ID3D11Device> VideoWindow::create_render_device(
+    Microsoft::WRL::ComPtr<IDXGIFactory2>* factory_out) {
     Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
     check_hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
     // ★ Intel first (identical behaviour on an Intel machine), otherwise the system default.
@@ -145,17 +146,26 @@ void VideoWindow::create_device_and_swapchain(std::uint32_t width, std::uint32_t
         D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
         D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
     };
-    D3D_FEATURE_LEVEL selected{};
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
     check_hr(D3D11CreateDevice(adapter.Get(),
                                adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
                                nullptr,
                                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                                levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-                               &device_, &selected, &context_),
+                               &device, nullptr, &context),
              adapter ? "D3D11CreateDevice(Intel)" : "D3D11CreateDevice(default adapter)");
 
     Microsoft::WRL::ComPtr<ID3D10Multithread> multithread;
-    if (SUCCEEDED(context_.As(&multithread))) multithread->SetMultithreadProtected(TRUE);
+    if (SUCCEEDED(context.As(&multithread))) multithread->SetMultithreadProtected(TRUE);
+    if (factory_out) *factory_out = std::move(factory);
+    return device;
+}
+
+void VideoWindow::create_device_and_swapchain(std::uint32_t width, std::uint32_t height) {
+    Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
+    device_ = create_render_device(&factory);
+    device_->GetImmediateContext(&context_);
     check_hr(device_.As(&video_device_), "Query ID3D11VideoDevice");
     check_hr(context_.As(&video_context_), "Query ID3D11VideoContext");
 

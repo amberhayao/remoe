@@ -1,4 +1,5 @@
 #include "direct_connection.h"
+#include "client_session_error.h"
 #include <Windows.h>
 #include <bcrypt.h>
 #include <array>
@@ -134,6 +135,15 @@ int main() {
         std::vector<std::unique_ptr<WebRtcTransport>> retired;
         test_session(*listener, port, key, true, retired);
         test_session(*listener, port, key, false, retired);
+        // A listening socket with no responder gets past TCP but cannot finish TLS.
+        bool tls_timeout = false;
+        try {
+            (void)remoe::connect_direct(kLoopback, port, key, {}, 500ms, {WebRtcTransport::VideoCodec::Av1});
+        } catch (const remoe::ClientSessionError& error) {
+            tls_timeout = error.stage == remoe::ClientSessionError::Tls &&
+                std::string_view(error.what()).find(key) == std::string_view::npos;
+        }
+        require(tls_timeout, "TLS timeout must be distinguished from TCP and video failures");
         std::cout << "Direct loopback: authenticated bootstrap, codec selection, bidirectional data, close and reconnect passed\n";
         return 0;
     } catch (const std::exception& error) {

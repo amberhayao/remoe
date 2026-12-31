@@ -2,13 +2,14 @@
 
 #include "account_client.h"
 #include "client_identity.h"
+#include "client_session_error.h"
 #include "resource.h"
 #include "video_decoder.h"
 #include "video_preferences.h"
+#include "video_window.h"
 
 #include <windows.h>
 #include <shellapi.h>
-#include <wrl/client.h>
 
 #include <array>
 #include <chrono>
@@ -216,13 +217,7 @@ private:
         // the whole process with it, and the visible symptom was exactly "double-click, a
         // process appears for a moment, then nothing".
         try {
-            Microsoft::WRL::ComPtr<ID3D11Device> device;
-            Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
-            D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-            const HRESULT created = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                                      0, nullptr, 0, D3D11_SDK_VERSION, &device,
-                                                      &level, &context);
-            if (FAILED(created)) return;
+            const auto device = VideoWindow::create_render_device();
             local_codecs_ = probe_video_decoders(device.Get());
         } catch (...) {
             // Leave local_codecs_ empty: nothing is annotated and nothing is blocked.
@@ -409,8 +404,9 @@ private:
             const VideoCodec codecs[] = {VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264};
             for (int index = 0; index < 4; ++index) {
                 std::wstring label = labels[index];
-                if (index > 0 && !local_codecs_.empty()) {
-                    label += local_can_decode(codecs[index - 1]) ? L" · 本机可解" : L" · 本机不能解";
+                if (!local_codecs_.empty()) {
+                    if (index == 0) label = L"自动（本机可解 " + widen(local_decodable_list()) + L"）";
+                    else label += local_can_decode(codecs[index - 1]) ? L" · 本机可解" : L" · 未检测到解码器";
                 }
                 SendMessageW(codec_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
             }
@@ -476,6 +472,10 @@ private:
             SendMessageW(direct_key_, EM_EMPTYUNDOBUFFER, 0, 0);
             SendMessageW(remember_direct_, BM_SETCHECK, BST_CHECKED, 0);
             saved_direct_key_loaded_ = true;
+            if (!identity_) {
+                SendMessageW(direct_mode_check_, BM_SETCHECK, BST_CHECKED, 0);
+                change_connection_mode();
+            }
         }
 #endif
         update_empty_hint();
@@ -763,12 +763,12 @@ private:
                 // mismatch but is really a missing pair of braces.
                 // (Same family as the SDK traps in 技术实现-当前落地 §13.2.)
                 const std::string name{codec_name(codec_values[codec_index - 1])};
-                const std::wstring title = L"编解码选择 · 本机不能解 " + widen(name);
+                const std::wstring title = L"未检测到 " + widen(name) + L" 解码器";
                 const std::string message =
-                    "这台机器没有 " + name + " 解码器，选它连上后会解不出画面。\n\n"
+                    "本机未检测到可用的 " + name + " 解码器，继续连接可能无法显示画面。\n\n"
                     "本机可解码：" + local_decodable_list() + "\n"
                     "（主机能编哪些要连上之后才知道；「自动」会在两者之间挑最优的。）\n\n"
-                    "「是」= 改为「自动（主机选最优）」并连接\n"
+                    "「是」= 改为自动选择并连接\n"
                     "「否」= 仍然按 " + name + " 连接\n"
                     "「取消」= 不连接";
                 const int answer = MessageBoxW(window_, widen(message).c_str(), title.c_str(),
@@ -781,7 +781,7 @@ private:
                     selection.codec = "auto";
                     // Keep the control in step with what will actually be used.
                     SendMessageW(codec_, CB_SETCURSEL, 0, 0);
-                    set_status("已改为「自动（主机选最优）」。");
+                    set_status("已改为自动选择编码。");
                 }
             }
         } catch (const std::exception& error) {
@@ -894,9 +894,12 @@ private:
                         callback(selection);
                         selection.direct_target.reset();
                         return std::string{};
+                    } catch (const ClientSessionError& error) {
+                        selection.direct_target.reset();
+                        return std::string(error.what());
                     } catch (...) {
                         selection.direct_target.reset();
-                        return std::string("认证直连失败。请检查地址、端口、密钥及两端版本后重试。");
+                        return std::string("直连会话异常结束，请查看本机客户端日志。");
                     }
                 }
 #endif

@@ -1263,6 +1263,10 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
             if (configuration.video_direction == VideoDirection::ReceiveOnly) {
                 rtc::Description::Video media(
                     "video", rtc::Description::Direction::RecvOnly);
+                // Older native hosts only negotiate RTP codecs when this marker
+                // is present. Otherwise they assume their fixed codec (often AV1).
+                if (!configuration.enable_video_data_channel)
+                    media.addAttribute("x-remoe-video-codecs:1");
                 // ★ Declare EVERY codec this client is willing to decode — not just the first.
                 // The offer is what the answerer picks from (`pick_video_codec`), so putting only
                 // `front()` on the wire leaves the host nothing to choose and it always sends that

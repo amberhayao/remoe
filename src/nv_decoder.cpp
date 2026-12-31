@@ -49,8 +49,11 @@ simplelogger::Logger* logger = nullptr;
 #include <cstring>
 #include <string>
 #include <vector>
+#endif // REMOE_HAS_NVDECODER
 
 namespace remoe {
+
+#if defined(REMOE_HAS_NVDECODER)
 namespace {
 
 // ★ switch over every enumerator, no `default`: adding a codec has to be a compile-time

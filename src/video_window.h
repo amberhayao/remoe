@@ -25,6 +25,9 @@ public:
     VideoWindow(const VideoWindow&) = delete;
     VideoWindow& operator=(const VideoWindow&) = delete;
 
+    // Decoder probes must use the same adapter and video support as playback.
+    static Microsoft::WRL::ComPtr<ID3D11Device> create_render_device(
+        Microsoft::WRL::ComPtr<IDXGIFactory2>* factory_out = nullptr);
     [[nodiscard]] ID3D11Device* device() const noexcept { return device_.Get(); }
     [[nodiscard]] bool running() const noexcept { return running_; }
     [[nodiscard]] const std::atomic_bool* running_flag() const noexcept { return &running_; }

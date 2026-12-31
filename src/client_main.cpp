@@ -1,6 +1,7 @@
 #include "adaptive_resolution.h"
 #include "client_input_sender.h"
 #include "client_options.h"
+#include "client_session_error.h"
 #include "clipboard.h"
 #include "file_download.h"
 #include "file_clipboard.h"
@@ -53,6 +54,8 @@
 #include <vector>
 
 namespace {
+
+using remoe::ClientSessionError;
 
 class ClientDiagnosticLog {
 public:
@@ -501,8 +504,7 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
         ", quality=" + std::to_string(options.quality) +
         ", bitrate_mbps=" + std::to_string(options.bitrate_mbps));
     auto request = remoe::make_client_config(options);
-    // Preserve the local protocol's original flags; the author's clipboard-file
-    // bit overlaps a different local capability and is negotiated separately.
+    // ClientControl clears this bit for hosts without the paired SDP marker.
     request.flags |= remoe::protocol::kClientCodecSelection;
 
     struct ClientSessionState {
@@ -935,15 +937,14 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
         static const std::uint32_t cached_probe_mask = [] {
             std::uint32_t mask = 0;
             Microsoft::WRL::ComPtr<ID3D11Device> probe_device;
-            Microsoft::WRL::ComPtr<ID3D11DeviceContext> probe_context;
-            D3D_FEATURE_LEVEL probe_level{};
-            if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr,
-                                            0, D3D11_SDK_VERSION, &probe_device, &probe_level,
-                                            &probe_context))) {
-                for (const auto& support : remoe::probe_video_decoders(probe_device.Get())) {
-                    if (!support.available()) continue;
-                    mask |= remoe::protocol::codec_bit(remoe::codec_wire_value(support.codec));
-                }
+            try {
+                probe_device = remoe::VideoWindow::create_render_device();
+            } catch (const std::runtime_error&) {
+                throw ClientSessionError(ClientSessionError::Graphics);
+            }
+            for (const auto& support : remoe::probe_video_decoders(probe_device.Get())) {
+                if (!support.available()) continue;
+                mask |= remoe::protocol::codec_bit(remoe::codec_wire_value(support.codec));
             }
             return mask;
         }();
@@ -973,15 +974,8 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
         throw std::runtime_error("unknown codec choice: " + forced_codec +
                                  " (use auto, av1, h265 or h264)");
     }
-    // ★★ HARD GUARD: this list must never be empty.
-    //
-    // An empty list means "no video m-line at all" to the transport — it declares nothing, the
-    // host opens no track, and the session dies with "closed before the stream header". The SAME
-    // emptiness also makes the codec mask below evaluate to 0, which the host reports as
-    // "client offers (none)" and closes the session for. One emptiness, two symptoms, and
-    // neither of them points at the option parsing that produced it.
     if (decodable_video_codecs.empty()) {
-        decodable_video_codecs = {VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264};
+        throw ClientSessionError(ClientSessionError::NoDecoder);
     }
     // ★★ Compute the codec mask HERE, before the list is handed to the transport.
     //
@@ -996,6 +990,7 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
     for (const auto codec : decodable_video_codecs) {
         decodable_mask |= remoe::protocol::codec_bit(remoe::codec_wire_value(codec));
     }
+    diagnostic_log().write("Video offer: " + std::string(remoe::protocol::codec_mask_summary(decodable_mask)));
     const auto connect = [&](std::chrono::milliseconds timeout) {
         return remoe::connect_client_transport(options, std::move(control_callbacks), timeout,
                                                std::move(decodable_video_codecs));
@@ -1017,14 +1012,19 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
     } else {
         try {
             control_channel = connect(std::chrono::seconds(15));
+        } catch (const ClientSessionError& error) {
+            if (error.stage == ClientSessionError::Negotiation && automatic &&
+                !(decodable_mask & remoe::protocol::kCodecBitAv1))
+                throw ClientSessionError(ClientSessionError::NegotiationWithoutAv1);
+            throw;
         } catch (...) {
             if (!direct) throw;
-            throw std::runtime_error("Authenticated direct connection setup failed");
+            throw std::runtime_error("Direct session setup failed");
         }
     }
     if (!state->wire.send_config(request)) {
         if (resuming) return 0;
-        throw std::runtime_error("Invalid control negotiation");
+        throw ClientSessionError(ClientSessionError::Control);
     }
     const bool files_enabled = (request.flags & remoe::paired_wire::kClientFile) != 0;
     if (!files_enabled && options.files)
@@ -1036,46 +1036,17 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
     if (!control_channel->send_binary(std::span<const std::uint8_t>(
             reinterpret_cast<const std::uint8_t*>(&request), sizeof(request)))) {
         if (resuming) return 0;
-        throw std::runtime_error("failed to send the WebRTC stream request");
+        throw ClientSessionError(ClientSessionError::Control);
     }
 
-    // ★ The REPORT still goes out immediately after ClientConfig, which is the only window the
-    // host waits in (a bounded 500 ms before it builds this session's encoder) — that timing is
-    // unchanged. What moved is only the *probe*: it now runs before the offer is built (see
-    // above), so no time is wasted here and the report cannot disagree with the offer.
-    if (decodable_mask == 0) {
-        // Reachable only when the probe found nothing: reporting "nothing" makes the host see an
-        // empty intersection and refuse the session outright, so name AV1 and let the decoder
-        // error explain itself.
-        decodable_mask = remoe::protocol::kCodecBitAv1;
-    }
-    if (!options.codec.empty() && options.codec != "auto") {
-        // A forced choice is a SINGLE bit, which the host reads as "I insist on exactly this one".
-        // ★★ It is already computed above, from the list that built the offer. Recomputing it
-        // HERE was the bug: by now `decodable_video_codecs` has been moved into the transport and
-        // is empty, so the mask silently collapsed to 0 and then to the AV1 fallback — which is
-        // why an explicit H265 choice reported AV1 while the offer correctly said H265.
-        // Nothing to do here any more; kept as a comment so the trap is not re-introduced.
-    }
-    // ★★ And the mask must never go out as 0 either — the host reads an empty intersection as
-    // "no shared codec" and closes the session ("client offers (none)"). Derived from the same
-    // list as the offer, so the two can no longer disagree.
-    if (decodable_mask == 0) {
-        for (const auto codec : decodable_video_codecs) {
-            decodable_mask |= remoe::protocol::codec_bit(remoe::codec_wire_value(codec));
-        }
-        if (decodable_mask == 0) decodable_mask = remoe::protocol::kCodecBitAv1;
-    }
-    diagnostic_log().write("Reported decodable codecs: mask=" + std::to_string(decodable_mask) +
-                           " (" + std::string(remoe::protocol::codec_mask_summary(decodable_mask)) +
-                           "), forced=" + (options.codec.empty() ? "no" : options.codec));
-    {
+    // Older hosts use this flag for file clipboard and do not accept codec reports.
+    if (request.flags & remoe::protocol::kClientCodecSelection) {
         remoe::protocol::InputEvent report;
         report.type = remoe::protocol::InputType::ReportVideoCodecs;
         report.value1 = static_cast<std::int32_t>(decodable_mask);
         if (!send_packet(*control_channel, state->wire, report)) {
             if (resuming) return 0;
-            throw std::runtime_error("failed to report the decodable video codecs");
+            throw ClientSessionError(ClientSessionError::Control);
         }
     }
 
@@ -1098,19 +1069,27 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
             }
             if (state->closed && state->error.empty()) return 0;
         } else if (!state->changed.wait_for(lock, std::chrono::seconds(weak_network ? 20 : 15), header_or_closed)) {
+            if (direct) throw ClientSessionError(ClientSessionError::StreamHeader);
             throw std::runtime_error(weak_network
                 ? "Weak network: no stream header. Host RTP/CBR unavailable; reconnect in low-latency mode."
                 : "host never announced a video stream within 15s");
         }
+        if (direct && !state->error.empty()) throw ClientSessionError(ClientSessionError::Control);
         if (!state->error.empty()) throw std::runtime_error(state->error);
         if (!state->stream_header) {
+            if (direct) throw ClientSessionError(ClientSessionError::StreamHeader);
             throw std::runtime_error(weak_network
                 ? "Weak network: no stream header. Host RTP/CBR unavailable; reconnect in low-latency mode."
                 : "WebRTC connection closed before the stream header");
         }
         stream_header = *state->stream_header;
     }
-    validate_stream_header(stream_header);
+    try {
+        validate_stream_header(stream_header);
+    } catch (const std::runtime_error&) {
+        if (direct) throw ClientSessionError(ClientSessionError::StreamHeader);
+        throw;
+    }
     // ★ The stream header is the authority on what to decode, and it carries the codec the
     // negotiation actually settled on. validate_stream_header() accepts every codec this build
     // knows (AV1 / H265 / H264); it used to hard-code AV1 and reject the other two, which is
@@ -1127,6 +1106,7 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
         stream_header.bitrate_bps != request.bitrate_bps ||
         stream_header.rate_control != request.rate_control ||
         stream_header.quality != request.quality) {
+        if (direct) throw ClientSessionError(ClientSessionError::StreamSettings);
         throw std::runtime_error(weak_network
             ? "Host did not honor the requested RTP/CBR settings; reconnect in low-latency mode."
             : "host did not honor the requested video parameters");
@@ -1154,7 +1134,12 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
         return false;
     });
     if (!playback) {
-        playback = std::make_unique<remoe::VideoWindow>(stream_header.width, stream_header.height, weak_network);
+        try {
+            playback = std::make_unique<remoe::VideoWindow>(stream_header.width, stream_header.height, weak_network);
+        } catch (const std::runtime_error&) {
+            if (direct) throw ClientSessionError(ClientSessionError::Graphics);
+            throw;
+        }
     }
     auto& window = *playback;
     switch (*decoder_codec) {
@@ -1324,7 +1309,17 @@ int run_session(const remoe::ClientOptions& options, std::unique_ptr<remoe::Vide
         std::lock_guard lock(state->mutex);
         if (!state->error.empty()) throw std::runtime_error(state->error);
     }
-    pipeline.rethrow_if_failed();
+    try {
+        pipeline.rethrow_if_failed();
+    } catch (...) {
+        if (!direct) throw;
+        switch (*decoder_codec) {
+        case remoe::VideoCodec::Av1: throw ClientSessionError(ClientSessionError::Av1Playback);
+        case remoe::VideoCodec::H265: throw ClientSessionError(ClientSessionError::H265Playback);
+        case remoe::VideoCodec::H264: throw ClientSessionError(ClientSessionError::H264Playback);
+        }
+        throw;
+    }
     return result;
 }
 
@@ -1338,7 +1333,7 @@ int run(remoe::ClientOptions& options) {
     unsigned attempts = 0;
     while (!options.direct_host.empty() && playback && playback->reconnect_requested()) {
         if (attempts == 6) {
-            throw std::runtime_error("Direct connection interrupted. Could not reconnect to the Host.");
+            throw ClientSessionError(ClientSessionError::Interrupted);
         }
         if (!playback->wait_for_reconnect(attempts == 0 ? 500 : 1000)) return 0;
         diagnostic_log().write("Direct reconnect attempt " + std::to_string(++attempts));
@@ -1378,16 +1373,13 @@ int run_decoder_probe() {
 
     diagnostic_log().write("Decoder probe: creating a D3D11 device");
     Microsoft::WRL::ComPtr<ID3D11Device> device;
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
-    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-    const HRESULT created = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-                                              nullptr, 0, D3D11_SDK_VERSION, &device, &level,
-                                              &context);
-    diagnostic_log().write("Decoder probe: D3D11CreateDevice returned " + std::to_string(created));
     std::string report = "remoe client - decoders\r\n\r\n";
-    if (FAILED(created)) {
-        report += "no D3D11 device could be created, HRESULT " + std::to_string(created);
-    } else {
+    try {
+        device = remoe::VideoWindow::create_render_device();
+    } catch (const std::exception& error) {
+        report += error.what();
+    }
+    if (device) {
         Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
         Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
         if (SUCCEEDED(device.As(&dxgi_device)) && SUCCEEDED(dxgi_device->GetAdapter(&adapter))) {

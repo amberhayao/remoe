@@ -13,13 +13,14 @@ struct VideoPreferences {
     bool operator==(const VideoPreferences&) const = default;
 };
 bool valid_video_preferences(const VideoPreferences& settings) noexcept;
-// Paired launcher storage only; never reads the original launcher settings.
-// Missing/corrupt/unreadable data
-// returns defaults. Optional settings errors must not prevent connecting.
+// Only write the paired store. If absent, read the original settings as a fallback.
+// Invalid settings must not prevent connecting.
 std::filesystem::path video_preferences_path();
 VideoPreferences load_video_preferences() noexcept;
 bool save_video_preferences(const VideoPreferences& settings) noexcept;
 // Explicit paths allow real filesystem tests without touching user settings.
 VideoPreferences load_video_preferences(const std::filesystem::path& path) noexcept;
+VideoPreferences load_video_preferences(const std::filesystem::path& path,
+                                        const std::filesystem::path& legacy_path) noexcept;
 bool save_video_preferences(const std::filesystem::path& path, const VideoPreferences& settings) noexcept;
 } // namespace remoe

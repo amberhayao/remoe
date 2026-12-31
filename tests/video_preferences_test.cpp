@@ -62,6 +62,40 @@ int wmain(int argc, wchar_t** argv) {
             bytes.assign(std::istreambuf_iterator<char>(in), {});
         }
         require(bytes.size() == 36, "Unexpected settings record size");
+        const auto original = scratch.path / L"original.bin";
+        const auto paired = scratch.path / L"paired.bin";
+        auto legacy = bytes;
+        legacy[0] = 'R'; legacy[1] = 'V'; legacy[2] = 'Q'; legacy[3] = '1';
+        auto write_legacy = [&](char version) {
+            legacy[4] = version;
+            const auto length = legacy.size() - 4;
+            std::uint32_t hash = 2166136261u;
+            for (std::size_t i = 0; i < length; ++i)
+                hash = (hash ^ static_cast<unsigned char>(legacy[i])) * 16777619u;
+            for (int i = 0; i < 4; ++i) legacy[length+i] = static_cast<char>(hash >> (8*i));
+            write_bytes(original, legacy);
+        };
+        write_legacy(2);
+        require(remoe::load_video_preferences(paired, original) == quality && !fs::exists(paired),
+                "Missing paired store did not inherit original settings read-only");
+        legacy[8] ^= 1;
+        write_bytes(original, legacy);
+        require(remoe::load_video_preferences(paired, original) == VideoPreferences{},
+                "Corrupt original settings accepted");
+        legacy[8] ^= 1;
+        legacy.resize(32);
+        write_legacy(1);
+        auto v1 = quality;
+        v1.audio_bitrate_kbps = 96;
+        require(remoe::load_video_preferences(paired, original) == v1, "Original v1 settings lost");
+        require(remoe::save_video_preferences(paired, cbr) &&
+                remoe::load_video_preferences(paired, original) == cbr, "New settings did not take precedence");
+        write_bytes(paired, {});
+        require(remoe::load_video_preferences(paired, original) == VideoPreferences{},
+                "Corrupt paired store unexpectedly reverted to original settings");
+        fs::remove(paired);
+        require(remoe::load_video_preferences(paired, original) == v1, "Original store was overwritten");
+
         auto altered = bytes;
         altered[8] ^= 1;
         write_bytes(file, altered);

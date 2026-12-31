@@ -93,6 +93,7 @@ public:
         if (type != "answer") return false;
         const auto offers = answer_capabilities(type, sdp);
         std::uint32_t selected = kAnswerLocked;
+        if (offers.paired) selected |= kPairedAnswer;
         if (request_files && offers.files) selected |= paired_wire::kClientFile;
         if (request_weak_network && offers.adaptation) selected |= paired_wire::kClientWeakNetwork;
         std::uint32_t empty = 0;
@@ -106,12 +107,16 @@ public:
         if (answer == 0 || config.magic != protocol::kClientConfigMagic ||
             config.version != paired_wire::kLegacyVersion || config.header_size != sizeof(config) ||
             (config.flags & ~paired_wire::kLegacyClientFlags) != 0) return false;
-        auto extensions = answer & ~kAnswerLocked;
+        auto extensions = answer & ~(kAnswerLocked | kPairedAnswer);
         if (config.rate_control != protocol::VideoRateControl::Cbr) {
             extensions &= ~paired_wire::kClientWeakNetwork;
         }
         const auto version = extensions == 0 ? paired_wire::kLegacyVersion : paired_wire::kPairedVersion;
         auto flags = config.flags | extensions;
+        // Unmarked v11 hosts may interpret bits 4/5 as text input and file
+        // clipboard permissions. Only use the common flags with those hosts.
+        if (!(answer & kPairedAnswer))
+            flags &= ~(protocol::kClientDisplayModes | protocol::kClientCodecSelection);
         // The host runs its weak-network controller on paced RTP, not the low-latency channel.
         if (extensions & paired_wire::kClientWeakNetwork) flags &= ~protocol::kClientLowLatencyVideo;
         std::uint64_t empty = 0;
@@ -159,6 +164,7 @@ private:
     }
 
     static constexpr std::uint32_t kAnswerLocked = 1u;
+    static constexpr std::uint32_t kPairedAnswer = 2u;
     std::atomic<std::uint32_t> answer_{0};
     std::atomic<std::uint64_t> negotiated_{0};
 };

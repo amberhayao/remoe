@@ -1,5 +1,6 @@
 #include "tcp_server.h"
 #include "direct_connection.h"
+#include "client_session_error.h"
 #include "webrtc_tcp_bootstrap.h"
 #include <WS2tcpip.h>
 #include <Windows.h>
@@ -118,7 +119,7 @@ public:
         addrinfo* raw = nullptr;
         const int resolved = getaddrinfo(address.c_str(), std::to_string(port).c_str(), &hints, &raw);
         if (resolved != 0) {
-            throw std::runtime_error("Direct DNS/address resolution failed, WSA error " + std::to_string(resolved));
+            throw ClientSessionError(ClientSessionError::Dns);
         }
         std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(raw, freeaddrinfo);
         std::size_t remaining_addresses = 0;
@@ -160,7 +161,7 @@ public:
             closesocket(socket_);
             socket_ = INVALID_SOCKET;
         }
-        throw std::runtime_error("Direct TCP connection failed for resolved IPs (check port/firewall), WSA error " + std::to_string(last_error));
+        throw ClientSessionError(last_error == WSAETIMEDOUT ? ClientSessionError::TcpTimeout : ClientSessionError::Tcp);
     }
     // If TCP uses loopback, constrain ICE to the same local loopback IP.
     // Other direct sessions retain the normal interface selection.
@@ -413,10 +414,18 @@ std::unique_ptr<WebRtcTransport> connect_direct(
     const auto max_timeout = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now);
     const auto deadline = now + (std::min)(timeout, max_timeout);
     stream->connect_address(address, port, deadline);
-    stream->handshake(false, key, deadline);
+    try {
+        stream->handshake(false, key, deadline);
+    } catch (const std::runtime_error&) {
+        throw ClientSessionError(ClientSessionError::Tls);
+    }
     const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
-    if (remaining <= 0ms) throw std::runtime_error("Direct connection timed out");
-    return establish_direct_session(stream, WebRtcTransport::Role::Offerer,
-        std::move(callbacks), remaining, std::move(codecs));
+    if (remaining <= 0ms) throw ClientSessionError(ClientSessionError::Negotiation);
+    try {
+        return establish_direct_session(stream, WebRtcTransport::Role::Offerer,
+            std::move(callbacks), remaining, std::move(codecs));
+    } catch (const std::exception&) {
+        throw ClientSessionError(ClientSessionError::Negotiation);
+    }
 }
 } // namespace remoe
