@@ -30,7 +30,6 @@ import top.ozaoza.remoe.protocol.ClipboardText
 import top.ozaoza.remoe.protocol.ProtocolException
 import top.ozaoza.remoe.protocol.InputEventCodec
 import top.ozaoza.remoe.protocol.TextInputCodec
-import top.ozaoza.remoe.protocol.UnlockCredentialCodec
 import top.ozaoza.remoe.protocol.RemoteUnlockStateCodec
 import top.ozaoza.remoe.protocol.InputType
 import top.ozaoza.remoe.protocol.Protocol
@@ -108,17 +107,6 @@ class RtcSession(
         fun onClipboardHistory(history: ClipboardHistory)
         /** This session's CLIP text or availability changed; independent of the Host's history. */
         fun onClipboardChanged() = Unit
-        /**
-         * How a remote unlock attempt is going (Host 0.8.21+).
-         *
-         * ★ The video keeps flowing while this runs: the Host's own session is being taken over by
-         *   RDP and handed back to the console, so the connection survives. The client must show
-         *   progress rather than treat the momentary freeze as a dead link and reconnect.
-         */
-        fun onRemoteUnlockState(
-            state: top.ozaoza.remoe.protocol.RemoteUnlockState,
-            detail: top.ozaoza.remoe.protocol.RemoteUnlockDetail,
-        )
         fun onPerformanceStats(stats: RtcPerformanceStats)
         fun onDiagnostics(summary: String)
         fun onError(message: String)
@@ -220,15 +208,6 @@ class RtcSession(
      */
     private var hostSupportsClipboardHistory = false
 
-    /**
-     * Whether this Host can unlock the PC itself (0.8.21 or newer).
-     *
-     * ★★ Load-bearing, same as the three flags above: an older Host **ends the session** over an
-     * unrecognised input type, so neither [sendRequestRemoteUnlock] nor [sendUnlockCredential] may
-     * go out until the DisplayModes report proves support. Never cleared once seen.
-     */
-    private var hostSupportsRemoteUnlock = false
-
     /** True while the clipboard-history panel is open and the Host should keep the list flowing. */
     private var wantsClipboardHistory = false
 
@@ -265,6 +244,7 @@ class RtcSession(
 
     @Synchronized
     fun sendInput(event: RemoteInputEvent): Boolean {
+        if (event.type == InputType.REQUEST_REMOTE_UNLOCK) return false
         if (stopped || !bootstrapComplete || streamHeader == null) return false
         if (event.type == InputType.MOUSE_MOVE) {
             // Pointer moves are absolute, so only the newest unsent position matters.
@@ -365,62 +345,6 @@ class RtcSession(
                 value1 = if (wantsSystemCursor) 1 else 0,
             ),
         )
-    }
-
-    /**
-     * Asks the Host to unlock the PC by itself (Host 0.8.21+).
-     *
-     * The Host drives a loopback RDP session and hands the desktop back with `tscon`, which is the
-     * only user-mode path to an unlocked screen — the lock screen refuses synthetic input outright.
-     *
-     * ★★ Refuses on its own when the Host's generation is unknown: an older Host ends the session
-     * over an unrecognised input type. Same guard pattern as the two requests above.
-     *
-     * ★ Never called automatically. Locking the PC (including via this app's 锁屏 Win+L shortcut) is
-     * an intent, and an unlock that fired by itself would defeat it.
-     */
-    @Synchronized
-    fun sendRequestRemoteUnlock(): Boolean {
-        if (!hostSupportsRemoteUnlock) {
-            diagnostics.append("unlock", "sendRequestRemoteUnlock REFUSED: capability unknown")
-            return false
-        }
-        val sent = sendInput(
-            RemoteInputEvent(
-                type = InputType.REQUEST_REMOTE_UNLOCK,
-                value1 = InputType.UNLOCK_VIA_RDP,
-            ),
-        )
-        diagnostics.append("unlock", "sendRequestRemoteUnlock sent=$sent")
-        return sent
-    }
-
-    /**
-     * Sends the Windows account password the Host uses for the RDP unlock.
-     *
-     * The Host validates it with `LogonUser` and then stores it DPAPI-protected (machine scope), so
-     * it has to be the real account password — a Windows Hello PIN will be rejected (measured
-     * 2026-10-23: error 1326), because PINs are TPM-bound and have no LogonUser form.
-     *
-     * ★ The message travels over the DTLS-encrypted control channel like all control traffic. The
-     * Host never logs it and never echoes it back. Nothing here retains the password either: it is
-     * encoded straight into the message buffer.
-     *
-     * ★★ Returns false when the Host is too old to understand the message; the caller must then tell
-     * the user rather than silently dropping their password.
-     */
-    @Synchronized
-    fun sendUnlockCredential(user: String, password: String): Boolean {
-        if (!hostSupportsRemoteUnlock) return false
-        if (stopped || !bootstrapComplete || streamHeader == null) return false
-        return try {
-            // ★ Encoded straight into a binary message and handed to the transport; nothing here
-            //   keeps the password, and the exception path returns false rather than logging the
-            //   value (a ProtocolException message could otherwise carry a fragment of it).
-            sendControl(UnlockCredentialCodec.encode(user, password, inputSequence++))
-        } catch (error: ProtocolException) {
-            false
-        }
     }
 
     /**
@@ -834,15 +758,10 @@ class RtcSession(
                 if (clipboard.receive(clip.text)) observer.onClipboardChanged()
                 return
             }
-            // ★★ 0.7.46: 解锁进度。必须排在 StreamHeader 兜底之前 —— 不认识的 magic 会走到那里
-            //   并被判成非法控制消息，把整个会话断掉。只有主机支持解锁时才会发这条。
+            // Decode and discard retired progress reports from older Hosts before the StreamHeader
+            // fallback, which would otherwise reject the frame and end the session.
             if (magic == RemoteUnlockStateCodec.MAGIC) {
-                val report = RemoteUnlockStateCodec.decode(bytes)
-                diagnostics.append(
-                    "unlock",
-                    "State=${report.state} detail=${report.detail}",
-                )
-                observer.onRemoteUnlockState(report.state, report.detail)
+                RemoteUnlockStateCodec.decode(bytes)
                 return
             }
             // ★★ 0.7.45: 剪贴板历史。同样必须在 StreamHeader 兜底之前 —— 不认识 magic 会走到
@@ -867,20 +786,6 @@ class RtcSession(
                 //   只置不放：同一个会话里主机不会退版本，而"收到过"比"最近一次是"更保守。
                 if (modes.virtualRequestable) hostSupportsVirtualRequest = true
                 if (modes.cursorCompositing) hostSupportsCursorCompositing = true
-                // ★ 0.7.47: 主机能自己解锁（回环 RDP + tscon）。同样是"只置不放"。
-                if (modes.remoteUnlock) hostSupportsRemoteUnlock = true
-                // ★★ Diagnostic kept in the shipped build on purpose: "the button did nothing" has
-                //    two very different causes - the Host never advertised the capability (so the
-                //    request is refused locally and nothing is sent) or the request went out and the
-                //    Host ignored it. Without this line both look identical from the phone, which
-                //    is exactly the round this cost on 2026-10-25.
-                diagnostics.append(
-                    "unlock",
-                    "DisplayModes remoteUnlock=${modes.remoteUnlock} " +
-                        "cursorCompositing=${modes.cursorCompositing} " +
-                        "clipboardHistory=${modes.clipboardHistory} -> supportsRemoteUnlock=" +
-                        hostSupportsRemoteUnlock,
-                )
                 if (modes.clipboardHistory) {
                     hostSupportsClipboardHistory = true
                     // ★ 0.7.45: 面板若已经打开（用户在等 DisplayModes 期间点了按钮），这里补发

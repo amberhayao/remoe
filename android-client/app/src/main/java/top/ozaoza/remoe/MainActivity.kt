@@ -13,6 +13,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -107,11 +108,7 @@ import top.ozaoza.remoe.protocol.ClientConfig
 import top.ozaoza.remoe.protocol.InputType as RemoteInputType
 import top.ozaoza.remoe.protocol.Protocol
 import top.ozaoza.remoe.protocol.RemoteInputEvent
-import top.ozaoza.remoe.protocol.RemoteUnlockDetail
-import top.ozaoza.remoe.protocol.RemoteUnlockState
 import top.ozaoza.remoe.protocol.StreamHeader
-import top.ozaoza.remoe.unlock.rememberWindowsAccount
-import top.ozaoza.remoe.unlock.suggestWindowsAccount
 import top.ozaoza.remoe.protocol.VideoCodec
 import top.ozaoza.remoe.protocol.VideoRateControl
 import top.ozaoza.remoe.settings.ActionBarSettings
@@ -159,6 +156,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private lateinit var codecProbeButton: Button
     private lateinit var scanBindButton: Button
     private lateinit var deviceLoginButton: Button
+    private lateinit var bindingHintView: TextView
     private lateinit var bindingStatusView: TextView
     private lateinit var hostListView: LinearLayout
     private var nativeAuthEpoch = 0L
@@ -237,12 +235,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
 
     /** The open clipboard-history dialog, or null. Its list is rebuilt when a new history arrives. */
     private var clipboardHistoryDialog: AlertDialog? = null
-
-    /**
-     * The unlock panel, while it is open. Held so a Host progress report can update it (and close it
-     * on success) without the user having to reopen the panel to see what happened.
-     */
-    private var remoteUnlockDialog: AlertDialog? = null
 
     /** What the Host can encode, or null before it reports. Read by the codec picker. */
     private var codecSupport: top.ozaoza.remoe.protocol.CodecSupport? = null
@@ -720,6 +712,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        volumeControlStream = AudioManager.STREAM_MUSIC
         app = application as RemoeApplication
         // ★ 服务器地址跟着绑定二维码走：扫码认领后由 client 存进 ServerSettingsStore，
         //   之后的 refresh/hosts/connect/login 都用它。见 AndroidBindingClient.server（2026-10-08）。
@@ -798,16 +791,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         remoteToolbar.add("clipboard", RemoteActionIcon.CLIPBOARD, "剪贴板") {
             showClipboardHistory()
         }
-        // ★★ 解锁（host 0.8.21+）。常驻入口，不随锁屏状态显隐。
-        //
-        // 为什么常驻：客户端判断"现在是不是锁屏"只能靠画面（不可靠），而 host 侧判断是最准的
-        // —— 主机一发 RequestRemoteUnlock 就会自己检查 input desktop，没锁屏时立刻回
-        // NotLocked，一句话都不会多跑。让按钮常驻、由 host 判定，比让客户端猜更省事也更准。
-        //
-        // ★★ 绝不自动触发。锁屏是用户意图（包括他自己按 Win+L），自动解锁会让那个意图失效。
-        remoteToolbar.add("unlock", RemoteActionIcon.UNLOCK, "解锁") {
-            showRemoteUnlockPanel()
-        }
         remoteToolbar.add("disconnect", RemoteActionIcon.DISCONNECT, "断开") {
             disconnect("用户断开")
         }
@@ -878,6 +861,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         // Long press the overlay to move it; let go near an edge and it snaps there.
         installPerformancePanelDrag()
         showStatus("登录后选择一台在线电脑")
+        probeExecutor.execute {
+            val hasDeviceKey = runCatching { deviceIdentityStore.current() != null }.getOrDefault(false)
+            postUi { renderDeviceKeyAvailability(hasDeviceKey) }
+        }
         restoreNativeSession()
         remoteRoot.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (!remoteModeActive) return@addOnLayoutChangeListener
@@ -975,7 +962,14 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             }
         }
         deviceLoginButton = secondaryButton("使用本机密钥登录").apply {
+            visibility = View.GONE
             setOnClickListener { loginWithDeviceKey() }
+        }
+        bindingHintView = textView(13f, Color.rgb(145, 154, 170)).apply {
+            text = "在电脑浏览器打开你自己的信令站点并登录。点网页「添加 Host」，填写电脑上的配对码；" +
+                "同一账号下每台电脑各配对一次。\n" +
+                "点网页「绑定手机」生成二维码，用手机扫码后回网页核对并批准。每部手机单独扫一个新码。"
+            visibility = View.GONE
         }
         bindingStatusView = textView(14f, Color.rgb(205, 214, 228))
         hostListView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1008,8 +1002,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             // （不进 ClientConfig），而且**主机到底能不能编，要连上之后才知道** —— 那一句
             // 说明就写在栏位底下，免得用户以为选了没生效。
             addView(buildCodecChoiceRow(), matchWrap(top = 12))
+            val soundPrefs = this@MainActivity.getSharedPreferences("remote_audio", MODE_PRIVATE)
             receiveAudio = CheckBox(this@MainActivity).apply {
-                text = "本次接收电脑声音"
+                text = "接收电脑声音"
+                isChecked = soundPrefs.getBoolean("receive", false)
                 setTextColor(Color.rgb(225, 232, 240))
                 isSaveEnabled = false
             }
@@ -1017,9 +1013,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                 orientation = LinearLayout.HORIZONTAL
                 addView(receiveAudio, weightedColumn())
                 val bitrate = settingColumn("Opus kbps", audioBitrateInput)
-                bitrate.visibility = View.GONE
+                bitrate.visibility = if (receiveAudio.isChecked) View.VISIBLE else View.GONE
                 addView(bitrate, weightedColumn(start = 8))
                 receiveAudio.setOnCheckedChangeListener { _, checked ->
+                    soundPrefs.edit().putBoolean("receive", checked).apply()
                     bitrate.visibility = if (checked) View.VISIBLE else View.GONE
                 }
             }, matchWrap(top = 6))
@@ -1072,6 +1069,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                 text = "账号"
                 typeface = Typeface.DEFAULT_BOLD
             }, matchWrap(top = 30))
+            addView(bindingHintView, matchWrap(top = 8))
             addView(scanBindButton, matchWrap(top = 12))
             addView(deviceLoginButton, matchWrap(top = 8))
             addView(bindingStatusView, matchWrap(top = 12))
@@ -1304,8 +1302,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             }
         }, matchWrap(top = 8))
         rows.addView(textView(12f, Color.rgb(145, 154, 170)).apply {
-            text = "勾上后每次连上都会请主机开启虚拟屏并切过去；不勾则连实体屏。" +
-                "需要主机 0.8.9 及以上。"
+            text = "勾选后，仅在主机允许、存在实体屏且虚拟屏未在使用时自动请求开启并切换。"
         }, matchWrap(top = 4))
 
         // ★★ 0.7.33: 远端指针 —— 自绘的虚拟光标，还是画面里的真实光标。
@@ -1674,6 +1671,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                                     verification.onSuccess { tokens ->
                                         invalidateNativeAuth()
                                         nativeSessionStore.save(tokens)
+                                        renderDeviceKeyAvailability(true)
                                         bindingStatusView.setTextColor(Color.rgb(90, 225, 175))
                                         bindingStatusView.text = "本机已安全绑定到账号。"
                                         loadHosts()
@@ -1706,6 +1704,11 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         }
     }
 
+    private fun renderDeviceKeyAvailability(hasDeviceKey: Boolean) {
+        bindingHintView.visibility = if (hasDeviceKey) View.GONE else View.VISIBLE
+        deviceLoginButton.visibility = if (hasDeviceKey) View.VISIBLE else View.GONE
+    }
+
     private fun loginWithDeviceKey() {
         val scope = beginNativeAuthChange()
         deviceLoginButton.isEnabled = false
@@ -1716,6 +1719,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             if (identity == null) {
                 postUi {
                     if (!scope.isCurrent()) return@postUi
+                    renderDeviceKeyAvailability(false)
                     showBindingFailure(IllegalStateException("本机尚未绑定，请先扫描网页二维码"))
                     deviceLoginButton.isEnabled = true
                 }
@@ -1891,7 +1895,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         hostListView.removeAllViews()
         if (hostRows.isEmpty()) {
             hostListView.addView(textView(13f, Color.rgb(145, 154, 170)).apply {
-                text = "账号下还没有 Host。"
+                text = "这个账号还没有电脑。在电脑浏览器登录同一信令站点、同一账号，点「添加 Host」" +
+                    "填写电脑上的配对码（每台电脑配对一次），再回手机点「刷新」。"
             })
         }
         hostRows.forEach { host ->
@@ -2218,7 +2223,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         videoSettingsStore.save(videoSettings)
         diagnosticsView.text = "log: ${app.diagnosticLog.path()}"
         userWantsConnected = true
-        receiveAudio.isChecked = false
         resumePending = false
         // 用户主动发起的连接拿满重试额度；否则上一次自动恢复用剩的计数会立刻把这次也判成"超限"。
         autoResumeAttempts.set(0)
@@ -2232,7 +2236,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         // ★ 记下参数：会话被后台掐断后要用**同一份**重连，而不是让用户回来重填一遍。
         lastConnection = ConnectionRequest(hostId, invite, config, audioBitrateKbps)
         enterRemoteMode()
-        // A resumed session keeps its original audio choice. New connections still default to silent.
+        // Reconnect uses the active session’s choice; new sessions read the saved checkbox.
         startSession(invite, config, audioBitrateKbps)
     }
 
@@ -2790,19 +2794,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         if (clipboardHistoryDialog?.isShowing == true) {
             clipboardHistoryRenderer?.invoke()
         }
-    }
-
-    /**
-     * How a remote unlock attempt is going (Host 0.8.21+).
-     *
-     * ★ Video keeps flowing during an unlock — the Host's own session is taken over by RDP and
-     * handed back — so this must NOT be treated as a connection problem.
-     */
-    override fun onRemoteUnlockState(
-        state: RemoteUnlockState,
-        detail: RemoteUnlockDetail,
-    ) = postUi {
-        presentRemoteUnlockState(state, detail)
     }
 
     /**
@@ -4321,15 +4312,24 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private fun showDisplayPicker() {
         val active = session ?: return
         val targets = displays.targets
+        val modes = displayModes
+        val virtualRequestHint = when {
+            modes == null -> "还没收到主机的虚拟屏能力，暂不能从手机开启。"
+            !modes.virtualRequestable -> "主机未声明可从手机开启虚拟屏。"
+            else -> null
+        }
         if (targets == null) {
             infoDialog(
                 "远程屏幕",
-                "本次连接还没有收到主机的屏幕列表。",
+                listOfNotNull("本次连接还没有收到主机的屏幕列表。", virtualRequestHint).joinToString("\n"),
             )
             return
         }
         if (targets.targets.isEmpty()) {
-            infoDialog("远程屏幕", "主机当前没有可抓取的屏幕。")
+            infoDialog(
+                "远程屏幕",
+                listOfNotNull("主机当前没有可抓取的屏幕。", virtualRequestHint).joinToString("\n"),
+            )
             return
         }
         var dialog: AlertDialog? = null
@@ -4436,12 +4436,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         dialog = AlertDialog.Builder(this)
             .setTitle("远程屏幕")
             .setMessage(
-                if (offerVirtualDisplay) {
-                    "主机上报 ${targets.targets.size} 块屏，点一下即可切换。\n" +
-                        "当前只有实体屏可抓 —— 上面那个按钮会让主机开虚拟屏并切过去。"
-                } else {
-                    "点一下即可切换（主机上报 ${targets.targets.size} 块屏）"
-                },
+                listOfNotNull(
+                    "主机上报 ${targets.targets.size} 块屏，点一下即可切换。",
+                    if (offerVirtualDisplay) "可请求主机开启虚拟屏并切过去。" else virtualRequestHint,
+                ).joinToString("\n"),
             )
             .setView(scroll)
             .setNegativeButton("关闭", null)
@@ -4465,192 +4463,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      * ★ 主机支持与否只认 [DisplayModes.clipboardHistory]：旧主机对不认识的 input type 是
      *   **结束会话**，所以没看到这一位时连"空面板"都不该显示成"没有历史"。
      */
-    /**
-     * 解锁面板（host 0.8.21+）。
-     *
-     * 为什么需要这一整块：Windows 的锁屏界面**拒绝一切合成输入**（`SendInput` 无论哪种形态都返回
-     * ERROR_ACCESS_DENIED，2026-10-23 实测十种形态 + 两种线程编排全被拒），所以没有任何"不装驱动"
-     * 的用户态办法能往锁屏里打字。唯一被 Windows 放行的路是 RDP —— 而 RDP 认证通过后**本身就是已
-     * 解锁状态**，主机再 `tscon` 把会话交回物理控制台，屏幕就停在桌面上。
-     *
-     * 界面分两种情况：
-     *  - 本机已存过凭据 → 一个「解锁」按钮，点了就发请求；
-     *  - 没存过 → 账号 + 密码两个输入框（账号预填，见 [detectAccountIdentity]）。
-     *
-     * ★★ 绝不自动触发。锁屏是用户意图（包括他自己按 Win+L），自动解锁会让那个意图失效。
-     */
-    private fun showRemoteUnlockPanel() {
-        val modes = displayModes
-        if (modes == null || !modes.remoteUnlock) {
-            infoDialog(
-                "解锁电脑",
-                "这台主机还不能自己解锁。\n\n" +
-                    "需要 host 0.8.21 及以上版本。旧版仍可用：在电脑旁直接用 RDP 客户端连 " +
-                    "3389，认证后跑 _unlock-to-console.bat。",
-            )
-            return
-        }
-
-        var dialog: AlertDialog? = null
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), dp(4))
-        }
-
-        val status = textView(13f, Color.rgb(150, 160, 176)).apply {
-            text = "解锁时电脑会短暂切换到 RDP，完成后自动交回物理显示器。"
-            setPadding(0, dp(4), 0, dp(10))
-        }
-
-        // ---- account + password (only when they might be needed) ----
-        //
-        // ★ Shown unconditionally on first use: the client cannot know whether this machine has a
-        //   stored credential (the Host does not report that, by design — it is per-machine state
-        //   that changes whenever the password changes). Entering it again is harmless: the Host
-        //   validates and overwrites.
-        val identity = top.ozaoza.remoe.unlock.suggestWindowsAccount(this)
-        val accountField = EditText(this).apply {
-            hint = "Windows 账号"
-            setText(identity.user)
-            setSingleLine(true)
-            inputType = android.text.InputType.TYPE_CLASS_TEXT
-        }
-        val passwordField = EditText(this).apply {
-            hint = "Windows 密码（不是 PIN）"
-            setSingleLine(true)
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-
-        val accountHint = textView(11f, Color.rgb(140, 150, 166)).apply {
-            text = if (identity.microsoftAccount) {
-                "微软账户：填邮箱（已自动填好）。Windows Hello 的 PIN 不能用在这里。"
-            } else {
-                "本地账户：填本机用户名。PIN 不能用在这里。"
-            }
-            setPadding(0, dp(2), 0, dp(8))
-        }
-
-        content.addView(status)
-        content.addView(accountHint)
-        content.addView(accountField)
-        content.addView(passwordField)
-
-        dialog = AlertDialog.Builder(this)
-            .setTitle("解锁电脑")
-            .setView(content)
-            .setNegativeButton("取消", null)
-            .setNeutralButton("保存密码", null)
-            .setPositiveButton("解锁", null)
-            .create()
-
-        dialog.setOnShowListener {
-            val d = dialog ?: return@setOnShowListener
-
-            // 保存密码：只存凭据，不发解锁。
-            d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                val user = accountField.text.toString().trim()
-                val password = passwordField.text.toString()
-                if (user.isEmpty() || password.isEmpty()) {
-                    showStatus("账号和密码都要填")
-                    return@setOnClickListener
-                }
-                val sent = session?.sendUnlockCredential(user, password) == true
-                passwordField.setText("")
-                app.diagnosticLog.append(
-                    "unlock",
-                    "保存密码 clicked: sent=$sent session=${if (session == null) "null" else "present"}",
-                )
-                showStatus(
-                    if (sent) "已发送给电脑校验并保存（DPAPI 加密）"
-                    else "发送失败：主机可能不支持或连接已断开",
-                )
-            }
-
-            // 解锁：先存凭据（如果有填），再发解锁请求。
-            d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val user = accountField.text.toString().trim()
-                val password = passwordField.text.toString()
-                // ★ Diagnostic: on 2026-10-25 the Host received nothing and the panel still said
-                //   "正在准备解锁…", which could mean either "the click never ran" or "the send was
-                //   refused". This line separates the two.
-                app.diagnosticLog.append(
-                    "unlock",
-                    "解锁 button clicked: user=${if (user.isEmpty()) "(empty)" else "filled"} " +
-                        "password=${if (password.isEmpty()) "(empty)" else "filled"} " +
-                        "session=${if (session == null) "null" else "present"}",
-                )
-                if (user.isNotEmpty() && password.isNotEmpty()) {
-                    if (session?.sendUnlockCredential(user, password) != true) {
-                        // ★ Name the actual cause instead of "发送失败": on 2026-10-25 the panel said
-                        //   "正在准备解锁…" while the Host had received nothing, because the
-                        //   capability had never been advertised and the send was refused locally.
-                        status.text = if (session == null) {
-                            "凭据没发出去：连接已断开"
-                        } else {
-                            "凭据没发出去：这台电脑不支持自动解锁（需要 host 0.8.21+）"
-                        }
-                        return@setOnClickListener
-                    }
-                    rememberWindowsAccount(this, user)
-                    passwordField.setText("")
-                }
-                val requested = session?.sendRequestRemoteUnlock() == true
-                if (!requested) {
-                    status.text = if (session == null) {
-                        "解锁请求没发出去：连接已断开，重连后再试"
-                    } else {
-                        "解锁请求没发出去：这台电脑不支持自动解锁（需要 host 0.8.21+）"
-                    }
-                    return@setOnClickListener
-                }
-                status.text = "已请求解锁，正在等待电脑…"
-                d.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
-            }
-        }
-
-        remoteUnlockDialog = dialog
-        dialog.show()
-    }
-
-    /**
-     * Renders one unlock progress report from the Host.
-     *
-     * ★ Shows the *specific* reason, not just "失败": "没存过密码" and "密码错了" send the user to
-     *   completely different next actions, and the Host already distinguishes them.
-     */
-    private fun presentRemoteUnlockState(
-        state: RemoteUnlockState,
-        detail: RemoteUnlockDetail,
-    ) {
-        val message = when (state) {
-            RemoteUnlockState.STARTING -> "正在准备解锁…"
-            RemoteUnlockState.AWAITING_SESSION -> "正在建立 RDP 连接…"
-            RemoteUnlockState.HANDING_BACK -> "正在把桌面交回物理显示器…"
-            RemoteUnlockState.RESTORING -> "正在恢复分辨率和声音设备…"
-            RemoteUnlockState.DONE -> "已解锁"
-            RemoteUnlockState.FAILED -> when (detail) {
-                RemoteUnlockDetail.NOT_LOCKED -> "电脑没有锁屏，不需要解锁"
-                RemoteUnlockDetail.NO_CREDENTIAL -> "电脑还没存过密码，先填一次账号密码"
-                RemoteUnlockDetail.CREDENTIAL_REJECTED -> "电脑拒绝了这组密码（PIN 不能用）"
-                RemoteUnlockDetail.RDP_DISABLED -> "电脑没有开启远程桌面"
-                RemoteUnlockDetail.SESSION_BUSY -> "已有一个 RDP 会话连着，先断开它"
-                RemoteUnlockDetail.TSCON_FAILED -> "交回桌面失败，可能需要手动处理"
-                RemoteUnlockDetail.ALREADY_RUNNING -> "上一次解锁还没结束"
-                else -> "解锁失败（${detail.wireValue}）"
-            }
-            else -> "解锁：${state.wireValue}"
-        }
-        showStatus(message)
-        val dialog = remoteUnlockDialog
-        if (state == RemoteUnlockState.DONE || state == RemoteUnlockState.FAILED) {
-            dialog?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
-            if (state == RemoteUnlockState.DONE) dialog?.dismiss()
-        } else {
-            dialog?.setMessage(message)
-        }
-    }
-
     private fun showClipboardHistory() {
         val modes = displayModes
         if (modes == null || !modes.clipboardHistory) {

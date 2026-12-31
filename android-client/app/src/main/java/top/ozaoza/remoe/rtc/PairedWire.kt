@@ -31,6 +31,7 @@ internal class PairedWire private constructor(
         when (header.getInt(0)) {
             Protocol.CLIENT_CONFIG_MAGIC -> throw ProtocolException("invalid outbound control path")
             AUTHOR_TEXT_MAGIC -> throw ProtocolException("TEXT was not negotiated")
+            Protocol.UNLOCK_CREDENTIAL_MAGIC -> throw ProtocolException("remote unlock credentials are retired")
         }
         if (version == Protocol.VERSION) return packet
         return packet.copyOf().also { putVersion(it, version) }

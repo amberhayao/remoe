@@ -1,6 +1,7 @@
 #include "windows_service.h"
 
 #include <Windows.h>
+#include <shellapi.h>
 #include <ShlObj.h>
 #include <UserEnv.h>
 #include <WtsApi32.h>
@@ -701,6 +702,49 @@ int install_host_service(const std::vector<std::wstring>& worker_arguments) {
     std::wcout << kServiceDisplayName
                << L" installed and started as LocalSystem (automatic delayed start).\n";
     return 0;
+}
+
+// Update only the worker arguments. Keep the existing image, service account,
+// boot policy, dependencies and recovery actions; do not stage a second Host.
+void apply_host_service_settings(const std::wstring& expected, bool was_running,
+                                 const std::vector<std::wstring>& args) {
+    UniqueServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    if (!manager) throw_last_error("OpenSCManagerW");
+    UniqueServiceHandle service(OpenServiceW(manager.get(), kServiceName,
+        SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_START));
+    if (!service) throw_last_error("OpenServiceW");
+    DWORD bytes{};
+    QueryServiceConfigW(service.get(), nullptr, 0, &bytes);
+    std::vector<BYTE> buffer(bytes);
+    auto cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data());
+    if (!bytes || !QueryServiceConfigW(service.get(), cfg, bytes, &bytes)) throw_last_error("QueryServiceConfigW");
+    if (expected != cfg->lpBinaryPathName || query_service_status(service.get()).dwCurrentState !=
+        (was_running ? SERVICE_RUNNING : SERVICE_STOPPED)) throw std::runtime_error("Service changed");
+    int count{}; auto argv = CommandLineToArgvW(expected.c_str(), &count);
+    if (!argv) throw_last_error("CommandLineToArgvW");
+    const std::wstring exe = count ? argv[0] : L"";
+    LocalFree(argv);
+    if (exe.empty() || !std::filesystem::path(exe).is_absolute()) throw std::runtime_error("Invalid Host path");
+    const auto command = make_command_line(exe, L"--service", args);
+    const auto configure = [&](const std::wstring& line) {
+        return ChangeServiceConfigW(service.get(), SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE,
+                                    line.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    };
+    if (was_running) stop_service_if_running(service.get());
+    bool changed = false;
+    try {
+        if (!configure(command)) throw_last_error("ChangeServiceConfigW");
+        changed = true;
+        if (!StartServiceW(service.get(), 0, nullptr)) throw_last_error("StartServiceW");
+        if (wait_for_service_state(service.get(), SERVICE_RUNNING, std::chrono::seconds(20)).dwCurrentState
+            != SERVICE_RUNNING) throw std::runtime_error("Service failed to start");
+    } catch (...) {
+        if (query_service_status(service.get()).dwCurrentState == SERVICE_STOPPED) {
+            const bool restored = !changed || configure(expected);
+            if (restored && was_running) StartServiceW(service.get(), 0, nullptr);
+        }
+        throw;
+    }
 }
 
 int uninstall_host_service() {

@@ -117,11 +117,27 @@ void test_v12() {
     expect(host.receive(config(12, 0)) == Result::RejectConfig &&
            host.receive(config(11, 0x3f)) == Result::RejectConfig &&
            host.negotiated().client_flags == 0x1ff, "duplicate Config cannot replace flags");
+    for (auto version : {wire::kLegacyVersion, wire::kPairedVersion}) {
+        wire::HostControl control(true, true);
+        expect(control.receive(config(version, 0)) == (version == wire::kLegacyVersion ? Result::Pass : Result::Rewrite),
+               "negotiate a fresh session before testing retired requests");
+        auto old_request = frame(proto::kInputMagic, version, sizeof(proto::InputEvent));
+        constexpr auto offset = offsetof(proto::InputEvent, type);
+        old_request[offset] = static_cast<std::uint8_t>(proto::InputType::RequestRemoteUnlock);
+        old_request[offset + 1] = 0;
+        expect(control.receive(old_request) == Result::Reject, "retired RDP request must be dropped");
+        expect(control.receive(frame(proto::kUnlockCredentialMagic, version,
+                                     sizeof(proto::UnlockCredentialHeader))) == Result::Reject,
+               "never accept credential uploads");
+        old_request[offset] = static_cast<std::uint8_t>(proto::InputType::Keyboard);
+        expect(control.receive(old_request) == (version == 11 ? Result::Pass : Result::Rewrite),
+               "ordinary keyboard control stays available");
+    }
     constexpr std::array magic{proto::kStreamMagic, proto::kInputMagic, proto::kClipboardMagic,
         proto::kStreamReadyMagic, proto::kStreamStatusMagic, proto::kClockSyncMagic,
         proto::kCursorStateMagic, proto::kTextInputMagic, proto::kDisplayModesMagic,
         proto::kSelectDisplayMagic, proto::kDisplayTargetsMagic, proto::kCodecSupportMagic,
-        proto::kClipboardHistoryMagic, proto::kUnlockCredentialMagic, proto::kRemoteUnlockStateMagic};
+        proto::kClipboardHistoryMagic, proto::kRemoteUnlockStateMagic};
     for (const auto value : magic) {
         auto old_frame = frame(value, 11);
         const auto new_frame = frame(value, 12);

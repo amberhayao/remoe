@@ -51,13 +51,6 @@ enum class RemoteActionIcon {
     TYPING,
     /** 剪贴板 — a clipboard with a sheet of paper clipped to it. */
     CLIPBOARD,
-    /**
-     * 解锁 — an open padlock.
-     *
-     * ★ Deliberately OPEN rather than closed: the action is "get me back in". A closed padlock
-     * beside 断开 would read as "lock the remote PC", which is the opposite of what it does.
-     */
-    UNLOCK,
     /** 断开 — the power symbol. */
     DISCONNECT,
     /** 展开 — three dots, the closed state of the menu button. */
@@ -147,17 +140,6 @@ enum class RemoteActionIcon {
             DISCONNECT -> {
                 pen.arc(0.16f, 0.16f, 0.84f, 0.84f, -60f, 300f)
                 pen.line(0.50f, 0.10f, 0.50f, 0.50f)
-            }
-            UNLOCK -> {
-                // Body: a rounded rectangle occupying the lower two thirds.
-                pen.roundRect(0.20f, 0.46f, 0.80f, 0.92f, 0.10f)
-                // Shackle: an arc that starts at the body's top edge, rises, and stops short on the
-                // right - the OPEN side. Drawn as a half-circle plus one leg so the gap reads clearly
-                // at toolbar size; a full arc would look like a closed padlock.
-                pen.arc(0.30f, 0.10f, 0.70f, 0.50f, 180f, 200f)
-                pen.line(0.70f, 0.30f, 0.70f, 0.22f)
-                // Keyhole.
-                pen.dot(0.50f, 0.66f, 0.055f)
             }
             MORE -> {
                 pen.dot(0.50f, 0.26f, 0.070f)

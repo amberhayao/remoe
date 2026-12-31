@@ -82,6 +82,15 @@ inline bool valid_file_header(std::span<const std::uint8_t> bytes) noexcept {
            read_u32(bytes, 32) == bytes.size() - kFileHeaderSize;
 }
 
+inline bool retired_unlock(std::span<const std::uint8_t> bytes) noexcept {
+    if (bytes.size() < sizeof(std::uint32_t)) return false;
+    const auto magic = read_u32(bytes, 0);
+    if (magic == protocol::kUnlockCredentialMagic) return true;
+    constexpr auto type_offset = offsetof(protocol::InputEvent, type);
+    return magic == protocol::kInputMagic && bytes.size() >= type_offset + sizeof(std::uint16_t) &&
+           read_u16(bytes, type_offset) == static_cast<std::uint16_t>(protocol::InputType::RequestRemoteUnlock);
+}
+
 
 enum class Kind { Opaque, Config, LegacyControl, Text, File };
 
@@ -134,6 +143,7 @@ public:
     // transport-owned buffer. The application still validates each payload.
     [[nodiscard]] Result receive(std::span<const std::uint8_t> bytes) noexcept {
         if (!enabled_) return Result::Pass;
+        if (retired_unlock(bytes)) return Result::Reject;
         const auto kind = classify(bytes);
         if (kind == Kind::Opaque) return Result::Pass;
         if (kind == Kind::Config) {
