@@ -1,4 +1,5 @@
 #include "windows_service.h"
+#include "service_session.h"
 
 #include <Windows.h>
 #include <shellapi.h>
@@ -276,25 +277,16 @@ void output_debug_line(const std::string& text) {
     OutputDebugStringA(("[remoe-service] " + text + "\n").c_str());
 }
 
-std::optional<DWORD> active_interactive_session() {
-    PWTS_SESSION_INFOW sessions = nullptr;    DWORD count = 0;
+std::optional<DWORD> active_interactive_session(bool has_worker) {
+    PWTS_SESSION_INFOW sessions = nullptr;
+    DWORD count = 0;
     if (!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &sessions, &count)) {
         throw_last_error("WTSEnumerateSessionsW");
     }
-
-    const DWORD console_session = WTSGetActiveConsoleSessionId();
-    std::optional<DWORD> fallback;
-    for (DWORD index = 0; index < count; ++index) {
-        const auto& session = sessions[index];
-        if (session.SessionId == 0 || session.State != WTSActive) continue;
-        if (session.SessionId == console_session) {
-            WTSFreeMemory(sessions);
-            return session.SessionId;
-        }
-        if (!fallback) fallback = session.SessionId;
-    }
+    const auto selected = service_session::select_target(
+        {sessions, count}, WTSGetActiveConsoleSessionId(), has_worker);
     WTSFreeMemory(sessions);
-    return fallback;
+    return selected;
 }
 
 // ★★★ Can this session still host our worker?
@@ -497,12 +489,9 @@ void WINAPI service_main(DWORD, wchar_t**) {
 
         g_service_stop_event.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         if (!g_service_stop_event) throw_last_error("CreateEventW(stop)");
-        g_service_session_event.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        // Use the same retryable path for startup, worker exits and WTS events.
+        g_service_session_event.reset(CreateEventW(nullptr, FALSE, TRUE, nullptr));
         if (!g_service_session_event) throw_last_error("CreateEventW(session)");
-
-        if (auto session = active_interactive_session()) {
-            worker = launch_worker(*session, g_service_worker_arguments);
-        }
         report_service_status(SERVICE_RUNNING);
 
         // ★★★ Session-absence grace timer.
@@ -514,32 +503,22 @@ void WINAPI service_main(DWORD, wchar_t**) {
         std::optional<std::chrono::steady_clock::time_point> session_absent_since;
 
         for (;;) {
-            // ★ A bounded wait, because the grace timer needs to be evaluated even when no
-            //   event arrives. INFINITE would leave a worker running forever in a session
-            //   that got logged off while nothing else woke the loop up.
             HANDLE waits[3] = {g_service_stop_event.get(), g_service_session_event.get(),
                                worker.process.get()};
             const DWORD count = worker.process ? 3u : 2u;
-            const DWORD timeout_ms = session_absent_since ? 2000u : INFINITE;
+            const DWORD timeout_ms = service_session::wait_ms(
+                static_cast<bool>(worker.process), session_absent_since.has_value());
             const DWORD result = WaitForMultipleObjects(count, waits, FALSE, timeout_ms);
-
-            if (result == WAIT_TIMEOUT) {
-                // Re-evaluate the grace deadline.
-                if (session_absent_since &&
-                    std::chrono::steady_clock::now() - *session_absent_since >=
-                        kSessionAbsentGrace) {
-                    output_debug_line("session: worker's session has been gone for " +
-                                      std::to_string(kSessionAbsentGrace.count()) +
-                                      "s; stopping it");
-                    stop_worker(worker);
-                    session_absent_since.reset();
-                }
-                continue;
-            }
             if (result == WAIT_OBJECT_0) break;
 
-            if (result == WAIT_OBJECT_0 + 1) {
-                const auto session = active_interactive_session();
+            if (result == WAIT_OBJECT_0 + 1 || result == WAIT_TIMEOUT) {
+                std::optional<DWORD> session;
+                try {
+                    session = active_interactive_session(static_cast<bool>(worker.process));
+                } catch (const Win32Error& error) {
+                    output_debug_line(error.what());
+                    continue;
+                }
                 if (worker.process) {
                     // ★ Only a genuinely different session restarts the worker. An absent
                     //   session id (RDP hand-over in flight) no longer counts as "gone" -
@@ -551,11 +530,13 @@ void WINAPI service_main(DWORD, wchar_t**) {
                         stop_worker(worker);
                         session_absent_since.reset();
                     } else if (!session_can_host_worker(worker.session_id)) {
+                        const auto now = std::chrono::steady_clock::now();
                         if (!session_absent_since) {
-                            output_debug_line("session: worker's session " +
-                                              std::to_string(worker.session_id) +
-                                              " is no longer hostable; starting grace timer");
-                            session_absent_since = std::chrono::steady_clock::now();
+                            session_absent_since = now;
+                        } else if (now - *session_absent_since >= kSessionAbsentGrace) {
+                            output_debug_line("session: absent past grace period; stopping worker");
+                            stop_worker(worker);
+                            session_absent_since.reset();
                         }
                     } else {
                         if (session_absent_since) {
@@ -567,8 +548,13 @@ void WINAPI service_main(DWORD, wchar_t**) {
                     }
                 }
                 if (!worker.process && session) {
-                    worker = launch_worker(*session, g_service_worker_arguments);
-                    session_absent_since.reset();
+                    try {
+                        worker = launch_worker(*session, g_service_worker_arguments);
+                        session_absent_since.reset();
+                    } catch (const Win32Error& error) {
+                        // The session may exist before its window station is ready.
+                        output_debug_line(error.what());
+                    }
                 }
                 continue;
             }
@@ -579,9 +565,7 @@ void WINAPI service_main(DWORD, wchar_t**) {
                 worker.session_id = 0;
                 session_absent_since.reset();
                 if (WaitForSingleObject(g_service_stop_event.get(), 2000) == WAIT_OBJECT_0) break;
-                if (auto session = active_interactive_session()) {
-                    worker = launch_worker(*session, g_service_worker_arguments);
-                }
+                SetEvent(g_service_session_event.get());
                 continue;
             }
             throw Win32Error("WaitForMultipleObjects", GetLastError());
@@ -681,7 +665,8 @@ int install_host_service(const std::vector<std::wstring>& worker_arguments) {
     if (!ChangeServiceConfig2W(service.get(), SERVICE_CONFIG_DESCRIPTION, &description)) {
         throw_last_error("ChangeServiceConfig2W(description)");
     }
-    SERVICE_DELAYED_AUTO_START_INFO delayed{TRUE};
+    // Clear the previous delayed-start flag on upgrades as well as fresh installs.
+    SERVICE_DELAYED_AUTO_START_INFO delayed{FALSE};
     if (!ChangeServiceConfig2W(service.get(), SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &delayed)) {
         throw_last_error("ChangeServiceConfig2W(delayed start)");
     }

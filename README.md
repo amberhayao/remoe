@@ -294,7 +294,7 @@ Session 0 中运行桌面捕获。
 
 安装器会先把 Host 可执行文件复制到继承管理员写权限的
 `%ProgramFiles%\remoe`；不要让 LocalSystem 服务直接运行普通用户可写的 `build-local` 文件。服务名为
-`remoe-host`，启动类型为“自动（延迟启动）”。首次 worker 启动时可能出现新的配对码：
+`remoe-host`，启动类型为“自动”（不延迟）。重新安装也会清除旧版的延迟启动标志。首次 worker 启动时可能出现新的配对码：
 LocalSystem 使用 `%SystemRoot%\System32\config\systemprofile` 下独立的 DPAPI 身份，不会读取当前
 登录用户保存的 `%LOCALAPPDATA%\remoe\host-identity.bin`。重新执行安装命令会停止服务、更新路径和
 参数、复制最新构建后再启动；因此重新编译或更换信令地址后也应重新执行一次。
