@@ -105,6 +105,7 @@ import top.ozaoza.remoe.rtc.SessionDisplays
 import top.ozaoza.remoe.rtc.SessionResumePolicy
 import top.ozaoza.remoe.rtc.StreamRouteMonitor
 import top.ozaoza.remoe.rtc.TextureViewVideoRenderer
+import top.ozaoza.remoe.rtc.Hdr10Support
 import top.ozaoza.remoe.signaling.ConnectionInvite
 import top.ozaoza.remoe.signaling.InviteParser
 // Aliased because android.text.InputType is already imported in this file for
@@ -126,6 +127,7 @@ import top.ozaoza.remoe.settings.ShortcutSettings
 import top.ozaoza.remoe.settings.ShortcutSettingsStore
 import top.ozaoza.remoe.settings.VideoConnectionSettings
 import top.ozaoza.remoe.settings.VideoSettingsStore
+import top.ozaoza.remoe.ui.Hdr10VideoLayer
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -141,6 +143,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private lateinit var remoteTouchLayer: RemoteKeyboardView
     private val hardwareKeyboard = RemoteKeyboardController { session?.sendInput(it) == true }
     private var renderer: TextureViewVideoRenderer? = null
+    private var hdr10VideoLayer: Hdr10VideoLayer? = null
     private var streamGeometry = RemoteStreamGeometry()
     private lateinit var remoteCursor: RemoteCursorView
     private var touchController: RemoteTouchController? = null
@@ -563,9 +566,9 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private val sessionStartedAtMs = java.util.concurrent.atomic.AtomicLong(0)
 
     /**
-     * 最近一次**真的收到画面帧**的时刻（单调时钟），0 表示这次会话还没收到过帧。
+     * 最近一次**真的收到 SDR 画面帧**的时刻（单调时钟），0 表示还没收到 SDR 帧。
      *
-     * ★ 这是唯一可靠的"连接还好不好用"的判据，也是本次修「回来不能自动恢复」的关键。
+     * ★ 连接活跃性看 [lastPictureFrameAtMs]，也包括会话直接解码的 HDR10 画面。
      *
      * 原先只看会话对象的状态（`onError` 有没有来过 / `isClosed`），但**进程在后台被冻结时，
      * ICE 的超时回调根本不会被执行** —— 两边都还"以为"连着，状态判据永远是"健康"，
@@ -1320,6 +1323,16 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         }, matchWrap(top = 8))
         rows.addView(textView(12f, Color.rgb(145, 154, 170)).apply {
             text = "勾选后，仅在主机允许、存在实体屏且虚拟屏未在使用时自动请求开启并切换。"
+        }, matchWrap(top = 4))
+
+        rows.addView(CheckBox(this).apply {
+            setText(R.string.auto_hdr10_title)
+            isChecked = videoSettingsStore.autoHdr10
+            setTextColor(Color.rgb(225, 232, 240))
+            setOnCheckedChangeListener { _, checked -> videoSettingsStore.autoHdr10 = checked }
+        }, matchWrap(top = 8))
+        rows.addView(textView(12f, Color.rgb(145, 154, 170)).apply {
+            setText(R.string.auto_hdr10_hint)
         }, matchWrap(top = 4))
 
         // ★★ 0.7.33: 远端指针 —— 自绘的虚拟光标，还是画面里的真实光标。
@@ -2320,6 +2333,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      * 否则自动恢复会走一条和手动连接不同的路径，而那条路径平时没人会去测。
      */
     private fun startSession(invite: ConnectionInvite, config: ClientConfig, audioBitrateKbps: Int? = null) {
+        val preferHdr10 = videoSettingsStore.autoHdr10
         updateSoundButton()
         // ★ 新会话从"还没收到过帧"开始。留着上一会话的时间戳，它会在第一帧到达之前就被
         //   `onStart` 判成"好久没帧了"，于是刚回来又重连一次 —— 变成来回重连。
@@ -2356,7 +2370,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                 if (!connectionPreparing) return@postUi
                 runtime.onSuccess { readyRuntime ->
                     try {
-                        val readyRenderer = ensureRemoteRenderer(readyRuntime)
+                        val readyRenderer = ensureRemoteRenderer(readyRuntime, preferHdr10)
+                        val hdrLayer = hdr10VideoLayer
                         val readyDisplays = SessionDisplays()
                         val readySession = RtcSession(
                             runtime = readyRuntime,
@@ -2374,11 +2389,17 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                             weakNetwork = videoSettingsStore.weakNetwork,
                             dynamicResolution = videoSettingsStore.dynamicResolution,
                             foregroundWifi = { appInForeground && routes?.wifi == true },
+                            preferHdr10 = hdrLayer != null,
                         )
                         session = readySession
                         replacementOwner.bind(readySession.replacementKey)
                         routes?.newSession()
                         displays = readyDisplays
+                        hdrLayer?.bind { surface, display ->
+                            if (session === readySession && hdr10VideoLayer === hdrLayer) {
+                                readySession.setHdr10Surface(surface, display)
+                            }
+                        }
                         connectionPreparing = false
                         // 准备阶段结束了 —— 撤掉兜底看门狗（后面交给 firstFrameWatchdog）。
                         watchdogHandler.removeCallbacks(preparationWatchdog)
@@ -2435,7 +2456,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         }
     }
 
-    private fun ensureRemoteRenderer(runtime: RtcRuntime): TextureViewVideoRenderer {
+    private fun ensureRemoteRenderer(runtime: RtcRuntime, preferHdr10: Boolean): TextureViewVideoRenderer {
         renderer?.let { return it }
         // 新渲染器 ⇒ "画出来了"这件事要重新证明一次。
         firstFrameDrawn.set(false)
@@ -2443,6 +2464,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         readyRenderer.init(runtime.eglBase.eglBaseContext, object : RendererCommon.RendererEvents {
             override fun onFirstFrameRendered() = forRenderer(readyRenderer) {
                 this@MainActivity.onFirstFrameRendered()
+                hdr10VideoLayer?.onSdrFrameDrawn()
             }
 
             override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) =
@@ -2454,16 +2476,29 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         // Surface 生命周期写进诊断日志，便于区分未出帧和表面异常。
         readyRenderer.onSurfaceEvent = { event -> app.diagnosticLog.append("renderer", event) }
         renderer = readyRenderer
+        // Preserve the original TextureView hierarchy with HDR off. When opted in, both surfaces
+        // and the input mapping share the same viewport slot, including fractional zoom/pan.
+        hdr10VideoLayer = if (preferHdr10 && remoteVideoLayer.isHardwareAccelerated &&
+            Hdr10Support.hasHdrDisplay(remoteVideoLayer.display)
+        ) {
+            try {
+                Hdr10VideoLayer(this, readyRenderer)
+            } catch (error: RuntimeException) {
+                app.diagnosticLog.append("renderer", "HDR10 layer unavailable: ${error.javaClass.simpleName}")
+                null
+            }
+        } else null
+        val videoSlot = hdr10VideoLayer ?: readyRenderer
         // The picture lives inside the rotating video layer, and the touch surface sits above it.
         // Both are laid out by RemoteViewportController so they stay in step at every rotation.
-        remoteVideoLayer.addView(readyRenderer, FrameLayout.LayoutParams(
+        remoteVideoLayer.addView(videoSlot, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT,
             Gravity.CENTER,
         ))
         touchController = RemoteTouchController(
             view = remoteTouchLayer,
-            contentView = readyRenderer,
+            contentView = videoSlot,
             onDirectViewportChanged = ::reflectRemotePointerAfterRelayout,
             send = ::sendRemoteInput,
             onPointerMoved = { x, y -> onLocalPointerMoved(x, y) },
@@ -2479,6 +2514,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             // all), so this is only the sliver that must stay reachable: below it the picture could not
             // be dragged back. Scaled by density so it feels the same on any screen.
             viewport.keepVisiblePx = KEEP_VISIBLE_DP * resources.displayMetrics.density
+            // Bound the initial layout even if a saved 12x zoom is restored before decoding.
+            if (hdr10VideoLayer != null) viewport.setVideoBufferSize(remoteRoot.width, remoteRoot.height)
             viewport.setRootSize(remoteRoot.width, remoteRoot.height)
         }
         remoteKeySender = RemoteKeySender(::sendRemoteInput)
@@ -2518,6 +2555,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             }
 
             override fun onClipboardChanged() = whileCurrent { clipboardPanel.onClipboardChanged() }
+
+            override fun onHdr10Active(active: Boolean) = whileCurrent {
+                if (renderer === owner) hdr10VideoLayer?.setHdrActive(active)
+            }
 
             override fun onVideoTrack(track: VideoTrack) = forRenderer(owner) {
                 this@MainActivity.onVideoTrack(track)
@@ -2699,8 +2740,12 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         // ★ `displayRotated` 不在这里复位：它是"观看方向"这个 UI 状态的标记，不是渲染器的。
         //   后台自动恢复的路径会调用本函数但**不**退出远程模式，那时把方向标记清掉，会让
         //   窗口还竖着、而代码以为在横屏。
+        val hdrLayer = hdr10VideoLayer
+        hdr10VideoLayer = null
+        hdrLayer?.unbind()
         renderer?.let { readyRenderer ->
-            remoteVideoLayer.removeView(readyRenderer)
+            remoteVideoLayer.removeView(hdrLayer ?: readyRenderer)
+            hdrLayer?.removeView(readyRenderer)
             readyRenderer.release()
         }
         renderer = null
@@ -3011,12 +3056,12 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
 
     override fun onLinkCheck(reporter: RtcSession) {
         // Check the route only on a quiet link, and recheck ownership and traffic on the UI thread.
-        if (!reporter.linkQuiet(lastFrameAtMs.get())) return
+        if (!reporter.linkQuiet(lastPictureFrameAtMs(reporter))) return
         postUi {
             if (session !== reporter || !userWantsConnected || lastConnection?.hostId == null ||
                 !appInForeground || takeoverDialog != null || takeoverCall != null) return@postUi
             val switched = routes?.switchTime()
-            if (!reporter.linkSilent(lastFrameAtMs.get(), switched)) return@postUi
+            if (!reporter.linkSilent(lastPictureFrameAtMs(reporter), switched)) return@postUi
             app.diagnosticLog.append("network", "Silent direct path; validated handover=${switched != null}")
             resumePending = false
             resumeConnectionNow("原有直连没有响应，正在重新连接", handover = switched != null)
@@ -3266,6 +3311,9 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
 
     private fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) {
         app.diagnosticLog.append("renderer", "resolution=${width}x$height rotation=$rotation")
+        // WebRTC can rotate its decoded frame independently of the viewport; raw HDR cannot.
+        if (rotation != 0) hdr10VideoLayer?.disableHdr()
+        else if (hdr10VideoLayer != null) touchController?.viewport?.setVideoBufferSize(width, height)
         // In legacy mode decoded size still drives the viewport. In bit8 mode EGL draws the new
         // frame, but layout, cursor and hit testing continue to use the real desktop header.
         if (!streamGeometry.acceptsDecodedViewportSize) return
@@ -3362,7 +3410,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         //     旧判据要求 `lastFrame > 0` 才认账，于是这一类**永远判成健康** ——
         //     host 侧日志显示会话健在、一直在推流，客户端却是一张黑屏，回前台也不重连。
         val now = SystemClock.elapsedRealtime()
-        val lastFrame = lastFrameAtMs.get()
+        val lastFrame = lastPictureFrameAtMs(session)
         val sessionAge = if (sessionStartedAtMs.get() > 0) now - sessionStartedAtMs.get() else 0L
         val framesStopped = session != null && lastFrame > 0 &&
             now - lastFrame > STALE_FRAME_AFTER_MS
@@ -3440,6 +3488,9 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         //   于是刚回来又重连一次 —— 会变成来回重连的循环。
         lastFrameAtMs.set(0)
     }
+
+    private fun lastPictureFrameAtMs(owner: RtcSession?): Long =
+        maxOf(lastFrameAtMs.get(), owner?.lastHdr10FrameAtMs ?: 0L)
 
     private fun showStatus(message: String, error: Boolean = false) {
         statusView.setTextColor(if (error) Color.rgb(255, 130, 130) else Color.WHITE)
@@ -5033,13 +5084,13 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             readings += "实际网速" to String.format(Locale.US, "%.1f KB/s", stats.dataRateKBps)
         }
         if (settings.showLoss) {
-            readings += "丢帧事件" to stats.lossEvents.toString()
+            readings += "丢帧事件" to (if (stats.hdr10) "—" else stats.lossEvents.toString())
         }
         if (settings.showCodec) {
             readings += "编码格式" to stats.codec.ifEmpty { "—" }
         }
         if (settings.showDecodeMs) {
-            readings += "解码耗时" to String.format(Locale.US, "%.1f ms", stats.decodeMs)
+            readings += "解码耗时" to (if (stats.hdr10) "—" else String.format(Locale.US, "%.1f ms", stats.decodeMs))
         }
         if (settings.showHostEncodeMs) {
             // "—" rather than "0.0 ms": no value means the Host did not report one (older than 0.8.7,

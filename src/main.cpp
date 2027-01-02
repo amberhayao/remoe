@@ -32,6 +32,7 @@
 #include "protocol.h"
 #include "paired_text.h"
 #include "paired_wire.h"
+#include "paired_hdr10.h"
 #include "native_file_session.h"
 #include "user_file_clipboard.h"
 static_assert(remoe::paired_wire::kFileMagic == remoe::kFileClipboardMagic);
@@ -978,7 +979,8 @@ VideoSendResult send_webcodecs_packet(remoe::WebRtcTransport& transport,
                                       const remoe::EncodedVideoFrame& packet,
                                       std::uint64_t frame_number,
                                       std::uint64_t timestamp_us,
-                                      std::size_t maximum_buffered_bytes) {
+                                      std::size_t maximum_buffered_bytes,
+                                      std::uint32_t flags = 0) {
     const std::span<const std::uint8_t> encoded_video(packet.data);
     if (encoded_video.empty() ||
         encoded_video.size() > (std::numeric_limits<std::uint32_t>::max)()) {
@@ -989,6 +991,7 @@ VideoSendResult send_webcodecs_packet(remoe::WebRtcTransport& transport,
     }
 
     remoe::protocol::VideoChunkHeader header;
+    header.flags = flags;
     header.frame_size = static_cast<std::uint32_t>(encoded_video.size());
     header.frame_number = frame_number;
     header.timestamp_us = timestamp_us;
@@ -2991,6 +2994,10 @@ int run(const Options& options) {
         remoe::WebRtcTransport::Callbacks control_callbacks;
         control_callbacks.paired_control = true;
         control_callbacks.paired_file = options.enable_file_clipboard;
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+        control_callbacks.paired_hdr10 = true;
+        remoe::paired_hdr10::Upgrade hdr_upgrade;
+#endif
 #if defined(REMOE_ENABLE_SYSTEM_AUDIO)
         control_callbacks.allow_system_audio_send = options.enable_system_audio;
 #endif
@@ -3042,6 +3049,16 @@ int run(const Options& options) {
             if (!session_running) return;
             link_liveness.received(Clock::now());
             if (remoe::paired_wire::retired_unlock(message)) return;
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+            if (message.size() == sizeof(remoe::paired_wire::HdrMessage) &&
+                remoe::paired_wire::read_u32(message, 0) == remoe::paired_wire::kHdrMagic) {
+                remoe::paired_wire::HdrMessage reply;
+                std::memcpy(&reply, message.data(), sizeof(reply));
+                // HostControl already checked negotiated flags, size, version and direction.
+                hdr_upgrade.reply(reply);
+                return;
+            }
+#endif
             if (remoe::paired_wire::valid_file_header(message)) {
                 native_files.receive(message);
                 return;
@@ -3995,7 +4012,123 @@ int run(const Options& options) {
         remoe::paired_encoder_recovery::Recovery encoder_recovery;
         std::string recovery_encoder_name;
         std::uint32_t recovery_codec_profile = 0;
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+        // The SDR encoder and negotiated RTP track remain intact. Never send a PQ
+        // frame to them, even while the first HDR frame is being prepared.
+        bool hdr_pending = (request.flags & remoe::paired_wire::kClientHdr10) != 0;
+        const bool hdr_switch = (request.flags & remoe::paired_wire::kClientHdrSwitch) != 0;
+        std::uint32_t hdr_round = hdr_switch ? 1u : 0u;
+        bool hdr_offered = false;
+        std::unique_ptr<remoe::VideoEncoder> hdr_encoder;
+        struct StopHdrCapture {
+            std::unique_ptr<CaptureType>& source;
+            std::unique_ptr<remoe::VideoEncoder>& active;
+            ~StopHdrCapture() { if (active && source) source->end_hdr_capture(); }
+        } stop_hdr_capture{capture, hdr_encoder};
+        std::uint64_t hdr_frame = 0;
+        const auto send_hdr_control = [&](const remoe::paired_wire::HdrMessage& msg) {
+            return control_channel->send_binary(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(&msg), sizeof(msg)));
+        };
+        const auto send_hdr_stop = [&] {
+            remoe::paired_wire::HdrMessage stop;
+            stop.codecs = hdr_round << 16;
+            send_hdr_control(stop);
+        };
+        const auto restore_sdr = [&](const char* reason) {
+            if (!hdr_offered) return;
+            hdr_offered = false;
+            if (hdr_encoder) {
+                hdr_encoder->discard_input();
+                hdr_encoder.reset();
+                key_frame_requested = true;
+                if (capture) capture->end_hdr_capture();
+            }
+            send_hdr_stop();
+            append_capture_log(std::string("[hdr] SDR/RTP: ") + reason);
+        };
+        auto check_output_at = Clock::time_point{};
+        bool offered_on_hdr_output = false;
+        remoe::paired_hdr10::Recovery hdr_recovery;
+        const auto next_hdr_round = [&](bool new_target = true) {
+            if (new_target) hdr_recovery.reset();
+            if (!hdr_switch || hdr_round >= 0xffffu) return false;
+            hdr_upgrade.replace_display();
+            ++hdr_round;
+            hdr_frame = 0;
+            hdr_pending = true;
+            append_capture_log("[hdr] recheck display: round=" + std::to_string(hdr_round));
+            return true;
+        };
+        const auto offer_hdr = [&] {
+            hdr_pending = false;
+            const auto info = capture->color_info();
+            append_capture_log("[hdr] HDR check: DXGI=" + std::to_string(info.source) +
+                " snapshot=" + std::to_string(info.snapshot) +
+                " white_known=" + std::to_string(info.white_known) +
+                " inverse_white=" + std::to_string(info.inverse_white));
+            remoe::paired_wire::HdrMessage msg;
+            offered_on_hdr_output = capture->hdr10_output();
+            if (offered_on_hdr_output && !capture->cursor_compositing_enabled()) {
+                msg.codecs = remoe::nvenc_hdr10_mask(capture->device(), encoded_width, encoded_height);
+            }
+            msg.width = encoded_width;
+            msg.height = encoded_height;
+            msg.codecs |= hdr_round << 16;
+            if (!(msg.codecs & remoe::paired_wire::kHdrMask) || ((encoded_width | encoded_height) & 1u) ||
+                encoded_width > 8192 || encoded_height > 8192 || !hdr_upgrade.offer(msg)) {
+                append_capture_log(!offered_on_hdr_output ? "[hdr] SDR only: output not PQ" :
+                    capture->cursor_compositing_enabled() ? "[hdr] SDR only: system cursor" :
+                    "[hdr] SDR only: encoder or geometry unavailable");
+                send_hdr_stop();
+                return;
+            }
+            hdr_offered = send_hdr_control(msg);
+        };
+        const auto retry_hdr = [&](const char* reason) {
+            restore_sdr(reason);
+            if (hdr_switch) hdr_recovery.schedule(Clock::now());
+        };
+        const auto select_video_path = [&] {
+            if (hdr_recovery.take(Clock::now()) && !hdr_offered && !hdr_pending &&
+                next_hdr_round(false)) offer_hdr();
+            if (!hdr_offered) return;
+            const auto choice = hdr_upgrade.selection(encoded_width, encoded_height);
+            if (!choice || capture->cursor_compositing_enabled()) {
+                const bool retry = hdr_upgrade.retry_requested();
+                if (retry) {
+                    // A real Surface loss can recur on every foreground transition. The
+                    // client limits decoder retries separately; do not exhaust the host budget.
+                    hdr_recovery.reset();
+                    retry_hdr("client paused HDR");
+                } else restore_sdr("client, geometry or cursor mode changed");
+                return;
+            }
+            if (!*choice) return;
+            if (!control_channel->is_video_data_open()) {
+                restore_sdr("optional video channel unavailable");
+                return;
+            }
+            if (hdr_encoder) return;
+            const auto codec = *choice == remoe::protocol::kCodecBitAv1
+                ? remoe::VideoCodec::Av1 : remoe::VideoCodec::H265;
+            try {
+                hdr_encoder = remoe::create_nvenc_hdr10_encoder(codec, capture->device(),
+                    encoded_width, encoded_height, settings.fps, working_bitrate_bps,
+                    settings.rate_control, settings.quality);
+                capture->request_replay();
+                key_frame_requested = true;
+                append_capture_log(std::string("[hdr] selected P010 BT.2020 PQ limited: ") +
+                    std::string(remoe::codec_name(codec)));
+            } catch (const std::exception&) {
+                restore_sdr("10-bit encoder unavailable");
+            }
+        };
+#endif
         const auto encoder_failed = [&](const char* stage, const std::exception& error) {
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+            restore_sdr("encoder recovery");
+#endif
             if (encoder) {
                 recovery_encoder_name = encoder->name();
                 recovery_codec_profile = encoder->profile_level_id();
@@ -4458,6 +4591,16 @@ int run(const Options& options) {
                         if (can_reconfigure_bitrate && decision->media_bitrate_bps != working_bitrate_bps) {
                             try {
                                 can_reconfigure_bitrate = encoder->reconfigure_bitrate(decision->media_bitrate_bps);
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                                if (hdr_encoder && can_reconfigure_bitrate) {
+                                    try {
+                                        if (!hdr_encoder->reconfigure_bitrate(decision->media_bitrate_bps))
+                                            restore_sdr("HDR bitrate reconfiguration unsupported");
+                                    } catch (const std::exception&) {
+                                        restore_sdr("HDR bitrate reconfiguration failed");
+                                    }
+                                }
+#endif
                             } catch (const std::exception& error) {
                                 can_reconfigure_bitrate = false;
                                 if (encoder_session_failed(error) && !encoder_failed("CBR reset", error)) throw;
@@ -4698,6 +4841,9 @@ int run(const Options& options) {
             // has already applied the per-back-end binding it needs (cursor
             // compositing for GDI, use_device for DD) because those differ.
             const auto install_capture = [&](std::unique_ptr<CaptureType>& rebuilt) -> bool {
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                restore_sdr("display replaced");
+#endif
 
                 // ★ Compare the incoming geometry against what the *encoder* is
                 // sized for (encoded_source_*), not against the outgoing capture.
@@ -4740,6 +4886,9 @@ int run(const Options& options) {
                     // switch they differ, and a log that names the wrong screen
                     // is worse than no log - it is how a wrong capture target
                     // would stay unnoticed.
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                    next_hdr_round(); // same size does not mean the same display
+#endif
                     append_capture_log("capture rebuilt: output=" +
                                        std::to_string(capture_output_index) + " size=" +
                                        std::to_string(capture->width()) + "x" +
@@ -4847,6 +4996,9 @@ int run(const Options& options) {
                     return false;
                 }
                 key_frame_requested = true;
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                next_hdr_round(); // after the new StreamHeader, before its first packet
+#endif
                 append_capture_log(
                     "capture resized: encoder now " +
                     std::to_string(encoded_width) + "x" +
@@ -4913,10 +5065,9 @@ int run(const Options& options) {
                     if (capture) capture->release_output();
                     try {
                         auto rebuilt = std::make_unique<CaptureType>(new_index);
-#if defined(REMOE_CPU_CAPTURE_HOST)
                         rebuilt->set_cursor_compositing_enabled(
                             capture->cursor_compositing_enabled());
-#else
+#if !defined(REMOE_CPU_CAPTURE_HOST)
                         rebuilt->use_device(encoder->device());
 #endif
                         capture_output_index = new_index;
@@ -4928,6 +5079,7 @@ int run(const Options& options) {
                             session_running = false;
                             break;
                         }
+
                         append_capture_log("display switch: now capturing " +
                                            narrow_for_log(new_name) + " (output=" +
                                            std::to_string(new_index) + ")");
@@ -4949,6 +5101,9 @@ int run(const Options& options) {
             // Capture follows independently. InputDesktopThread owns all input
             // dispatch, key state and release across desktop changes.
             if (secure_desktop.follow_input_desktop()) {
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                restore_sdr("desktop changed");
+#endif
                 const std::string& note = secure_desktop.take_note();
                 if (!note.empty()) append_capture_log(note);
                 // A desktop switch invalidates any duplication held on the old one.
@@ -4994,6 +5149,8 @@ int run(const Options& options) {
                             rebound->use_device(candidate->device());
                             capture = std::move(rebound);
                         }
+                        restore_sdr("coded size changed");
+                        next_hdr_round();
                         encoder = std::move(candidate);
                         encoded_width = size->width;
                         encoded_height = size->height;
@@ -5015,7 +5172,37 @@ int run(const Options& options) {
             // Skip only capture: control/display work above still runs. The
             // WebCodecs path keeps its frame IDs and existing send/drop checks.
 #if !defined(REMOE_CPU_CAPTURE_HOST)
+            // DXGI factories can become stale while SDR duplication still works. Follow
+            // the selected display by name, never an old index that may now mean another screen.
+            if (hdr_switch && Clock::now() >= check_output_at) {
+                check_output_at = Clock::now() + std::chrono::seconds(1);
+                if (!capture->topology_current()) {
+                    try {
+                        for (const auto& output : remoe::enumerate_display_outputs()) {
+                            if (!output.attached || !output.has_monitor ||
+                                output.device_name != capture->device_name()) continue;
+                            restore_sdr("refresh display topology");
+                            capture->release_output();
+                            auto fresh = std::make_unique<CaptureType>(output.flat_index);
+                            if (fresh->device_name() != output.device_name || !fresh->topology_current()) break;
+                            fresh->set_cursor_compositing_enabled(capture->cursor_compositing_enabled());
+                            fresh->use_device(encoder->device());
+                            if (!install_capture(fresh)) { session_running = false; break; }
+                            capture_output_index = output.flat_index;
+                            break;
+                        }
+                    } catch (const std::exception&) {
+                        append_capture_log("[hdr] display refresh deferred");
+                    }
+                    if (!session_running) break;
+                } else if (!hdr_pending && capture->hdr10_output() != offered_on_hdr_output) {
+                    restore_sdr("monitor HDR mode changed");
+                    if (next_hdr_round()) offer_hdr();
+                }
+            }
             remoe::DesktopCapture::Fault fault{};
+            select_video_path();
+            auto* const frame_encoder = hdr_encoder ? hdr_encoder.get() : encoder.get();
 #endif
             if (encoder_recovery.needs_key_frame() && !low_latency_video &&
                 control_channel->video_pacing_statistics().queued_packets != 0) continue;
@@ -5023,7 +5210,7 @@ int run(const Options& options) {
 #if defined(REMOE_CPU_CAPTURE_HOST)
                 capture_ready = capture->acquire(std::chrono::milliseconds(100), no_frame);
 #else
-                capture_ready = capture->acquire(encoder->input_texture(), encoded_width,
+                capture_ready = capture->acquire(frame_encoder->input_texture(), encoded_width,
                                                  encoded_height, std::chrono::milliseconds(100),
                                                  no_frame);
                 fault = capture->last_fault();
@@ -5070,7 +5257,7 @@ int run(const Options& options) {
                     // not.
 #if !defined(REMOE_CPU_CAPTURE_HOST)
                     // input_texture() already imported an encode surface, even on a DD timeout.
-                    encoder->discard_input();
+                    frame_encoder->discard_input();
 #endif
                     continue;
                 }
@@ -5118,6 +5305,12 @@ int run(const Options& options) {
             if (!capture_ready) {
 #if !defined(REMOE_CPU_CAPTURE_HOST)
                 // A lost device invalidates both duplication and the encoder texture.
+                if (hdr_encoder) {
+                    if (fault.stage) append_capture_log(std::string("[hdr] ") + fault.stage +
+                        " hr=" + std::to_string(fault.status));
+                    retry_hdr("HDR capture failed");
+                    continue;
+                }
                 if (FAILED(capture->device()->GetDeviceRemovedReason())) {
                     const std::runtime_error removed("D3D11 device removed during capture");
                     if (!encoder_failed("capture device", removed)) throw removed;
@@ -5311,9 +5504,15 @@ int run(const Options& options) {
                         static_cast<std::size_t>(capture->buffer_stride()) * capture->height()),
                     capture->width(), capture->height(), capture->stride(), force_key_frame);
 #else
-                packets = encoder->encode(force_key_frame);
+                packets = frame_encoder->encode(force_key_frame);
 #endif
             } catch (const std::exception& error) {
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                if (hdr_encoder) {
+                    retry_hdr("HDR encode failed");
+                    continue;
+                }
+#endif
                 if (!encoder_session_failed(error) || !encoder_failed("frame submission", error)) throw;
                 continue;
             }
@@ -5333,6 +5532,25 @@ int run(const Options& options) {
             bool failed = false;
             for (const auto& packet : packets) {
                 if (!encoder_recovery.can_send(packet.key_frame)) continue;
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                if (hdr_encoder) {
+                    const auto flags = remoe::paired_wire::kFrameHdr10 |
+                        (hdr_encoder->codec() == remoe::VideoCodec::H265 ? remoe::paired_wire::kFrameHdrHevc : 0u);
+                    const auto sequence = hdr_switch
+                        ? remoe::paired_wire::hdr_sequence(hdr_round, static_cast<std::uint32_t>(hdr_frame))
+                        : hdr_frame;
+                    if ((hdr_switch && hdr_frame > 0xffffffffull) ||
+                        (!hdr_frame && !packet.key_frame) || packet.data.size() > 8u * 1024u * 1024u ||
+                        send_webcodecs_packet(*control_channel, packet, sequence,
+                            static_cast<std::uint64_t>(timestamp), low_latency_buffer_limit, flags)
+                            != VideoSendResult::Sent) {
+                        retry_hdr("HDR frame skipped or send failed");
+                        break; // never forward a queued HDR packet to RTP
+                    }
+                    ++hdr_frame;
+                    continue;
+                }
+#endif
                 const auto result = low_latency_video
                     ? send_webcodecs_packet(*control_channel, packet, frame_number++,
                           static_cast<std::uint64_t>(timestamp), low_latency_buffer_limit)
@@ -5346,6 +5564,9 @@ int run(const Options& options) {
                 } else if (encoder_recovery.sent(packet.key_frame)) {
                     append_capture_log("encoder recovered: sent replacement key frame in existing session");
                 }
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                if (hdr_pending && result == VideoSendResult::Sent) offer_hdr();
+#endif
             }
             if (failed) {
                 session_running = false;

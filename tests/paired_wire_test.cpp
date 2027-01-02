@@ -1,4 +1,5 @@
 #include "paired_wire.h"
+#include "paired_hdr10.h"
 
 #include <array>
 #include <cstdlib>
@@ -87,6 +88,111 @@ void test_v11_and_fallback() {
            legacy.send(frame(wire::kFileMagic, 1, wire::kFileHeaderSize)) == Result::Reject &&
            legacy.receive(frame(wire::kTextMagic, 11)) == Result::Reject,
            "a legacy session cannot use FCLP or TEXT");
+}
+
+void test_one_shot_upgrade() {
+    wire::HdrMessage offer;
+    offer.codecs = 3; offer.width = 3440; offer.height = 1440;
+    remoe::paired_hdr10::Upgrade state;
+    auto reply = offer; reply.codecs = 1;
+    state.reply(reply);
+    expect(state.offer(offer) && state.selection(3440, 1440) == 0, "early reply ignored");
+    state.reply(reply);
+    expect(state.selection(3440, 1440) == 1 && !state.selection(1720, 720), "coded-size guard");
+    state.reply({}); state.reply(reply);
+    expect(!state.selection(3440, 1440) && !state.offer(offer), "revocation cannot restart HDR");
+    remoe::paired_hdr10::Upgrade stale;
+    offer.codecs = 2;
+    expect(stale.offer(offer), "offer HEVC only");
+    stale.reply(reply);
+    expect(!stale.selection(3440, 1440), "AV1 not offered");
+}
+
+void test_hdr_display_switch() {
+    using namespace std::chrono_literals;
+    remoe::paired_hdr10::Recovery recovery;
+    auto now = std::chrono::steady_clock::time_point{};
+    recovery.schedule(now);
+    expect(!recovery.take(now + 999ms) && recovery.take(now + 1s) && !recovery.take(now + 1s),
+           "wait for SDR and issue only one new offer");
+    recovery.schedule(now + 2s);
+    expect(!recovery.take(now + 3s) && recovery.take(now + 4s), "delay repeated failure");
+    recovery.schedule(now + 5s);
+    expect(!recovery.take(now + 10s), "persistent errors stay SDR");
+    recovery.schedule(now + 40s);
+    expect(recovery.take(now + 41s), "healthy stream restores retry budget");
+    recovery.schedule(now + 42s); recovery.reset();
+    expect(!recovery.take(now + 45s), "monitor change cancels stale retry");
+    const auto flags = wire::kClientHdr10 | wire::kClientDesktopGeometry;
+    wire::HostControl host(true, false, true, true), legacy(true, false, true, true);
+    expect(host.receive(config(12, wire::kClientHdrSwitch)) == Result::RejectConfig &&
+           host.receive(config(12, flags | wire::kClientHdrSwitch)) == Result::Rewrite &&
+           legacy.receive(config(12, flags)) == Result::Rewrite, "switch requires HDR opt-in");
+    auto bytes = frame(wire::kHdrMagic, 12, sizeof(wire::HdrMessage));
+    bytes[6] = 20; bytes[7] = 0;
+    put_u32(bytes, 8, 0x00010001); put_u32(bytes, 12, 3440); put_u32(bytes, 16, 1440);
+    expect(host.receive(bytes) == Result::Rewrite && legacy.receive(bytes) == Result::Reject, "tag gating");
+    put_u32(bytes, 8, 0x18000); put_u32(bytes, 12, 0); put_u32(bytes, 16, 0);
+    expect(host.receive(bytes) == Result::Rewrite && !wire::valid_hdr(bytes, false, true) &&
+           legacy.receive(bytes) == Result::Reject, "pause is tagged client-only");
+    put_u32(bytes, 8, 1);
+    expect(host.receive(bytes) == Result::Reject, "untagged stale choice");
+    remoe::paired_hdr10::Upgrade state;
+    wire::HdrMessage msg; msg.codecs = 0x10001; msg.width = 3440; msg.height = 1440;
+    expect(state.offer(msg), "first HDR screen");
+    state.reply(msg);
+    expect(state.selection(3440, 1440) == 1, "first HDR selected");
+    wire::HdrMessage pause; pause.codecs = 0x18000; state.reply(pause);
+    expect(!state.selection(3440, 1440) && state.retry_requested(), "phone surface recovery");
+    state.replace_display(); // SDR: no offer
+    state.reply(msg);
+    state.replace_display(); // back to the original HDR screen
+    auto next = msg; next.codecs = 0x30003;
+    expect(state.offer(next), "reoffer same-sized HDR");
+    state.reply(msg);
+    expect(state.selection(3440, 1440) == 0, "stale selection ignored");
+    next.codecs = 0x30002; state.reply(next);
+    wire::HdrMessage stop; stop.codecs = 0x10000; state.reply(stop);
+    expect(state.selection(3440, 1440) == 2 && wire::hdr_sequence(3, 0) == 0x300000000ull,
+           "stale stop ignored, new round starts at keyframe zero");
+    stop.codecs = 0x30000; state.reply(stop);
+    expect(!state.retry_requested(), "STOP is not a pause");
+    expect(!state.selection(3440, 1440), "current STOP wins");
+}
+
+void test_hdr_upgrade() {
+    std::string answer = "v=0\na=x-remoe-hdr10:0\nm=video\n";
+    wire::advertise_answer(answer, false, true, true);
+    expect(answer.find("a=x-remoe-hdr-switch:1\n") != std::string::npos, "missing HDR switch marker");
+    expect(answer.find("a=x-remoe-hdr10:1\nm=video") != std::string::npos &&
+           answer.find("hdr10:0") == std::string::npos, "session-only HDR capability");
+    wire::advertise_answer(answer, false, true);
+    expect(answer.find("hdr10") == std::string::npos, "disabled HDR marker leaked");
+    const auto flags = wire::kClientHdr10 | wire::kClientDesktopGeometry;
+    wire::HostControl old(true, false, true), host(true, false, true, true);
+    expect(old.receive(config(12, flags)) == Result::RejectConfig &&
+           host.receive(config(11, flags)) == Result::RejectConfig &&
+           host.receive(config(12, wire::kClientHdr10)) == Result::RejectConfig &&
+           host.receive(config(12, flags | proto::kClientLowLatencyVideo)) == Result::RejectConfig &&
+           host.receive(config(12, flags)) == Result::Rewrite, "HDR requires optional v12 RTP session");
+    auto hdr = frame(wire::kHdrMagic, 11, sizeof(wire::HdrMessage));
+    hdr[6] = 20; hdr[7] = 0;
+    put_u32(hdr, 8, 3); put_u32(hdr, 12, 3440); put_u32(hdr, 16, 1440);
+    expect(host.send(hdr) == Result::Rewrite && old.send(hdr) == Result::Reject, "HDR offer gating");
+    wire::write_version(hdr, 12);
+    expect(host.receive(hdr) == Result::Reject, "multiple codecs in HDR selection");
+    for (const auto bit : {1u, 2u}) {
+        put_u32(hdr, 8, bit);
+        expect(host.receive(hdr) == Result::Rewrite, "10-bit codec selection");
+    }
+    put_u32(hdr, 8, 4);
+    expect(host.receive(hdr) == Result::Reject, "H264 is not HDR10");
+    put_u32(hdr, 8, 1); put_u32(hdr, 12, 3439);
+    expect(host.receive(hdr) == Result::Reject, "odd P010 width");
+    put_u32(hdr, 8, 0); put_u32(hdr, 12, 0); put_u32(hdr, 16, 0);
+    expect(host.receive(hdr) == Result::Rewrite, "SDR restore");
+    hdr.pop_back();
+    expect(host.receive(hdr) == Result::Reject, "truncated RHD1");
 }
 
 void test_v12() {
@@ -209,5 +315,8 @@ int main() {
     test_sdp();
     test_v11_and_fallback();
     test_v12();
+    test_hdr_upgrade();
+        test_hdr_display_switch();
+    test_one_shot_upgrade();
     std::cout << "paired_wire: all cases passed\n";
 }

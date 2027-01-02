@@ -351,7 +351,7 @@ target_link_libraries(remoe_host PRIVATE
 remoe_attach_host_files(remoe_host)
 target_compile_definitions(remoe_host PRIVATE REMOE_HOST_PANEL=1)
 target_sources(remoe_host PRIVATE src/paired_host_panel.cpp src/physical_target.cpp src/physical_target.h)
-target_link_libraries(remoe_host PRIVATE user32 gdi32 comctl32 bcrypt iphlpapi)
+target_link_libraries(remoe_host PRIVATE user32 gdi32 comctl32 bcrypt iphlpapi windowsapp)
 remoe_attach_optional_system_audio(remoe_host)
 install(TARGETS remoe_host RUNTIME DESTINATION bin)
 
@@ -889,9 +889,23 @@ if(BUILD_TESTING)
     target_include_directories(remoe_dd_capture_failure_contract_test PRIVATE src)
     target_compile_options(remoe_dd_capture_failure_contract_test PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
-    target_link_libraries(remoe_dd_capture_failure_contract_test PRIVATE d3d11 dxgi)
+    target_link_libraries(remoe_dd_capture_failure_contract_test PRIVATE d3d11 dxgi windowsapp)
     add_test(NAME dd_capture_failure_contract COMMAND remoe_dd_capture_failure_contract_test)
 set_tests_properties(dd_capture_failure_contract PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+
+    add_executable(remoe_nvenc_hdr10_smoke
+        tests/nvenc_hdr10_smoke.cpp
+        src/nvenc_encoder.cpp src/nvenc_api_loader.cpp
+        "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoder.cpp"
+        "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoderD3D11.cpp")
+    target_include_directories(remoe_nvenc_hdr10_smoke PRIVATE src
+        "${NVENC_INTERFACE_DIR}" "${NVENC_SAMPLE_DIR}" "${NVENC_SDK_ROOT}/Samples/Utils")
+    target_compile_definitions(remoe_nvenc_hdr10_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(remoe_nvenc_hdr10_smoke PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/EHsc /utf-8>)
+    target_link_libraries(remoe_nvenc_hdr10_smoke PRIVATE d3d11 dxgi)
+    add_test(NAME nvenc_hdr10_smoke COMMAND remoe_nvenc_hdr10_smoke)
+    set_tests_properties(nvenc_hdr10_smoke PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
 
     if(REMOE_BUILD_X264_HOST)
         add_executable(remoe_x264_encoder_smoke

@@ -82,6 +82,7 @@ class RtcSession(
     private val dynamicResolution: Boolean = false,
     initiallyMuted: Boolean = false,
     private val foregroundWifi: () -> Boolean = { false },
+    private val preferHdr10: Boolean = false,
 ) {
     init {
         if (receiveAudio) OpusSdp.bitrateBps(audioBitrateKbps)
@@ -90,6 +91,7 @@ class RtcSession(
     interface Observer {
         fun onStatus(message: String)
         fun onVideoTrack(track: VideoTrack)
+        fun onHdr10Active(active: Boolean) = Unit
         fun onStreamHeader(header: StreamHeader, desktopIndependent: Boolean)
         /** Which resolutions the Host will accept; see [DisplayModes]. */
         fun onDisplayModes(modes: DisplayModes)
@@ -123,6 +125,16 @@ class RtcSession(
     private val pendingCandidates = mutableListOf<IceCandidate>()
     private val remoteMidToMLineIndex = mutableMapOf<String, Int>()
     private val statsExecutor = Executors.newSingleThreadScheduledExecutor()
+    private val hdr10 = if (preferHdr10) Hdr10Upgrade(
+        statsExecutor, codecMask, { active ->
+            performanceStatsCalculator.reset()
+            observer.onHdr10Active(active)
+        }, ::sendControl, { diagnostics.append("hdr", it) },
+    ) else null
+    val lastHdr10FrameAtMs: Long get() = hdr10?.lastFrameAtMs ?: 0L
+    fun setHdr10Surface(surface: android.view.Surface?, display: android.view.Display?) {
+        hdr10?.setSurface(surface, display)
+    }
     private val handover = IceHandover()
     private val link = LinkLiveness()
     private var handoverTimeout: ScheduledFuture<*>? = null
@@ -411,6 +423,7 @@ class RtcSession(
     fun setPerformanceStatsEnabled(enabled: Boolean) {
         if (stopped || performanceStatsEnabled == enabled) return
         performanceStatsEnabled = enabled
+        hdr10?.resetStats()
         performanceStatsCalculator.reset()
         if (enabled) {
             startStats()
@@ -468,6 +481,7 @@ class RtcSession(
         inputChoreographer.removeFrameCallback(inputFrameCallback)
         statsTask?.cancel(false)
         statsTask = null
+        hdr10?.close()
         statsExecutor.shutdownNow()
         runCatching { control?.unregisterObserver() }
         runCatching { control?.close() }
@@ -794,6 +808,12 @@ class RtcSession(
                 return
             }
             link.received(SystemClock.elapsedRealtime())
+            if (magic == Hdr10Offer.MAGIC) {
+                val connection = peer ?: return
+                val header = streamHeader ?: return
+                if (wire.requestsHdr10) hdr10?.receive(bytes, connection, header.fpsNum, wire.requestsHdrSwitch)
+                return
+            }
             if (magic == Protocol.CLIPBOARD_MAGIC) {
                 if (!clipboardTextEnabled || !clipboard.isAvailable()) return
                 val clip = ClipboardCodec.decode(bytes)
@@ -907,6 +927,7 @@ class RtcSession(
             }
             val header = StreamHeaderCodec.decode(bytes)
             val isUpdate = streamHeader != null
+            if (isUpdate) hdr10?.cancel()
             streamHeader = header
             diagnostics.append(
                 "stream",
@@ -1141,6 +1162,7 @@ class RtcSession(
             PairedWire.prepareConfig(
                 clientConfig, answer,
                 weakNetwork = weakNetwork, dynamicResolution = dynamicResolution,
+                preferHdr10 = preferHdr10,
             )
         } catch (error: ProtocolException) {
             return fail("ClientConfig 无效：${error.message}")
@@ -1237,6 +1259,9 @@ class RtcSession(
     private fun reportStats(report: RTCStatsReport) {
         if (stopped || !performanceStatsEnabled) return
         reportIceStats(report)
+        if (hdr10?.reportIfActive { stats ->
+                observer.onPerformanceStats(stats.copy(encodeMs = hostEncodeTimeUs?.let { it / 1000.0 }))
+            } == true) return
         val inbound = report.statsMap.values.firstOrNull { stat ->
             stat.type == "inbound-rtp" &&
                 (stat.members["kind"] == "video" || stat.members["mediaType"] == "video")

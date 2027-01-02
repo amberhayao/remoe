@@ -110,7 +110,14 @@ class PairedWireTest {
     }
 
     @Test fun adaptationFlagsAreOffByDefaultAndIndependentInCbrConfig() {
-        assertEquals(0x73f, PairedWire.PAIRED_FLAGS)
+        assertEquals(0x373f, PairedWire.PAIRED_FLAGS)
+        val switching = PairedWire.parseAnswer(sdp(marker, adaptationMarker, "a=x-remoe-hdr10:1", "a=x-remoe-hdr-switch:1"))
+        assertEquals(0x13b, PairedWire.prepareConfig(config, switching).session.flags)
+        assertEquals(0x313b, PairedWire.prepareConfig(config, switching, preferHdr10 = true).session.flags)
+        assertEquals(0x73f, PairedWire.PAIRED_FLAGS and (PairedWire.HDR10 or PairedWire.HDR_SWITCH).inv())
+        val hdr = PairedWire.parseAnswer(sdp(marker, adaptationMarker, "a=x-remoe-hdr10:1"))
+        assertEquals(0x13b, PairedWire.prepareConfig(config, hdr).session.flags)
+        assertEquals(0x113b, PairedWire.prepareConfig(config, hdr, preferHdr10 = true).session.flags)
         val answer = PairedWire.parseAnswer(sdp(marker, fileMarker, adaptationMarker))
         assertTrue(answer.offersAdaptation)
         val default = PairedWire.prepareConfig(config, answer)
