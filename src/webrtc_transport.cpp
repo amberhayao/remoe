@@ -1077,7 +1077,8 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
 
     Impl(Configuration config, Callbacks callback_set)
         : configuration(std::move(config)), callbacks(std::move(callback_set)),
-          paired_control(configuration.paired_control, configuration.paired_file) {}
+          paired_control(configuration.paired_control, configuration.paired_file,
+                         configuration.enable_video_data_channel) {}
 
     void initialize() {
         if (configuration.paired_control && configuration.role != Role::Answerer) {
@@ -1137,7 +1138,8 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
                     description.addAttribute(weak::capability);
                 LocalDescription local{std::string(description), description.typeString()};
                 if (self->configuration.paired_control && local.type == "answer") {
-                    paired_wire::advertise_answer(local.sdp, self->configuration.paired_file);
+                    paired_wire::advertise_answer(local.sdp, self->configuration.paired_file,
+                                                  self->configuration.enable_video_data_channel);
                 }
                 invoke_callback(self->callbacks.on_local_description, std::move(local));
             }

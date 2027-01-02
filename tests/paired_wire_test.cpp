@@ -46,20 +46,22 @@ Bytes config(std::uint16_t version, std::uint32_t flags) {
 void test_sdp() {
     const std::string plain = "v=0\r\ns=-\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
     auto answer = plain;
-    wire::advertise_answer(answer, true);
-    expect(answer == "v=0\r\ns=-\r\na=x-remoe-paired:12\r\na=x-remoe-adaptation:1\r\na=x-remoe-file:FCLP\r\n"
+    wire::advertise_answer(answer, true, true);
+    expect(answer.find("a=x-remoe-webcodecs:1\r\n") != std::string::npos, "missing independent codec marker");
+    expect(answer == "v=0\r\ns=-\r\na=x-remoe-paired:12\r\na=x-remoe-adaptation:1\r\na=x-remoe-webcodecs:1\r\na=x-remoe-file:FCLP\r\n"
                      "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n",
            "SDP must advertise exactly once above first media line");
     auto duplicate = answer;
+    duplicate.insert(0, "a=x-remoe-webcodecs:0\r\n");
     duplicate.insert(0, "a=x-remoe-paired:11\r\na=x-remoe-adaptation:0\r\na=x-remoe-file:FCLP\r\n");
-    wire::advertise_answer(duplicate, true);
+    wire::advertise_answer(duplicate, true, true);
     expect(duplicate == answer, "SDP must replace duplicate session attributes");
-    wire::advertise_answer(duplicate, false);
+    wire::advertise_answer(duplicate, false, true);
     expect(duplicate.find("a=x-remoe-file:FCLP") == std::string::npos,
            "disabled file capability must not be announced");
     std::string lf = "v=0\nm=video 9 RTP/AVP 96\na=x-kept:1\n";
-    wire::advertise_answer(lf, false);
-    expect(lf == "v=0\na=x-remoe-paired:12\na=x-remoe-adaptation:1\nm=video 9 RTP/AVP 96\na=x-kept:1\n",
+    wire::advertise_answer(lf, false, true);
+    expect(lf == "v=0\na=x-remoe-paired:12\na=x-remoe-adaptation:1\na=x-remoe-webcodecs:1\nm=video 9 RTP/AVP 96\na=x-kept:1\n",
            "LF SDP and unrelated media attributes must be preserved");
 }
 
@@ -89,6 +91,26 @@ void test_v11_and_fallback() {
 
 void test_v12() {
     wire::HostControl host(true, true);
+    for (auto mask : {0x804u, 0x820u, 0x1024u}) {
+        wire::HostControl invalid(true, false, true);
+        expect(invalid.receive(config(12, mask)) == Result::RejectConfig, "channel needs both flags");
+    }
+    wire::HostControl disabled(true);
+    expect(disabled.receive(config(12, 0x824)) == Result::RejectConfig, "disabled video channel must reject opt-in");
+    wire::HostControl channel(true, false, true);
+    expect(channel.receive(config(11, 0x824)) == Result::RejectConfig &&
+           channel.receive(config(12, 0x8ef)) == Result::Rewrite, "v12 data-channel offer only");
+    const auto avc = proto::kCodecH264;
+    const auto both = proto::kCodecBitH264 | proto::kCodecBitH265;
+    expect(wire::stream_codec(channel.negotiated(), both, both, avc) == proto::kCodecH265 &&
+           wire::stream_codec(channel.negotiated(), both, proto::kCodecBitH264, avc) == avc &&
+           wire::stream_codec({12, 0xef}, both, both, avc) == avc &&
+           wire::stream_codec({11, 0x2f}, both, both, avc) == avc,
+           "only explicit v12 opt-in can depart from the RTP codec");
+    for (auto mask : {0u, 8u, 10u, proto::kCodecBitAv1}) {
+        expect(!wire::stream_codec(channel.negotiated(), mask, both, avc),
+               "empty, unknown or incompatible channel mask must fail closed");
+    }
     auto short_config = config(12, 0);
     short_config.pop_back();
     auto wrong_header = config(12, 0);

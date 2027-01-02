@@ -3164,8 +3164,7 @@ int run(const Options& options) {
                 std::memcpy(&event, message.data(), sizeof(event));
                 if (event.magic == remoe::protocol::kInputMagic &&
                     event.type == remoe::protocol::InputType::ReportVideoCodecs) {
-                    const std::uint32_t offer = static_cast<std::uint32_t>(event.value1) &
-                                                remoe::protocol::kAllCodecBits;
+                    const auto offer = static_cast<std::uint32_t>(event.value1);
                     {
                         std::lock_guard handshake_lock(handshake.mutex);
                         handshake.codec_offer = offer;
@@ -3555,13 +3554,12 @@ int run(const Options& options) {
         }
 
         // ── Codec negotiation ───────────────────────────────────────────────────────────────────
-        // Resolved here, before the encoder exists: the codec is baked into the encoder, into the
-        // SDP and into every packet that follows, so there is no later point at which it could be
-        // applied. A client that did not advertise kClientCodecSelection is not waited for at all —
-        // it keeps connecting with exactly the latency it had before this feature existed.
+        // The RTP codec is fixed by SDP. Independently negotiated VCHK frames go
+        // only over the data channel and are described by CodecSupport + StreamHeader.
 
         const bool codec_selection_supported =
             (request.flags & remoe::protocol::kClientCodecSelection) != 0;
+        const bool channel_codec = (request.flags & remoe::paired_wire::kClientChannelCodec) != 0;
         // Pre-negotiation default: the only codec every client of this protocol version can decode.
         std::uint32_t client_codec_mask = remoe::protocol::kCodecBitAv1;
         if (codec_selection_supported) {
@@ -3569,7 +3567,10 @@ int run(const Options& options) {
             handshake.changed.wait_for(lock, std::chrono::milliseconds(500),
                                        [&] { return handshake.codec_offer.has_value(); });
             if (handshake.codec_offer) {
-                client_codec_mask = *handshake.codec_offer;
+                client_codec_mask = channel_codec ? *handshake.codec_offer :
+                    (*handshake.codec_offer & remoe::protocol::kAllCodecBits);
+            } else if (channel_codec) {
+                client_codec_mask = 0;  // never infer an independent decoder from a missing report
             } else {
                 // It promised a capability and then did not use it. Rather than guessing which codec
                 // it wanted, assume it can decode whatever it was going to ask about.
@@ -3585,8 +3586,9 @@ int run(const Options& options) {
         for (const auto codec : host_encodable) {
             host_codec_mask |= remoe::protocol::codec_bit(remoe::codec_wire_value(codec));
         }
-        std::uint32_t chosen_wire =
-            remoe::protocol::choose_shared_codec(client_codec_mask, host_codec_mask);
+        const auto track_wire = remoe::codec_wire_value(control_channel->negotiated_video_codec());
+        const auto chosen_wire = remoe::paired_wire::stream_codec(
+            {paired_version, request.flags}, client_codec_mask, host_codec_mask, track_wire);
         std::optional<remoe::VideoCodec> chosen_codec =
             remoe::video_codec_from_wire(chosen_wire);
         if (!chosen_codec) {
@@ -3598,27 +3600,13 @@ int run(const Options& options) {
             control_channel->close();
             continue;
         }
-        // ★ Cross-check: the negotiation answers "which codec suits both sides", but the transport
-        // already answered "which codec is on the wire" — it picked from the peer's offer while the
-        // SDP and the RTP packetizer were being built, which is *before* this point. The two must
-        // agree. When they disagree the stream would be encoded as one codec and announced as
-        // another, which is precisely a black screen with a healthy session and no error anywhere.
-        //
-        // The transport wins on purpose: it is the one producing the bytes, and its choice is the
-        // only one the SDP and the packetizer can support.
-        const remoe::VideoCodec on_wire = control_channel->negotiated_video_codec();
-        if (on_wire != *chosen_codec) {
-            append_capture_log(
-                std::string("[codec] MISMATCH: transport sends ") +
-                std::string(remoe::codec_name(on_wire)) + " but negotiation chose " +
-                std::string(remoe::codec_name(*chosen_codec)) +
-                " — following the transport (SDP and packetizer are already built for it)");
-            std::cerr << "codec negotiation disagrees with the transport: on the wire "
-                      << remoe::codec_name(on_wire) << ", negotiation said "
-                      << remoe::codec_name(*chosen_codec) << '\n';
+        if (!channel_codec && chosen_wire !=
+            remoe::protocol::choose_shared_codec(client_codec_mask, host_codec_mask)) {
+            append_capture_log("[codec] MISMATCH: following negotiated RTP track");
+        } else if (channel_codec) {
+            append_capture_log("[codec] independent data channel; RTP track=" +
+                std::string(remoe::codec_name(control_channel->negotiated_video_codec())));
         }
-        chosen_codec = on_wire;
-        chosen_wire = remoe::codec_wire_value(on_wire);
 
         std::cout << "codec negotiation: client="
                   << remoe::protocol::codec_mask_summary(client_codec_mask) << " host="

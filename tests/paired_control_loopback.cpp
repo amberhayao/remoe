@@ -1,6 +1,7 @@
 // Real local WebRTC control channel: old and new clients, one answerer implementation.
 #include "protocol.h"
 #include "paired_link_liveness.h"
+#include "paired_wire.h"
 #include "webrtc_transport.h"
 #include <rtc/rtc.hpp>
 #include <array>
@@ -22,6 +23,7 @@ struct State {
     std::condition_variable changed;
     std::deque<Event> signals;
     bool failed = false, video = false, config = false, header = false, ready = false;
+    bool chunk = false;
     remoe::protocol::ClockSyncRequest probe{};
     bool got_probe = false, got_echo = false;
     void post(Event e) {
@@ -36,15 +38,20 @@ struct State {
     }
 };
 
-void run(std::uint16_t wire, bool files) {
+void run(std::uint16_t wire, bool files, bool independent = false) {
     const auto state = std::make_shared<State>();
     remoe::protocol::ClientConfig config;
     config.version = wire;
     config.flags = wire == 11 ? 0x3bu : (files ? 0x7fbu : 0x17bu);
+    if (independent) config.flags = 0x8efu;
     Transport::Configuration serverConfig;
     serverConfig.video_direction = Transport::VideoDirection::SendOnly;
     serverConfig.paired_control = true;
     serverConfig.paired_file = files;
+    if (independent) {
+        serverConfig.enable_video_data_channel = true;
+        serverConfig.video_codecs = {Transport::VideoCodec::H265, Transport::VideoCodec::H264};
+    }
     serverConfig.bind_address = "127.0.0.1";
     Transport::Callbacks cb;
     cb.on_local_description = [state](auto d) { state->post({true, true, d.sdp, d.type}); };
@@ -83,9 +90,21 @@ void run(std::uint16_t wire, bool files) {
     peer.onLocalDescription([state](auto d) { state->post({false, true, std::string(d), d.typeString()}); });
     peer.onLocalCandidate([state](auto c) { state->post({false, false, std::string(c), c.mid()}); });
     rtc::Description::Video video("0", rtc::Description::Direction::RecvOnly);
-    video.addAV1Codec(96);
+    if (independent) video.addH264Codec(96);
+    else video.addAV1Codec(96);
     auto picture = peer.addTrack(video);
     remoe::protocol::StreamHeader stream;
+    if (independent) stream.codec = remoe::protocol::kCodecH265;
+    std::shared_ptr<rtc::DataChannel> video_data;
+    if (independent) {
+        video_data = peer.createDataChannel(serverConfig.video_data_channel_label);
+        video_data->onMessage([state](rtc::message_variant message) {
+            const auto* payload = std::get_if<rtc::binary>(&message);
+            if (payload && payload->size() == 4 && !std::memcmp(payload->data(), "VCHK", 4))
+                state->mark(state->chunk);
+            else state->mark(state->failed);
+        });
+    }
     stream.width = 3440; stream.height = 1440; stream.fps_num = 60; stream.bitrate_bps = 20000000;
     auto control = peer.createDataChannel(serverConfig.data_channel_label);
     control->onMessage([state, stream, wire](rtc::message_variant message) {
@@ -122,7 +141,8 @@ void run(std::uint16_t wire, bool files) {
                 const auto beforeMedia = ev.body.substr(0, ev.body.find("m="));
                 const auto marker = beforeMedia.find("a=x-remoe-paired:12\r\n");
                 if (marker == std::string::npos || beforeMedia.find("a=x-remoe-adaptation:1\r\n") == std::string::npos ||
-                (beforeMedia.find("a=x-remoe-file:FCLP\r\n") != std::string::npos) != files)
+                    (beforeMedia.find("a=x-remoe-webcodecs:1\r\n") != std::string::npos) != independent ||
+                    (beforeMedia.find("a=x-remoe-file:FCLP\r\n") != std::string::npos) != files)
                     throw std::runtime_error("invalid SDP capability advertisement");
                 peer.setRemoteDescription(rtc::Description(ev.body, ev.metadata));
             }
@@ -139,6 +159,14 @@ void run(std::uint16_t wire, bool files) {
     pump([&] { return state->config; }, "configuration never reached answerer");
     if (host.paired_version() != wire || host.paired_client_flags() != config.flags)
         throw std::runtime_error("wrong negotiated version or flags");
+    if (independent) {
+        using namespace remoe::protocol;
+        pump([&] { return host.is_video_data_open() && video_data->isOpen(); }, "video channel not ready");
+        if (host.negotiated_video_codec() != Transport::VideoCodec::H264 ||
+            remoe::paired_wire::stream_codec({host.paired_version(), host.paired_client_flags()},
+                kCodecBitH265, kCodecBitH265 | kCodecBitH264, kCodecH264) != stream.codec)
+            throw std::runtime_error("AVC track must allow an independent HEVC stream");
+    }
     if (!host.send_binary({reinterpret_cast<const std::uint8_t*>(&stream), sizeof(stream)}))
         throw std::runtime_error("stream header rejected");
     pump([&] { return state->header; }, "bad wire version or desktop size in stream header");
@@ -146,6 +174,11 @@ void run(std::uint16_t wire, bool files) {
     ready.version = wire;
     control->send(reinterpret_cast<const rtc::byte*>(&ready), sizeof(ready));
     pump([&] { return state->ready; }, "ready never reached host");
+    if (independent) {
+        const std::uint8_t fragment[] = {'V', 'C', 'H', 'K'};
+        if (!host.send_video_binary(fragment)) throw std::runtime_error("channel send failed");
+        pump([&] { return state->chunk; }, "data channel not delivered");
+    }
     if (wire == 12) {
         using Link = remoe::PairedLinkLiveness;
         Link link;
@@ -184,7 +217,7 @@ void run(std::uint16_t wire, bool files) {
 } // namespace
 
 int main() {
-    try { run(11, false); run(12, false); run(12, true); }
+    try { run(11, false); run(12, false); run(12, true); run(12, true, true); }
     catch (const std::exception& e) { std::cerr << e.what() << "\n"; return 1; }
     return 0;
 }

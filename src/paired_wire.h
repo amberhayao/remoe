@@ -19,9 +19,10 @@ inline constexpr std::uint32_t kClientFile = 0x80u;
 inline constexpr std::uint32_t kClientDesktopGeometry = 0x100u;
 inline constexpr std::uint32_t kClientWeakNetwork = 0x200u;
 inline constexpr std::uint32_t kClientDynamicResolution = 0x400u;
+inline constexpr std::uint32_t kClientChannelCodec = 0x800u;
 inline constexpr std::uint32_t kPairedClientFlags =
     kLegacyClientFlags | kClientText | kClientFile | kClientDesktopGeometry |
-    kClientWeakNetwork | kClientDynamicResolution;
+    kClientWeakNetwork | kClientDynamicResolution | kClientChannelCodec;
 inline constexpr std::uint32_t kTextMagic = 0x54584554; // TEXT; author 16-byte base header
 inline constexpr std::uint32_t kFileMagic = 0x504c4346; // FCLP, not the former RFIL approval format.
 inline constexpr std::uint16_t kFileVersion = 1;
@@ -29,10 +30,11 @@ inline constexpr std::size_t kFileHeaderSize = 36;
 inline constexpr std::string_view kPairedAttribute = "a=x-remoe-paired";
 inline constexpr std::string_view kAdaptAttribute = "a=x-remoe-adaptation";
 inline constexpr std::string_view kFileAttribute = "a=x-remoe-file";
+inline constexpr std::string_view kChannelAttribute = "a=x-remoe-webcodecs";
 
 // Mutate only the SDP handed to signaling, not the RTC library's description.
 // Replace any pre-existing session-level copies while preserving media blocks.
-inline void advertise_answer(std::string& sdp, bool file) {
+inline void advertise_answer(std::string& sdp, bool file, bool channel_codec) {
     const auto first_break = sdp.find('\n');
     const std::string_view eol = first_break != std::string::npos && first_break > 0 &&
         sdp[first_break - 1] == '\r' ? "\r\n" : "\n";
@@ -47,6 +49,7 @@ inline void advertise_answer(std::string& sdp, bool file) {
             std::string attributes = "a=x-remoe-paired:12";
             attributes.append(eol);
             attributes.append("a=x-remoe-adaptation:1").append(eol);
+            if (channel_codec) attributes.append(kChannelAttribute).append(":1").append(eol);
             if (file) attributes.append("a=x-remoe-file:FCLP").append(eol);
             sdp.insert(pos, attributes);
             return;
@@ -55,7 +58,8 @@ inline void advertise_answer(std::string& sdp, bool file) {
             return line.starts_with(name) &&
                 (line.size() == name.size() || line[name.size()] == ':');
         };
-        if (is_attribute(kPairedAttribute) || is_attribute(kFileAttribute) || is_attribute(kAdaptAttribute)) {
+        if (is_attribute(kPairedAttribute) || is_attribute(kFileAttribute) ||
+            is_attribute(kAdaptAttribute) || is_attribute(kChannelAttribute)) {
             sdp.erase(pos, next - pos);
         } else {
             pos = next;
@@ -129,10 +133,26 @@ struct Negotiated {
     std::uint32_t client_flags = 0;
 };
 
+// Only the ordered v12 Config can opt a low-latency client into a separate
+// codec for VCHK frames. A legacy RTP sender must keep the negotiated track codec.
+inline constexpr std::uint32_t kChannelRequirements =
+    protocol::kClientLowLatencyVideo | protocol::kClientCodecSelection;
+
+inline std::uint32_t stream_codec(Negotiated session, std::uint32_t client,
+                                  std::uint32_t host, std::uint32_t track) noexcept {
+    const auto shared = protocol::choose_shared_codec(client, host);
+    if (!shared) return 0;
+    if (!(session.client_flags & kClientChannelCodec)) return track;
+    if (session.version != kPairedVersion ||
+        (session.client_flags & kChannelRequirements) != kChannelRequirements ||
+        (client & ~protocol::kAllCodecBits)) return 0;
+    return shared;
+}
+
 class HostControl final {
 public:
-    explicit HostControl(bool enabled, bool file_enabled = false) noexcept
-        : enabled_(enabled), file_enabled_(enabled && file_enabled) {}
+    explicit HostControl(bool enabled, bool file_enabled = false, bool channel_codec = false) noexcept
+        : enabled_(enabled), file_enabled_(enabled && file_enabled), channel_codec_(enabled && channel_codec) {}
 
     [[nodiscard]] Negotiated negotiated() const noexcept {
         const auto value = negotiated_.load();
@@ -154,6 +174,8 @@ public:
             const auto flags = read_u32(bytes, offsetof(protocol::ClientConfig, flags));
             const auto mask = version == kPairedVersion ? kPairedClientFlags : kLegacyClientFlags;
             if ((flags & ~mask) != 0 ||
+                ((flags & kClientChannelCodec) && (!channel_codec_ ||
+                    (flags & kChannelRequirements) != kChannelRequirements)) ||
                 ((flags & kClientDynamicResolution) && !(flags & kClientDesktopGeometry)))
                 return Result::RejectConfig;
             const auto desired = (std::uint64_t{version} << 32) | flags;
@@ -193,6 +215,7 @@ private:
 
     const bool enabled_;
     const bool file_enabled_;
+    const bool channel_codec_;
     std::atomic<std::uint64_t> negotiated_{0};
 };
 
