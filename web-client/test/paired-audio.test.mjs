@@ -93,13 +93,23 @@ async function bootstrap(sdp, expectedVersion = 12) {
   socket.emit(SIGNAL_TYPE.acknowledged);
   expect(control.send).not.toHaveBeenCalled();
   socket.emit(SIGNAL_TYPE.description, sdp, 'answer');
-  await vi.waitFor(() => expect(control.send).toHaveBeenCalledTimes(1));
-  const [frame] = control.send.mock.lastCall;
+  await vi.waitFor(() => expect(control.send).toHaveBeenCalledTimes(expectedVersion === 12 ? 2 : 1));
+  const [frame] = control.send.mock.calls[0];
   const config = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
   expect(config.getUint32(0, true)).toBe(MAGIC.clientConfig);
   expect(config.getUint16(4, true)).toBe(expectedVersion);
-  expect(config.getUint32(24, true)).toBe(expectedVersion === 12 ? 0xcf : 0x0f);
+  expect(config.getUint32(24, true)).toBe(expectedVersion === 12 ? 0xef : 0x0f);
+  if (expectedVersion === 12) {
+    const [report] = control.send.mock.calls[1];
+    const view = new DataView(report.buffer, report.byteOffset, report.byteLength);
+    expect(view.getUint32(0, true)).toBe(MAGIC.input);
+    expect(view.getUint16(4, true)).toBe(12);
+    expect(view.getUint16(8, true)).toBe(15);
+    expect(view.getUint32(12, true)).toBe(5); // AV1 + H.264 in this browser
+  }
   expect(peer.channels).toMatchObject(channels);
+  // Subsequent assertions concern post-handshake traffic, not the codec announcement.
+  control.send.mockClear();
 }
 
 beforeEach(() => {
@@ -111,9 +121,9 @@ beforeEach(() => {
   vi.stubGlobal('isSecureContext', true);
   vi.stubGlobal('WebSocket', FakeSocket);
   vi.stubGlobal('RTCPeerConnection', FakePeer);
-  vi.stubGlobal('VideoDecoder', class {});
+  vi.stubGlobal('VideoDecoder', class { static async isConfigSupported() { return { supported: true }; } });
   vi.stubGlobal('RTCRtpReceiver', { getCapabilities: vi.fn((kind) => ({ codecs: kind === 'audio'
-    ? [opus, { mimeType: 'audio/PCMU' }] : [{ mimeType: 'video/H264' }] })) });
+    ? [opus, { mimeType: 'audio/PCMU' }] : [{ mimeType: 'video/H264' }, { mimeType: 'video/AV1' }] })) });
   vi.stubGlobal('document', { createElement: vi.fn(() => audio) });
   vi.stubGlobal('MediaStream', class { constructor(tracks) { this.tracks = tracks; } });
 });
@@ -190,7 +200,9 @@ describe('配套版 Web 只收声音', () => {
   });
 
   it('浏览器无 Opus 能力时只提交视频 offer', async () => {
-    RTCRtpReceiver.getCapabilities.mockReturnValue({ codecs: [] });
+    RTCRtpReceiver.getCapabilities.mockImplementation(kind => ({
+      codecs: kind === 'audio' ? [] : [{ mimeType: 'video/H264' }, { mimeType: 'video/AV1' }],
+    }));
     const { offer, onAudioState } = await open({ receiveAudio: true });
     expect(offer.value).not.toContain('m=audio');
     expect(onAudioState.mock.calls).toEqual([['unsupported']]);

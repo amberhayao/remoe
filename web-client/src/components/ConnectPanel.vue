@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { VIDEO_CODECS } from '../core/video-codecs.js';
 defineProps<{
   running: boolean;
   supported: boolean;
@@ -12,6 +13,7 @@ defineEmits<{
 
 const invite = defineModel<string>('invite', { required: true });
 const fps = defineModel<number>('fps', { required: true });
+const videoCodec = defineModel<keyof typeof VIDEO_CODECS>('videoCodec', { default: 'auto' });
 const bitrate = defineModel<number>('bitrate', { required: true });
 const rateControl = defineModel<'cbr' | 'fixed-quality'>('rateControl', { required: true });
 const quality = defineModel<number>('quality', { required: true });
@@ -43,6 +45,9 @@ const audioBitrate = defineModel<number>('audioBitrate', { default: 96 });
       也可以打开 <code>https://信令域名/#invite</code>，此时留空即可连接。
     </p>
     <div class="settings">
+      <label><span>视频编码</span><select v-model="videoCodec">
+        <option v-for="(name, key) in VIDEO_CODECS" :key="key" :value="key">{{ name }}</option>
+      </select></label>
       <label><span>FPS</span><input v-model.number="fps" type="number" min="1" max="240"></label>
       <label><span>码控</span><select v-model="rateControl"><option value="cbr">CBR</option><option value="fixed-quality">固定质量</option></select></label>
       <label v-if="rateControl === 'cbr'"><span>网络 Mbps</span><input v-model.number="bitrate" type="number" min="1" max="1000"></label>

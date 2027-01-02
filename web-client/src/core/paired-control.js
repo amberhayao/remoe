@@ -29,7 +29,7 @@ export function pairedAnswerCapabilities(type, sdp) {
 }
 
 const controlMagics = new Set([
-  MAGIC.clientConfig, MAGIC.stream, MAGIC.streamReady, MAGIC.streamStatus,
+  MAGIC.clientConfig, MAGIC.stream, MAGIC.streamReady, MAGIC.streamStatus, MAGIC.codecSupport,
   MAGIC.clockSync, MAGIC.input, MAGIC.clipboard, MAGIC.cursorState, PAIRED_TEXT_MAGIC, REPLACEMENT_TEXT_MAGIC,
 ]);
 
