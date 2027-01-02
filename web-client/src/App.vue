@@ -43,7 +43,7 @@ interface StreamDescription {
   bitrateBps: number;
   rateControl: number;
   quality: number;
-  codec: string;
+  streamLabel: string;
 }
 
 interface CursorPosition {
@@ -70,18 +70,14 @@ interface PerformanceStats {
   hostEncodeMs: number | null;
   bitrateMbps: number;
   dataRateKBps: number;
-  lostPackets: number;
-  droppedFrames: number;
-  endToEndMs: number;
-  captureToReceiveMs: number;
-  receiveToPresentMs: number;
-  jitterBufferMs: number;
-  jitterMinimumMs: number;
-  jitterTargetMs: number;
-  decodeMs: number;
-  processingMs: number;
-  decoderImplementation: string;
-  powerEfficientDecoder: boolean | null;
+  recoveryEvents: number;
+  streamLabel: string;
+  path: string;
+  rttMs: number | null;
+  endToEndMs: number | null;
+  captureToReceiveMs: number | null;
+  receiveToPresentMs: number | null;
+  decodeMs: number | null;
 }
 
 interface RemoteWindowPayload {
@@ -169,18 +165,14 @@ const performanceStats = reactive<PerformanceStats>({
   hostEncodeMs: null,
   bitrateMbps: 0,
   dataRateKBps: 0,
-  lostPackets: 0,
-  droppedFrames: 0,
-  endToEndMs: 0,
-  captureToReceiveMs: 0,
-  receiveToPresentMs: 0,
-  jitterBufferMs: 0,
-  jitterMinimumMs: 0,
-  jitterTargetMs: 0,
-  decodeMs: 0,
-  processingMs: 0,
-  decoderImplementation: '',
-  powerEfficientDecoder: null,
+  recoveryEvents: 0,
+  streamLabel: '',
+  path: '',
+  rttMs: null,
+  endToEndMs: null,
+  captureToReceiveMs: null,
+  receiveToPresentMs: null,
+  decodeMs: null,
 });
 const touchMode = ref<'trackpad' | 'direct'>('trackpad');
 const activeModifiers = ref<string[]>([]);
@@ -192,6 +184,8 @@ let performanceVisible = false;
 function setPerformanceVisible(visible: boolean) {
   performanceVisible = visible;
   performanceStats.hostEncodeMs = null;
+  performanceStats.path = '';
+  performanceStats.rttMs = null;
   client.value?.setPerformanceVisible(visible);
 }
 let inputController: RemoteInputController | null = null;
@@ -491,18 +485,14 @@ function leaveRemoteMode() {
     hostEncodeMs: null,
     bitrateMbps: 0,
     dataRateKBps: 0,
-    lostPackets: 0,
-    droppedFrames: 0,
-    endToEndMs: 0,
-    captureToReceiveMs: 0,
-    receiveToPresentMs: 0,
-    jitterBufferMs: 0,
-    jitterMinimumMs: 0,
-    jitterTargetMs: 0,
-    decodeMs: 0,
-    processingMs: 0,
-    decoderImplementation: '',
-    powerEfficientDecoder: null,
+    recoveryEvents: 0,
+    streamLabel: '',
+    path: '',
+    rttMs: null,
+    endToEndMs: null,
+    captureToReceiveMs: null,
+    receiveToPresentMs: null,
+    decodeMs: null,
   });
   document.body.classList.remove('touch-control-active');
   releaseMobileDisplayFeatures();
@@ -727,11 +717,12 @@ async function connect(inviteOverride?: string, receiveAudio = false, audioBitra
         );
         clipboardSynchronizer.start();
         performanceStats.requestedBitrateMbps = stream.bitrateBps / 1_000_000;
+        performanceStats.streamLabel = stream.streamLabel;
         const rate = stream.rateControl === 1
           ? `固定质量 ${stream.quality}`
           : `${(stream.bitrateBps / 1_000_000).toFixed(1)} Mbps CBR`;
         details.value = `${stream.width}×${stream.height} · ${stream.fpsNum} fps · ` +
-          `${rate} · ${stream.codec}`;
+          `${rate} · ${stream.streamLabel}`;
       },
       onStreamStatus: (streamStatus: {
         mediaBitrateBps: number; pacingBitrateBps: number; encodeTimeUs?: number;
@@ -770,7 +761,10 @@ async function connect(inviteOverride?: string, receiveAudio = false, audioBitra
         });
         // setStatus('画面已连接 · 可直接点击，或从工具栏接管键鼠');
       },
-      onStats: (stats: PerformanceStats) => Object.assign(performanceStats, stats),
+      onPath: (path: Pick<PerformanceStats, 'path' | 'rttMs'>) => {
+        if (client.value === nextClient && performanceVisible) Object.assign(performanceStats, path);
+      },
+      onStats: (stats: Partial<PerformanceStats>) => Object.assign(performanceStats, stats),
       onFrameTiming: (timing: Pick<PerformanceStats,
         'endToEndMs' | 'captureToReceiveMs' | 'receiveToPresentMs'>) =>
         Object.assign(performanceStats, timing),

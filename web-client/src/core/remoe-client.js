@@ -1,3 +1,4 @@
+import { IceDiagnostics, watchPath } from './ice-diagnostics.js';
 import {
   FRAME_FLAG_KEY,
   SIGNAL_TYPE,
@@ -6,6 +7,7 @@ import {
   VideoFrameAssembler,
   CODEC_BITS,
   CODEC_SELECTION,
+  CHANNEL_CODEC,
   encodeVideoCodecs,
   decodeCodecSupport,
   MAGIC,
@@ -24,7 +26,7 @@ import {
   encodeSignal,
   encodeStreamReady,
 } from './protocol.js';
-import { planVideoOffer, decoderConfig } from './video-codecs.js';
+import { planVideoOffer, decoderConfig, streamLabel } from './video-codecs.js';
 import { PAIRED_VERSION, PAIRED_TEXT, PAIRED_FILE, encodePairedTextCommit, pairedAnswerCapabilities, translateControlVersion } from './paired-control.js';
 import { FILE_MAGIC, FileClipboardReceiver, decodeFileMessage, sendClipboardFile } from './file-clipboard.js';
 import { PairedAudioPlayer, acceptsPairedAudio, offerPairedAudio } from './paired-audio.js';
@@ -82,6 +84,7 @@ export class RemoeBrowserClient {
   #events;
   #websocket = null;
   #peer = null;
+  #ice = new IceDiagnostics();
   #control = null;
   #video = null;
   #remoteTrack = null;
@@ -117,6 +120,7 @@ export class RemoeBrowserClient {
   #descriptionSeen = false;
   #controlVersion = PROTOCOL_VERSION;
   #videoMask = 0;
+  #channelMask = 0;
   #announcedCodec = null;
   #extensions = 0;
   #fileReceiver = new FileClipboardReceiver();
@@ -138,6 +142,7 @@ export class RemoeBrowserClient {
   #inputSequence = 0;
   #inputReady = false;
   #showEncoding = false;
+  #stopPath = null;
   #extendedStatus = false;
   #encodingSubscribed = false;
   #clipboardSequence = 0;
@@ -203,6 +208,9 @@ export class RemoeBrowserClient {
   stop() {
     if (this.#stopped) return;
     this.#stopped = true;
+    this.#ice.stop();
+    this.#stopPath?.();
+    this.#stopPath = null;
     this.#audioPlayer?.stop();
     this.#audioPlayer = null;
     this.#audioTransceiver = null;
@@ -222,7 +230,17 @@ export class RemoeBrowserClient {
 
   setPerformanceVisible(visible) {
     this.#showEncoding = visible === true;
+    this.#syncPath();
     this.#syncEncoding();
+  }
+
+  #syncPath() {
+    if (!this.#showEncoding || this.#stopped) {
+      this.#stopPath?.();
+      this.#stopPath = null;
+    } else if (this.#streamHeader && this.#events.onPath && !this.#stopPath) {
+      this.#stopPath = watchPath(this.#peer, this.#events.onPath);
+    }
   }
 
   #syncEncoding() {
@@ -339,12 +357,15 @@ export class RemoeBrowserClient {
         this.#maybeAcknowledge();
       }
     };
+    peer.onicecandidateerror = ({ errorCode }) => this.#ice.candidateError(errorCode);
     peer.oniceconnectionstatechange = () => {
+      if (this.#stopped) return;
+      this.#ice.stateChanged(peer);
       this.#events.onIceState?.(peer.iceConnectionState);
-      if (peer.iceConnectionState === 'failed') this.#fail(new Error('ICE 直连失败；当前没有 TURN 回退'));
+      if (peer.iceConnectionState === 'failed') this.#fail(this.#ice.failure());
     };
     peer.onconnectionstatechange = () => {
-      if (peer.connectionState === 'failed') this.#fail(new Error('WebRTC PeerConnection 失败'));
+      if (peer.connectionState === 'failed') this.#fail(this.#ice.failure());
     };
     peer.ontrack = (event) => this.#attachRemoteTrack(event);
 
@@ -352,6 +373,7 @@ export class RemoeBrowserClient {
     if (!transceiver.setCodecPreferences) throw new Error('浏览器不支持选择视频编码，请更新浏览器');
     transceiver.setCodecPreferences(video.codecs);
     this.#videoMask = video.mask;
+    this.#channelMask = video.channelMask ?? 0;
 
     if (this.#audioBitrateKbps !== null) {
       this.#audioTransceiver = offerPairedAudio(peer);
@@ -404,7 +426,13 @@ export class RemoeBrowserClient {
             bitrate <= this.#audioBitrateKbps * 1000 && acceptsPairedAudio(frame.value, this.#audioTransceiver.mid));
         }
         this.#controlVersion = capabilities.version;
-        this.#extensions = capabilities.extensions;
+        this.#extensions = capabilities.extensions & ~CHANNEL_CODEC;
+        if (this.#channelMask && (capabilities.extensions & CHANNEL_CODEC)) {
+          this.#videoMask = this.#channelMask;
+          this.#extensions |= CHANNEL_CODEC;
+        } else if (!this.#videoMask) {
+          throw new Error('浏览器仅能通过 WebCodecs 接收 H.265，但主机未声明支持数据通道独立选码。请改选自动或 H.264。');
+        }
         this.#remoteDescription = true;
         this.#maybeStartStream();
         for (const candidate of this.#pendingCandidates) await this.#peer.addIceCandidate(candidate);
@@ -602,7 +630,9 @@ export class RemoeBrowserClient {
     this.#decoder.configure(this.#decoderConfig);
     this.#streamHeader = header;
     this.#statsStartedAt = performance.now();
-    this.#events.onStream?.({ ...header, codec, lowLatency: true });
+    const label = streamLabel(header.codec, Boolean(this.#channelMask), Boolean(this.#extensions & CHANNEL_CODEC));
+    this.#events.onStream?.({ ...header, codec, streamLabel: label, lowLatency: true });
+    this.#syncPath();
     this.#sendControl(encodeStreamReady());
     this.#inputReady = true;
     this.#syncEncoding();
@@ -612,7 +642,7 @@ export class RemoeBrowserClient {
     });
     this.#sendClockSync();
     this.#clockTimer = setInterval(() => this.#sendClockSync(), 2_000);
-    this.#status(`等待第一张 ${codec} 画面…`);
+    this.#status(`等待第一张 ${label} 画面…`);
   }
 
   #handleVideo(value) {
@@ -661,29 +691,22 @@ export class RemoeBrowserClient {
     const now = performance.now();
     const elapsed = now - this.#statsStartedAt;
     if (elapsed < 1_000) return;
-    const average = (total) => this.#statsFrames > 0 ? total / this.#statsFrames : 0;
+    const average = (total) => this.#statsFrames > 0 ? total / this.#statsFrames : null;
     const presentedAverage = (total) => this.#statsPresentedFrames > 0
-      ? total / this.#statsPresentedFrames : 0;
+      ? total / this.#statsPresentedFrames : null;
     const captureAverage = (total) => this.#statsCaptureTimingFrames > 0
-      ? total / this.#statsCaptureTimingFrames : 0;
+      ? total / this.#statsCaptureTimingFrames : null;
     const endToEndAverage = (total) => this.#statsEndToEndFrames > 0
-      ? total / this.#statsEndToEndFrames : 0;
+      ? total / this.#statsEndToEndFrames : null;
     this.#events.onStats?.({
       fps: this.#statsFrames * 1_000 / elapsed,
       bitrateMbps: this.#statsBytes * 8 / elapsed / 1_000,
       dataRateKBps: this.#statsBytes / elapsed,
-      lostPackets: this.#statsLossEvents,
-      droppedFrames: this.#statsLossEvents,
-      jitterBufferMs: 0,
-      jitterMinimumMs: 0,
-      jitterTargetMs: 0,
+      recoveryEvents: this.#statsLossEvents,
       endToEndMs: endToEndAverage(this.#statsEndToEndMs),
       captureToReceiveMs: captureAverage(this.#statsCaptureToReceiveMs),
       receiveToPresentMs: presentedAverage(this.#statsReceiveToPresentMs),
       decodeMs: average(this.#statsDecodeMs),
-      processingMs: presentedAverage(this.#statsReceiveToPresentMs),
-      decoderImplementation: 'WebCodecs low-latency',
-      powerEfficientDecoder: null,
     });
     this.#statsStartedAt = now;
     this.#statsBytes = 0;

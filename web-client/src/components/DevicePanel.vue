@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { VIDEO_CODECS } from '../core/video-codecs.js';
+import VideoCodecHint from './VideoCodecHint.vue';
 import { ref } from 'vue';
 import { canSetHostConnectionPolicy, isConnectionPolicy, type ConnectionPolicy, type HostSummary, type PasskeySummary } from '../api';
 
@@ -122,6 +123,7 @@ function displayedConnectionPolicy(host: HostSummary) {
       <label v-if="rateControl === 'fixed-quality'"><span>质量（小=好）</span><input v-model.number="quality" type="number" min="1" max="51"></label>
       <label><span>缩放 %</span><input v-model.number="scale" type="number" min="10" max="100"></label>
       <label><span>Opus kbps</span><input v-model.number="audioBitrate" type="number" min="6" max="510" step="1"></label>
+      <VideoCodecHint :preference="videoCodec" :fps="fps" />
     </div>
 
     <form class="pair-form" @submit.prevent="emit('pair', pairingCode, hostName)">

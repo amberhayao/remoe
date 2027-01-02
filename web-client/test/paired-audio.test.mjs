@@ -83,7 +83,7 @@ async function open(settings = {}) {
   return { client, onAudioState, onError, offer };
 }
 
-async function bootstrap(sdp, expectedVersion = 12) {
+async function bootstrap(sdp, expectedVersion = 12, flags = 0xef, mask = 5) {
   peer.queuedTracks.unshift(new FakeTrack('video'));
   peer.onicecandidate({ candidate: null });
   const [control, video] = peer.channels;
@@ -98,19 +98,107 @@ async function bootstrap(sdp, expectedVersion = 12) {
   const config = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
   expect(config.getUint32(0, true)).toBe(MAGIC.clientConfig);
   expect(config.getUint16(4, true)).toBe(expectedVersion);
-  expect(config.getUint32(24, true)).toBe(expectedVersion === 12 ? 0xef : 0x0f);
+  expect(config.getUint32(24, true)).toBe(expectedVersion === 12 ? flags : 0x0f);
   if (expectedVersion === 12) {
     const [report] = control.send.mock.calls[1];
     const view = new DataView(report.buffer, report.byteOffset, report.byteLength);
     expect(view.getUint32(0, true)).toBe(MAGIC.input);
     expect(view.getUint16(4, true)).toBe(12);
     expect(view.getUint16(8, true)).toBe(15);
-    expect(view.getUint32(12, true)).toBe(5); // AV1 + H.264 in this browser
+    expect(view.getUint32(12, true)).toBe(mask);
   }
   expect(peer.channels).toMatchObject(channels);
   // Subsequent assertions concern post-handshake traffic, not the codec announcement.
   control.send.mockClear();
 }
+
+const marker = 'a=x-remoe-webcodecs:1\r\n';
+const marked = () => answer().replace('m=video', marker + 'm=video');
+function hevcBrowser() {
+  vi.stubGlobal('RTCRtpReceiver', { getCapabilities: () => ({ codecs: [{ mimeType: 'video/H264' }] }) });
+}
+
+it('H.264 轨道与独立 HEVC 数据通道：仅新主机收到扩展位和解码掩码', async () => {
+  hevcBrowser();
+  await open();
+  expect(peer.transceivers[0].setCodecPreferences).toHaveBeenCalledWith([{ mimeType: 'video/H264' }]);
+  await bootstrap(marked(), 12, 0x8ef, 6);
+});
+
+it('手选 HEVC 只请求 HEVC，不允许旧主机悄悄切回 AVC', async () => {
+  hevcBrowser();
+  await open({videoCodec: 'h265'});
+  await bootstrap(marked(), 12, 0x8ef, 2);
+  const {onError} = await open({videoCodec:'h265'});
+  socket.emit(SIGNAL_TYPE.description, answer(), 'answer');
+  await vi.waitFor(() => expect(onError).toHaveBeenCalledWith(expect.objectContaining({message: expect.stringContaining('独立选码')})));
+  expect(peer.channels[0].send).not.toHaveBeenCalled();
+});
+
+it('旧端、声明重复、错误版本和媒体层声明都不扩大解码掩码', async () => {
+  hevcBrowser();
+  for (const sdp of [answer(), marked()+marker, answer()+marker, marked().replace('webcodecs:1','webcodecs:2')]) {
+    await open();
+    await bootstrap(sdp,12,0xef,4);
+  }
+  await open();
+  await bootstrap(marked().replace('paired:12','paired:11'),11);
+});
+
+it('检查阶段只报告最近采样的计数；一次 701 不等于 STUN 全失败', async () => {
+  const { onError } = await open();
+  const pairs = [20, 20, 21, 20, 20, 21, 21, 21].map(requestsSent => ({
+    type: 'candidate-pair', requestsSent, responsesReceived: 0, remoteCandidateId: 'private-id',
+  }));
+  peer.getStats = vi.fn(async () => [...pairs, { type: 'transport', dtlsState: 'new' }]);
+  peer.onicecandidateerror({ errorCode: 701, errorText: 'private-error' });
+  peer.iceConnectionState = 'checking';
+  peer.oniceconnectionstatechange();
+  await Promise.resolve();
+  peer.connectionState = 'failed';
+  peer.onconnectionstatechange();
+  peer.iceConnectionState = 'failed';
+  peer.oniceconnectionstatechange();
+  expect(onError).toHaveBeenCalledTimes(1);
+  const text = onError.mock.calls[0][0].message;
+  expect(text).toContain('8 对候选');
+  expect(text).toContain('164 次检查，0 次应答');
+  expect(text).toContain('701');
+  expect(text).not.toMatch(/private|STUN 失败/);
+});
+
+it('未知统计不报零，已连通后的故障不复用旧检查结果', async () => {
+  for (const connected of [false, true]) {
+    const { onError } = await open();
+    peer.getStats = async () => [{ type: 'candidate-pair', requestsSent: 7, responsesReceived: connected ? 0 : undefined }];
+    peer.iceConnectionState = 'checking';
+    peer.oniceconnectionstatechange();
+    await Promise.resolve();
+    if (connected) {
+      peer.iceConnectionState = 'connected';
+      peer.oniceconnectionstatechange();
+    }
+    peer.connectionState = 'failed';
+    peer.onconnectionstatechange();
+    const message = onError.mock.calls[0][0].message;
+    expect(message).not.toContain('0 次应答');
+    expect(message).toContain(connected ? '曾连通' : '应答未知');
+  }
+});
+
+it('停止后延迟返回的统计不再触发采样或错误', async () => {
+  const { client, onError } = await open();
+  vi.useFakeTimers();
+  try {
+    peer.getStats = vi.fn(async () => []);
+    peer.iceConnectionState = 'checking';
+    peer.oniceconnectionstatechange();
+    client.stop();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(peer.getStats).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
+});
 
 beforeEach(() => {
   FakeSocket.created = 0;

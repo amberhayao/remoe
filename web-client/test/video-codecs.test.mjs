@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { MAGIC, decodeStreamHeader, encodeVideoCodecs, decodeCodecSupport } from '../src/core/protocol.js';
+import { MAGIC, encodeClientConfig, decodeStreamHeader, encodeVideoCodecs, decodeCodecSupport } from '../src/core/protocol.js';
 import { translateControlVersion } from '../src/core/paired-control.js';
 import { planVideoOffer, codecString, decoderConfig } from '../src/core/video-codecs.js';
 
@@ -18,8 +18,19 @@ it('不把只能软解的 AV1 排在旧核显可硬解的 H.264 前面', async (
   expect((await planVideoOffer('av1')).mask).toBe(1);
 });
 
-it('只有 WebRTC 和解码器均支持 HEVC 才允许手选', async () => {
-  browser(['hev1'], [], ['H264']);
+it('i3: WebCodecs 独有的硬解 HEVC 不写入 RTP 列表，自动保留旧端掩码', async () => {
+  browser(['hev1','avc1'], ['av01'], ['H264']);
+  expect(await planVideoOffer()).toMatchObject({ codecs: [{ mimeType: 'video/H264' }], mask: 4, channelMask: 6 });
+  expect(await planVideoOffer('h265')).toMatchObject({ codecs: [{ mimeType: 'video/H264' }], mask: 0, channelMask: 2 });
+  browser(['avc1'], ['hev1'], ['H264']);
+  expect((await planVideoOffer()).channelMask).toBeUndefined();
+  expect((await planVideoOffer('h265')).channelMask).toBe(2);
+  browser(['avc1'], [], ['H264']);
+  await expect(planVideoOffer('h265')).rejects.toThrow('H.265');
+});
+
+it('手选缺少兼容轨道或无法解码的 HEVC 时拒绝', async () => {
+  browser(['hev1'], [], ['VP9']);
   await expect(planVideoOffer('h265')).rejects.toThrow('H.265');
   browser(['avc1']);
   await expect(planVideoOffer('h265')).rejects.toThrow('H.265');
@@ -37,6 +48,12 @@ it('自动保留三种硬解候选，纯软解时优先兼容 H.264', async () =
   expect((await planVideoOffer()).mask).toBe(4);
   browser([], ['av01']);
   expect((await planVideoOffer()).mask).toBe(1);
+});
+
+it('仅配套 v12 低延迟模式可启用独立编码，仍拒绝未知标志', () => {
+  for (const [version, flags] of [[11, 0x824], [12, 0x804], [12, 0x820], [12, 0xa24], [12, 0x1024]]) {
+    expect(() => encodeClientConfig({}, { version, flags })).toThrow();
+  }
 });
 
 function header(codec, profile = 0, rateControl = 0) {

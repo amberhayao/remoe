@@ -114,9 +114,12 @@ export function encodeClientConfig({
   rateControl = 'cbr',
   quality = 28,
 } = {}, { version = PROTOCOL_VERSION, flags = 0x0f } = {}) {
-  const knownFlags = version === PROTOCOL_VERSION ? 0x3f : version === 12 ? 0x1ff : -1;
+  const knownFlags = version === PROTOCOL_VERSION ? 0x3f : version === 12 ? 0x1ff | CHANNEL_CODEC : -1;
+  const channelRequires = CODEC_SELECTION | 0x04; // low-latency video
   if (knownFlags < 0 || !Number.isInteger(flags) || flags < 0 || flags > knownFlags ||
-      (flags & ~knownFlags) !== 0) throw new RangeError('配置版本或能力位无效');
+      (flags & ~knownFlags) !== 0 || ((flags & CHANNEL_CODEC) && (flags & channelRequires) !== channelRequires)) {
+    throw new RangeError('配置版本或能力位无效');
+  }
   const fixedQuality = rateControl === 'fixed-quality';
   if (!Number.isInteger(fps) || fps < 1 || fps > 240 ||
       !Number.isFinite(bitrateMbps) || bitrateMbps < 1 || bitrateMbps > 1000 ||
@@ -293,6 +296,7 @@ function inputFrame(type, flags, value1, value2, sequence) {
 
 // ReportVideoCodecs is a control message, never a generic input event.
 export const CODEC_SELECTION = 1 << 5;
+export const CHANNEL_CODEC = 1 << 11; // paired v12 only; never inferred from WebCodecs alone
 export const CODEC_BITS = Object.freeze({ [MAGIC.av1]: 1, [MAGIC.h265]: 2, [MAGIC.h264]: 4 });
 
 export function encodeVideoCodecs(mask, sequence) {
